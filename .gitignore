@@ -1,0 +1,45 @@
+# 私有文档：只在本地保存，不进入任何 Git 仓库（包括私有远端）
+/DESIGN.md
+/PLAN.md
+/VALIDATION.md
+
+# 本地依赖、缓存与虚拟环境
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.conda/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 构建产物
+build/
+dist/
+*.egg-info/
+
+# 本地凭据；示例配置可以提交
+.env
+.env.*
+!.env.example
+
+# 原始会话、归档、数据库与实验日志应保存在项目目录之外
+.agent-context-hub/
+*.jsonl
+*.log
+*.sqlite*
+*.db
+*.db-*
+# 合成或脱敏的测试夹具允许提交
+!tests/fixtures/**/*.jsonl
+
+# Playwright 测试输出
+test-results/
+playwright-report/
+
+# 操作系统生成文件
+.DS_Store
+Thumbs.db
