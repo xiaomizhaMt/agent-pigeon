@@ -2,6 +2,7 @@
 /DESIGN.md
 /PLAN.md
 /VALIDATION.md
+/experiments
 
 # 本地依赖、缓存与虚拟环境
 node_modules/
