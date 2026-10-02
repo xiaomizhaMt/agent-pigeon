@@ -12,6 +12,10 @@ class FileObjects:
     def __init__(self, layout: StoreLayout) -> None:
         self.layout = layout
 
+    @staticmethod
+    def digest(body: bytes) -> str:
+        return hashlib.sha256(body).hexdigest()
+
     def _path(self, reference: ObjectRef) -> Path:
         return self.layout.child("objects", reference.sha256[:2], reference.sha256[2:])
 
@@ -44,3 +48,44 @@ class FileObjects:
 
     async def read(self, reference: ObjectRef, byte_range: ByteRange | None = None) -> bytes:
         return await asyncio.to_thread(self._read, reference, byte_range)
+
+    async def digest_parts(self, references: tuple[ObjectRef, ...]) -> ObjectRef:
+        def verify() -> ObjectRef:
+            digest = hashlib.sha256()
+            size = 0
+            for reference in references:
+                data = self._read(reference, None)
+                digest.update(data)
+                size += len(data)
+            return ObjectRef(digest.hexdigest(), size)
+
+        return await asyncio.to_thread(verify)
+
+    async def digest_ranges(
+        self, references: tuple[ObjectRef, ...], spans: tuple[ByteRange, ...]
+    ) -> tuple[str, ...]:
+        def verify() -> tuple[str, ...]:
+            end = 0
+            for span in spans:
+                if span.start != end:
+                    raise HubError(ErrorCode.STORAGE_CORRUPT)
+                end = span.end
+            if end != sum(ref.size for ref in references):
+                raise HubError(ErrorCode.STORAGE_CORRUPT)
+            result: list[str] = []
+            digest = hashlib.sha256()
+            position = 0
+            for ref in references:
+                data = self._read(ref, None)
+                offset = 0
+                while offset < len(data):
+                    count = min(len(data) - offset, spans[len(result)].end - position)
+                    digest.update(data[offset : offset + count])
+                    offset += count
+                    position += count
+                    if position == spans[len(result)].end:
+                        result.append(digest.hexdigest())
+                        digest = hashlib.sha256()
+            return tuple(result)
+
+        return await asyncio.to_thread(verify)

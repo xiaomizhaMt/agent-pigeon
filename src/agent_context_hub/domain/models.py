@@ -75,33 +75,8 @@ class SourceSession:
     title: str | None
     source_locator: str
     source_format: str
-
-
-@dataclass(frozen=True)
-class ArchiveSnapshot:
-    snapshot_id: SnapshotId
-    source: NativeIdentity
-    source_generation: str
-    captured_end: SourceByteOffset
-    complete_end: SourceByteOffset
-    captured_at: float
-    objects: tuple[ObjectRef, ...]
-    gaps: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        if not 0 <= self.complete_end <= self.captured_end:
-            raise HubError(ErrorCode.INVALID_INPUT)
-
-
-@dataclass(frozen=True)
-class OriginRecord:
-    origin_id: OriginId
-    snapshot_id: SnapshotId
-    position: ByteRange
-    content: ObjectRef
-    kind: RecordKind
-    native_id: str | None = None
-    parent_origin: OriginId | None = None
+    # IDs observed in first-occurrence order, not an automatically accepted logical lineage.
+    session_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

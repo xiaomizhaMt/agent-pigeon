@@ -2,8 +2,9 @@
 
 Windows 本机的 Agent 上下文接续工具，目标是保留原始讨论，并在已绑定的原生会话中补齐缺失内容。
 
-当前是 P1 工程基础：本地服务、确认面板、状态持久化、不可变对象和恢复机制。
-**尚未接入真实 Codex／Claude 会话，不执行会话发现、配对或历史投递。**
+当前提供本地服务、确认面板，以及 P2 的只读会话发现、选定来源归档、分页浏览和校验。
+支持已识别的 Codex／Claude JSONL 形态；未知记录、缺失依赖和分支歧义会保留并报告。
+**尚未启用原生 hook、真实会话配对或历史投递，不代表完整上下文接续已经完成。**
 测试、实验、验证记录和测试专用工作流保留在维护者本地，不随 Git 仓库发布。
 运行和构建不依赖这些本地资料；合成实验成功不能替代真实客户端验收。
 
@@ -31,6 +32,28 @@ Windows 本机的 Agent 上下文接续工具，目标是保留原始讨论，�
 
 安装本项目包后也可使用 `python -m agent_context_hub` 和 `agent-context-hub` 命令。
 安装与环境调整按 [环境说明](docs/environment.md) 执行。
+
+## 归档和回读
+
+启动服务后，用明确选择的本机来源执行：
+
+~~~powershell
+& $ProjectPython -X utf8 scripts/run_hub.py --store $Store list-sessions --source $SourceDirectory
+& $ProjectPython -X utf8 scripts/run_hub.py --store $Store archive $SelectedSessionFile
+& $ProjectPython -X utf8 scripts/run_hub.py --store $Store archives
+& $ProjectPython -X utf8 scripts/run_hub.py --store $Store show $SnapshotId --limit 20
+& $ProjectPython -X utf8 scripts/run_hub.py --store $Store read $RecordPointer
+& $ProjectPython -X utf8 scripts/run_hub.py --store $Store verify $SnapshotId
+~~~
+
+`archive` 明确选择一个文件，服务存续期间持续采集该来源；发现列表本身不启动归档。
+`show` 返回原始记录字节页和绑定快照／分支的 `next_cursor`，继续时传给 `--cursor`；
+`read` 可通过 `--offset` 继续读取大记录。两者都返回精确的 Base64 字节及可解码时的 UTF-8 文本，
+不能把一页当作完整历史。`verify` 校验归档完整性，和原生目标是否收到、模型是否理解无关。
+缺口、候选分支和外置依赖使用 `gaps`／`branches`／`dependencies` 按快照分页查询；
+普通浏览页只附本页缺口和全快照汇总，归档成功响应也不塞入整份缺口列表。
+
+来源覆盖、附件边界、持续采集与故障说明见 [归档使用说明](docs/archives.md)。
 
 ## 源码检查与构建
 

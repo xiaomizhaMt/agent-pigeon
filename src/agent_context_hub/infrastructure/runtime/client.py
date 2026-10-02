@@ -38,7 +38,9 @@ def connection(layout: StoreLayout) -> Connection:
         raise HubError(ErrorCode.SERVICE_UNAVAILABLE) from exc
 
 
-def call(target: Connection, path: str, *, post: bool = False) -> object:
+def call(
+    target: Connection, path: str, *, post: bool = False, payload: object = None, timeout: float = 3
+) -> object:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def exchange(endpoint: str, authorized: bool, write: bool = False) -> object:
@@ -47,10 +49,10 @@ def call(target: Connection, path: str, *, post: bool = False) -> object:
             headers["X-ACH-Token"] = target.token
         request = urllib.request.Request(
             target.base_url + endpoint,
-            data=json_bytes({}) if write else None,
+            data=json_bytes({} if payload is None else payload) if write else None,
             headers=headers,
         )
-        with opener.open(request, timeout=3) as response:
+        with opener.open(request, timeout=timeout) as response:
             raw = response.read(2 * 1024 * 1024 + 1)
             if len(raw) > 2 * 1024 * 1024:
                 raise HubError(ErrorCode.SERVICE_UNAVAILABLE)

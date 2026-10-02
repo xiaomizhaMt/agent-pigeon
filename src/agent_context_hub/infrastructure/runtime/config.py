@@ -4,13 +4,14 @@ from pathlib import Path
 
 from agent_context_hub.domain.errors import ErrorCode, HubError
 
-from .codec import integer, mapping, string
+from .codec import integer, mapping, sequence, string
 
 
 @dataclass(frozen=True)
 class Settings:
     store: Path
     port: int = 0
+    source_roots: tuple[str, ...] = ()
 
 
 def load_settings(
@@ -22,7 +23,7 @@ def load_settings(
 ) -> Settings:
     user_home = home or Path.home()
     defaults = user_home / ".agent-context-hub" / "config.json"
-    values: dict[str, object] = {"store": str(defaults.parent), "port": 0}
+    values: dict[str, object] = {"store": str(defaults.parent), "port": 0, "source_roots": []}
     paths = [defaults] + ([config] if config is not None and config != defaults else [])
     try:
         for path in paths:
@@ -33,7 +34,7 @@ def load_settings(
             data = mapping(json.loads(path.read_text(encoding="utf-8")))
             if integer(data.get("format_version")) != 1:
                 raise HubError(ErrorCode.CONFIGURATION)
-            if set(data) - {"format_version", "store", "port"}:
+            if set(data) - {"format_version", "store", "port", "source_roots"}:
                 raise HubError(ErrorCode.CONFIGURATION)
             values.update({k: v for k, v in data.items() if k != "format_version"})
         chosen = store if store is not None else Path(string(values["store"]))
@@ -44,6 +45,9 @@ def load_settings(
             or not 0 <= chosen_port <= 65535
         ):
             raise HubError(ErrorCode.CONFIGURATION)
-        return Settings(chosen, chosen_port)
+        roots = tuple(string(i) for i in sequence(values["source_roots"]))
+        if any(not Path(root).is_absolute() for root in roots):
+            raise HubError(ErrorCode.CONFIGURATION)
+        return Settings(chosen, chosen_port, roots)
     except (OSError, ValueError, KeyError, TypeError, HubError) as exc:
         raise HubError(ErrorCode.CONFIGURATION) from exc

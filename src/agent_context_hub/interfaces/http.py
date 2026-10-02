@@ -10,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent_context_hub.application.archives import ArchiveService
 from agent_context_hub.application.service import HubService
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.models import RequestId
@@ -43,6 +44,7 @@ def create_app(
     instance_id: str,
     port: int,
     on_shutdown: Callable[[], None] | None = None,
+    archives: ArchiveService | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     cookie = f"ach_{instance_id.replace('-', '')}"
@@ -183,5 +185,10 @@ def create_app(
         ):
             raise HubError(ErrorCode.AUTHENTICATION)
         return asdict(await service.decide(RequestId(str(request_id)), data.revision, data.choice))
+
+    if archives is not None:
+        from .archive_http import archive_routes
+
+        archive_routes(app, archives, authorize)
 
     return app

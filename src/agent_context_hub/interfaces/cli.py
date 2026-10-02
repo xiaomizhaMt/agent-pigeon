@@ -27,6 +27,37 @@ def main() -> int:
     hook = commands.add_parser("hook", help="规范化事件入口；真实客户端接入尚未启用")
     hook.add_argument("--project", type=Path, required=True)
     hook.add_argument("--enabled-scope", action="store_true")
+    sessions = commands.add_parser(
+        "list-sessions", aliases=["list_sessions"], help="只读发现会话；不自动归档"
+    )
+    sessions.add_argument("--source", action="append", default=[])
+    archive = commands.add_parser("archive", help="选择并完整归档一个源文件，随后持续采集")
+    archive.add_argument("path", type=Path)
+    commands.add_parser("archives", help="查看已选来源、最新快照及采集错误")
+    commands.add_parser("refresh", help="补采已选择来源，不触发同步")
+    show = commands.add_parser(
+        "show", aliases=["read-session", "read_session"], help="按固定快照分页列出原文指针"
+    )
+    show.add_argument("snapshot")
+    show.add_argument("--branch", default="all")
+    show.add_argument("--cursor", help="上次返回的完整 next_cursor JSON")
+    show.add_argument("--limit", type=int, default=20)
+    read = commands.add_parser("read", help="读取 ach:// 原文指针；返回精确字节页")
+    read.add_argument("pointer")
+    read.add_argument("--offset", type=int, default=0)
+    read.add_argument("--limit", type=int, default=65536)
+    verify = commands.add_parser("verify", help="校验已入账归档，不推进同步位置")
+    verify.add_argument("snapshot")
+    verify.add_argument("--source", action="store_true", help="另外核对源文件是否增长或变化")
+    for name, help_text in (
+        ("gaps", "分页查看快照缺口"),
+        ("branches", "分页查看快照分支"),
+        ("dependencies", "分页查看快照外置依赖"),
+    ):
+        metadata = commands.add_parser(name, help=help_text)
+        metadata.add_argument("snapshot")
+        metadata.add_argument("--start", type=int, default=0)
+        metadata.add_argument("--limit", type=int, default=20)
     args = parser.parse_args()
     try:
         settings = load_settings(
@@ -51,13 +82,31 @@ def main() -> int:
         from agent_context_hub.infrastructure.runtime.client import call, connection
 
         target = connection(layout)
-        if args.command == "open":
+        if args.command in (
+            "list-sessions",
+            "list_sessions",
+            "archive",
+            "archives",
+            "refresh",
+            "show",
+            "read-session",
+            "read_session",
+            "read",
+            "verify",
+            "gaps",
+            "branches",
+            "dependencies",
+        ):
+            from .archive_cli import dispatch
+
+            result: object = dispatch(target, args)
+        elif args.command == "open":
             import webbrowser
 
             call(target, "/v1/status")
             if not webbrowser.open(target.base_url + "/#session=" + target.token):
                 raise HubError(ErrorCode.SERVICE_UNAVAILABLE)
-            result: object = {"opened": True}
+            result = {"opened": True}
         elif args.command == "requests":
             result = call(target, "/v1/requests")
         elif args.command == "doctor" and args.request_confirmation:

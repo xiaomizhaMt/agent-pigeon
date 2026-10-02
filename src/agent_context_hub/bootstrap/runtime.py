@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent_context_hub.application.archives import ArchiveService
 from agent_context_hub.application.service import HubService
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.infrastructure.runtime.config import Settings
@@ -20,6 +21,9 @@ from agent_context_hub.infrastructure.runtime.primitives import (
     RandomIds,
     SystemClock,
 )
+from agent_context_hub.infrastructure.sources import LocalSources
+from agent_context_hub.infrastructure.storage.archive_catalog import SqliteArchives
+from agent_context_hub.infrastructure.storage.archive_codec import ArchiveCodec
 from agent_context_hub.infrastructure.storage.index import FileGateIndex
 from agent_context_hub.infrastructure.storage.objects import FileObjects
 from agent_context_hub.infrastructure.storage.sqlite import SqliteState
@@ -34,6 +38,7 @@ class Runtime:
     token: str
     csrf: str
     port: int
+    archives: ArchiveService
 
 
 def application_root() -> Path:
@@ -70,16 +75,28 @@ async def assembled(settings: Settings, port: int) -> AsyncIterator[Runtime]:
         service = HubService(
             state, FileGateIndex(layout), SystemClock(), RandomIds(), FileDiagnostics(layout)
         )
+        objects = FileObjects(layout)
+        archives = ArchiveService(
+            LocalSources(settings.source_roots, forbidden=layout.root),
+            objects,
+            SqliteArchives(state),
+            ArchiveCodec(),
+            SystemClock(),
+            RandomIds(),
+            FileDiagnostics(layout),
+        )
         runtime = Runtime(
             service,
-            FileObjects(layout),
+            objects,
             layout,
             str(uuid.uuid4()),
             secrets.token_urlsafe(32),
             secrets.token_urlsafe(32),
             port,
+            archives,
         )
         heartbeat: asyncio.Task[None] | None = None
+        collector: asyncio.Task[None] | None = None
         descriptor = layout.child("runtime.json")
         try:
             await service.start()
@@ -109,12 +126,27 @@ async def assembled(settings: Settings, port: int) -> AsyncIterator[Runtime]:
                         service._log("index_refresh_failed")
 
             heartbeat = asyncio.create_task(renew())
+
+            async def collect() -> None:
+                while True:
+                    try:
+                        await archives.poll()
+                    except Exception:
+                        service._log("archive_scan_failed")
+                    await asyncio.sleep(2)
+
+            collector = asyncio.create_task(collect())
             yield runtime
         finally:
             if heartbeat is not None:
                 heartbeat.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await heartbeat
+            if collector is not None:
+                collector.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await collector
+            await archives.close()
             await service.close()
             # Hold the OS lock until descriptor removal and database closure finish.
             with contextlib.suppress(OSError, ValueError, KeyError):
@@ -145,6 +177,7 @@ async def serve(settings: Settings) -> None:
                         csrf=runtime.csrf,
                         instance_id=runtime.instance_id,
                         port=port,
+                        archives=runtime.archives,
                         on_shutdown=stopping.set,
                     ),
                     host="127.0.0.1",

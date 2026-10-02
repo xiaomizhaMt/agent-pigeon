@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
@@ -25,6 +26,7 @@ class SqliteState:
     """Every connection operation runs on one owning worker, with short explicit transactions."""
 
     def __init__(self, layout: StoreLayout, store_id: str) -> None:
+        self.layout = layout
         self.path = layout.child("state.sqlite")
         self.store_id = store_id
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hub-state")
@@ -55,7 +57,7 @@ class SqliteState:
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA busy_timeout=5000")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1):
+            if version not in (0, 1, 2):
                 raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
             if version == 0:
                 if connection.execute(
@@ -71,12 +73,37 @@ class SqliteState:
                     connection.execute("INSERT INTO hub_meta VALUES (1, ?, 0)", (self.store_id,))
                     connection.execute("PRAGMA user_version=1")
                     connection.execute("COMMIT")
+                    version = 1
                 except BaseException:
                     connection.execute("ROLLBACK")
                     raise
             row = connection.execute("SELECT store_id FROM hub_meta WHERE id=1").fetchone()
             if row is None or row[0] != self.store_id:
                 raise HubError(ErrorCode.STORAGE_CORRUPT)
+            if version == 1:
+                # SQLite backup captures a consistent database, including committed WAL.
+                # P1 data and decisions are never discarded to initialize the archive schema.
+                backup_path = self.layout.child(
+                    "backups", f"state-{time.time_ns() // 1000:016d}.sqlite"
+                )
+                backup = sqlite3.connect(backup_path, autocommit=True)
+                try:
+                    connection.backup(backup)
+                finally:
+                    backup.close()
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    sql = (
+                        files(__package__).joinpath("002_archives.sql").read_text(encoding="utf-8")
+                    )
+                    for statement in sql.split(";"):
+                        if statement.strip():
+                            connection.execute(statement)
+                    connection.execute("PRAGMA user_version=2")
+                    connection.execute("COMMIT")
+                except BaseException:
+                    connection.execute("ROLLBACK")
+                    raise
             if connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                 raise HubError(ErrorCode.STORAGE_UNAVAILABLE)
             connection.execute("PRAGMA synchronous=FULL")
