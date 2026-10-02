@@ -1,0 +1,187 @@
+import hmac
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict
+from importlib.resources import files
+from typing import Annotated, Literal
+from uuid import UUID
+
+from fastapi import FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from agent_context_hub.application.service import HubService
+from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.domain.models import RequestId
+
+
+class SessionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    token: Annotated[str, Field(min_length=32, max_length=128)]
+
+
+class DecisionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    revision: Annotated[int, Field(ge=1)]
+    choice: Literal["confirm", "dismiss"]
+
+
+def _matches(provided: str | None, expected: str) -> bool:
+    try:
+        return provided is not None and hmac.compare_digest(
+            provided.encode("utf-8"), expected.encode("utf-8")
+        )
+    except UnicodeEncodeError:
+        return False
+
+
+def create_app(
+    service: HubService,
+    *,
+    token: str,
+    csrf: str,
+    instance_id: str,
+    port: int,
+    on_shutdown: Callable[[], None] | None = None,
+) -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    cookie = f"ach_{instance_id.replace('-', '')}"
+    host = f"127.0.0.1:{port}"
+    origin = f"http://{host}"
+
+    @app.middleware("http")
+    async def local_boundary(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        if request.headers.get("host") != host:
+            return JSONResponse({"code": "invalid_host"}, status_code=400)
+        origin = request.headers.get("origin")
+        if origin is not None and origin != f"http://{host}":
+            return JSONResponse({"code": "invalid_origin"}, status_code=403)
+        # All currently exposed writes are small controls, never historical bodies.
+        if request.method == "POST":
+            try:
+                length = int(request.headers.get("content-length", "0"))
+            except ValueError:
+                return JSONResponse({"code": "invalid_input"}, status_code=400)
+            if length > 16_384 or request.headers.get("transfer-encoding"):
+                return JSONResponse({"code": "input_too_large"}, status_code=413)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        )
+        return response
+
+    def authorize(request: Request) -> None:
+        if not (
+            _matches(request.headers.get("x-ach-token"), token)
+            or _matches(request.cookies.get(cookie), token)
+        ):
+            raise HubError(ErrorCode.AUTHENTICATION)
+
+    @app.exception_handler(HubError)
+    async def known_error(request: Request, error: HubError) -> JSONResponse:
+        statuses = {
+            ErrorCode.AUTHENTICATION: 403,
+            ErrorCode.NOT_FOUND: 404,
+            ErrorCode.INVALID_INPUT: 400,
+            ErrorCode.STALE_DECISION: 409,
+        }
+        return JSONResponse({"code": error.code.value}, status_code=statuses.get(error.code, 503))
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_input(request: Request, error: RequestValidationError) -> JSONResponse:
+        return JSONResponse(
+            {
+                "code": "invalid_input",
+                "fields": [
+                    {"path": list(item["loc"]), "type": item["type"]} for item in error.errors()
+                ],
+            },
+            status_code=422,
+        )
+
+    @app.get("/")
+    async def index() -> Response:
+        return Response(
+            files("agent_context_hub.web").joinpath("index.html").read_bytes(),
+            media_type="text/html",
+        )
+
+    @app.get("/app.js")
+    async def javascript() -> Response:
+        return Response(
+            files("agent_context_hub.web").joinpath("app.js").read_bytes(),
+            media_type="text/javascript",
+        )
+
+    @app.get("/app.css")
+    async def stylesheet() -> Response:
+        return Response(
+            files("agent_context_hub.web").joinpath("app.css").read_bytes(),
+            media_type="text/css",
+        )
+
+    @app.get("/health")
+    async def health() -> dict[str, object]:
+        return {"status": "ready", "instance_id": instance_id}
+
+    @app.post("/v1/session")
+    async def session(data: SessionInput, request: Request, response: Response) -> dict[str, str]:
+        if request.headers.get("origin") != origin or not _matches(data.token, token):
+            raise HubError(ErrorCode.AUTHENTICATION)
+        response.set_cookie(cookie, token, httponly=True, samesite="strict", path="/")
+        return {"csrf": csrf}
+
+    @app.get("/v1/session")
+    async def existing_session(request: Request) -> dict[str, str]:
+        if not _matches(request.cookies.get(cookie), token):
+            raise HubError(ErrorCode.AUTHENTICATION)
+        return {"csrf": csrf}
+
+    @app.post("/v1/shutdown")
+    async def shutdown(request: Request) -> dict[str, bool]:
+        authorize(request)
+        if on_shutdown is None:
+            raise HubError(ErrorCode.SERVICE_UNAVAILABLE)
+        on_shutdown()
+        return {"stopping": True}
+
+    @app.get("/v1/status")
+    async def status(request: Request) -> dict[str, object]:
+        authorize(request)
+        view = await service.view()
+        return {
+            "store_id": view.store_id,
+            "generation": view.generation,
+            "pending": sum(r.state == "pending" for r in view.requests),
+            "requests": len(view.requests),
+            "sync_available": False,
+        }
+
+    @app.get("/v1/requests")
+    async def requests(request: Request) -> list[dict[str, object]]:
+        authorize(request)
+        return [asdict(item) for item in (await service.view()).requests]
+
+    @app.post("/v1/diagnostic-request")
+    async def diagnostic(request: Request) -> dict[str, object]:
+        authorize(request)
+        return asdict(await service.request_diagnostic())
+
+    @app.post("/v1/requests/{request_id}/decision")
+    async def decide(request_id: UUID, data: DecisionInput, request: Request) -> dict[str, object]:
+        # A CLI/MCP bearer token alone cannot accidentally approve a user decision.
+        if (
+            request.headers.get("origin") != origin
+            or not _matches(request.cookies.get(cookie), token)
+            or not _matches(request.headers.get("x-ach-csrf"), csrf)
+        ):
+            raise HubError(ErrorCode.AUTHENTICATION)
+        return asdict(await service.decide(RequestId(str(request_id)), data.revision, data.choice))
+
+    return app

@@ -1,0 +1,72 @@
+import json
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+
+from agent_context_hub.domain.errors import ErrorCode, HubError
+
+from .codec import integer, mapping, string
+from .files import json_bytes
+from .paths import StoreLayout
+
+
+@dataclass(frozen=True)
+class Connection:
+    port: int
+    token: str
+    instance_id: str
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+
+def connection(layout: StoreLayout) -> Connection:
+    try:
+        identity = mapping(json.loads(layout.child("identity.json").read_text(encoding="utf-8")))
+        data = mapping(json.loads(layout.child("runtime.json").read_text(encoding="utf-8")))
+        if data["format_version"] != 1 or data["host"] != "127.0.0.1":
+            raise ValueError("runtime_format")
+        if data["store_id"] != identity["store_id"]:
+            raise ValueError("store_mismatch")
+        port = integer(data["port"])
+        token = string(data["token"])
+        if not 0 < port <= 65535 or len(token) < 32:
+            raise ValueError("runtime_format")
+        return Connection(port, token, string(data["instance_id"]))
+    except (OSError, ValueError, KeyError, TypeError, HubError) as exc:
+        raise HubError(ErrorCode.SERVICE_UNAVAILABLE) from exc
+
+
+def call(target: Connection, path: str, *, post: bool = False) -> object:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def exchange(endpoint: str, authorized: bool, write: bool = False) -> object:
+        headers = {"Content-Type": "application/json"}
+        if authorized:
+            headers["X-ACH-Token"] = target.token
+        request = urllib.request.Request(
+            target.base_url + endpoint,
+            data=json_bytes({}) if write else None,
+            headers=headers,
+        )
+        with opener.open(request, timeout=3) as response:
+            raw = response.read(2 * 1024 * 1024 + 1)
+            if len(raw) > 2 * 1024 * 1024:
+                raise HubError(ErrorCode.SERVICE_UNAVAILABLE)
+            return json.loads(raw.decode("utf-8", errors="strict"))
+
+    try:
+        health = mapping(exchange("/health", False))
+        if health.get("instance_id") != target.instance_id:
+            raise HubError(ErrorCode.SERVICE_UNAVAILABLE)
+        return exchange(path, True, post)
+    except urllib.error.HTTPError as exc:
+        try:
+            data = mapping(json.loads(exc.read(4096).decode("utf-8")))
+            code = ErrorCode(string(data["code"]))
+        except ValueError, KeyError, TypeError, HubError:
+            code = ErrorCode.SERVICE_UNAVAILABLE
+        raise HubError(code) from exc
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise HubError(ErrorCode.SERVICE_UNAVAILABLE) from exc

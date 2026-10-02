@@ -1,0 +1,32 @@
+from enum import StrEnum
+
+
+class ErrorCode(StrEnum):
+    INVALID_INPUT = "invalid_input"
+    CONFIGURATION = "configuration"
+    PATH_UNAVAILABLE = "path_unavailable"
+    PATH_TOO_LONG = "path_too_long"
+    STORE_IN_GIT = "store_in_git_worktree"
+    SOURCE_UNSTABLE = "source_unstable"
+    UNSUPPORTED_FORMAT = "unsupported_format"
+    AMBIGUOUS_BRANCH = "ambiguous_branch"
+    TARGET_BUSY = "target_busy"
+    CAPACITY_CONFIRMATION = "capacity_confirmation"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    DELIVERY_UNKNOWN = "delivery_unknown"
+    STORAGE_CORRUPT = "storage_corrupt"
+    STORAGE_UNAVAILABLE = "storage_unavailable"
+    INDEX_UNAVAILABLE = "index_unavailable"
+    STALE_DECISION = "stale_decision"
+    NOT_FOUND = "not_found"
+    ALREADY_RUNNING = "already_running"
+    SERVICE_UNAVAILABLE = "service_unavailable"
+    AUTHENTICATION = "authentication"
+
+
+class HubError(Exception):
+    """A stable, safe error code; never include input bodies in this exception."""
+
+    def __init__(self, code: ErrorCode) -> None:
+        self.code = code
+        super().__init__(code.value)

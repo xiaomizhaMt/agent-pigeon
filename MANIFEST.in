@@ -1,0 +1,12 @@
+include .gitattributes LICENSE README.md CHANGELOG.md CONTRIBUTING.md environment.yml
+include scripts/run_hub.py scripts/render_environment.py
+recursive-include docs *.md
+recursive-include locks *.yml *.lock
+recursive-include src *.py *.sql *.html *.css *.js
+exclude DESIGN.md PLAN.md VALIDATION.md
+exclude scripts/check.py scripts/check_architecture.py
+prune tests
+prune experiments
+prune .github
+prune .git
+global-exclude *.pyc *.sqlite *.jsonl

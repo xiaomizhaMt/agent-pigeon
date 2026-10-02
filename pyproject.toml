@@ -1,0 +1,75 @@
+[build-system]
+requires = ["setuptools==83.0.0", "wheel==0.47.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-context-hub"
+version = "0.1.0.dev0"
+description = "Local, evidence-based context continuity between native agent sessions."
+readme = "README.md"
+requires-python = ">=3.14.7,<3.15"
+license = "MIT"
+dependencies = [
+    "fastapi==0.138.0",
+    "uvicorn==0.52.4",
+    "pydantic==2.13.4",
+    "httpx==0.28.1",
+    "mcp==2.2.0",
+]
+
+[project.scripts]
+agent-context-hub = "agent_context_hub.interfaces.cli:main"
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.1.1",
+    "pytest-asyncio==1.3.0",
+    "ruff==0.16.7",
+    "mypy==2.3.0",
+]
+# Development/build tools are not runtime dependencies of the product.
+tooling = [
+    "conda-lock==4.0.2",
+    # Install only this project's local wheel with --no-deps --no-index.
+    "pip==26.2.1",
+    "build==1.6.1",
+    "setuptools==83.0.0",
+    "wheel==0.47.0",
+]
+
+[tool.conda-lock]
+channels = ["conda-forge"]
+platforms = ["win-64"]
+default-non-conda-source = "conda"
+allow-pypi-requests = false
+
+[tool.conda-lock.dependencies]
+python = "==3.14.7"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["agent_context_hub*"]
+
+[tool.setuptools.package-data]
+"agent_context_hub.infrastructure.storage" = ["*.sql"]
+"agent_context_hub.web" = ["*.html", "*.css", "*.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "strict"
+filterwarnings = ["error::EncodingWarning"]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+extend-exclude = ["experiments"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+files = ["src/agent_context_hub"]
+mypy_path = "src"

@@ -1,0 +1,6 @@
+# Generated dependency files carry a SHA-256 reference to the source lock.
+# Preserve their exact bytes, independently of core.autocrlf and checkout OS.
+# CRLF is intentional where generated; do not flag its CR as trailing whitespace.
+locks/conda-lock.yml -text whitespace=cr-at-eol
+locks/conda-win-64.lock -text whitespace=cr-at-eol
+environment.yml -text whitespace=cr-at-eol

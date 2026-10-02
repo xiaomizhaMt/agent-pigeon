@@ -1,0 +1,12 @@
+:root{font-family:Segoe UI,Microsoft YaHei,sans-serif;color:#193334;background:#f5f7f4;font-synthesis:none}
+*{box-sizing:border-box}body{margin:0}header{display:flex;align-items:center;gap:14px;padding:28px max(24px,calc((100vw - 920px)/2));border-bottom:1px solid #dce5dc;background:#fff}
+.brand{display:grid;place-items:center;background:#195a4c;color:#fff;border-radius:12px;width:46px;height:46px;font-size:13px;font-weight:750;letter-spacing:1px}
+h1{font-size:19px;margin:0}header p{font-size:12px;margin:5px 0 0;color:#677b75}main{max-width:920px;margin:auto;padding:44px 24px}
+.intro{display:flex;align-items:center;justify-content:space-between;gap:20px}.eyebrow{font-size:12px;letter-spacing:2px;color:#49715f}.intro h2{font-size:29px;margin:10px 0 14px;font-weight:650}.intro p{color:#667c73;font-size:14px;line-height:1.7}
+button{font:inherit;cursor:pointer;border:1px solid #195a4c;border-radius:8px;background:#195a4c;color:#fff;padding:10px 20px;transition:background .15s}button:hover{background:#104637}button.secondary{background:#fff;color:#275c4e;border-color:#c6d7ce}button.secondary:hover{background:#ecf4ed}button:focus-visible{outline:3px solid #90b9a4;outline-offset:3px}button:disabled{opacity:.55;cursor:wait}
+#message{padding:14px 16px;border-radius:8px;background:#e9f0e9;color:#3f6554;font-size:14px;line-height:1.6}#message.error{background:#fff0df;color:#854922}
+.summary{display:flex;flex-wrap:wrap;gap:8px 24px;padding:8px 0 28px;color:#61776d;font-size:12px}.section-heading{font-size:14px;margin:22px 0 12px;color:#49695d}
+.card{background:#fff;border:1px solid #dce6dd;border-radius:12px;padding:23px;margin:0 0 14px;box-shadow:0 3px 12px #12332305}.card h3{font-size:17px;margin:0 0 10px}.detail{white-space:pre-wrap;overflow-wrap:anywhere;color:#597466;font-size:14px;line-height:1.8;margin-bottom:20px}
+.meta{font-size:11px;color:#798b80;overflow-wrap:anywhere;margin-top:16px}.actions{display:flex;gap:10px}.empty{border:1px dashed #cbd9cd;border-radius:12px;padding:32px;color:#6e8376;text-align:center;font-size:14px}.result{font-size:13px;color:#315e46}
+footer{color:#819286;font-size:11px;margin-top:40px;line-height:1.7}
+@media(max-width:540px){header{padding:22px}.intro{align-items:flex-start}.intro h2{font-size:23px}main{padding-top:30px}.card{padding:18px}.actions button{flex:1}}

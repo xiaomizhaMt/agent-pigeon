@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Context Hub</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header><span class="brand">ACH</span><div><h1>Agent Context Hub</h1><p>本机上下文管理</p></div></header>
+  <main>
+    <section class="intro"><div><span class="eyebrow">确认中心</span><h2>每个选择，都由你决定。</h2>
+      <p>关闭页面不会替你做选择。你的确认会保存在本机。</p></div>
+      <button id="refresh" class="secondary" type="button">刷新</button></section>
+    <p id="message" role="status" aria-live="polite">正在连接本机服务…</p>
+    <section class="summary" aria-label="服务状态"><span id="connection">等待连接</span>
+      <span>会话接续尚未启用</span><span id="generation"></span></section>
+    <section aria-labelledby="pending-heading"><h2 id="pending-heading" class="section-heading">待确认</h2>
+      <div id="pending"></div></section>
+    <section aria-labelledby="decided-heading"><h2 id="decided-heading" class="section-heading">已记录的选择</h2>
+      <div id="decided"></div></section>
+    <footer>数据留在本机 · 确认结果与原生会话同步状态分别记录</footer>
+  </main>
+</body>
+</html>

@@ -2,7 +2,13 @@
 /DESIGN.md
 /PLAN.md
 /VALIDATION.md
-/experiments
+/experiments/
+
+# 测试和验证资料保留本地；公开仓库只包含产品主体及必要配套文件
+/tests/
+/scripts/check.py
+/scripts/check_architecture.py
+/.github/workflows/check.yml
 
 # 本地依赖、缓存与虚拟环境
 node_modules/
@@ -34,8 +40,7 @@ dist/
 *.sqlite*
 *.db
 *.db-*
-# 合成或脱敏的测试夹具允许提交
-!tests/fixtures/**/*.jsonl
+# 测试夹具随 tests/ 一同留在本地，不作为运行资源发布
 
 # Playwright 测试输出
 test-results/

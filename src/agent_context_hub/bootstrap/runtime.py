@@ -1,0 +1,177 @@
+import asyncio
+import contextlib
+import json
+import secrets
+import socket
+import sys
+import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from pathlib import Path
+
+from agent_context_hub.application.service import HubService
+from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.infrastructure.runtime.config import Settings
+from agent_context_hub.infrastructure.runtime.files import atomic_write, finish_io, json_bytes
+from agent_context_hub.infrastructure.runtime.instance import StoreInstance
+from agent_context_hub.infrastructure.runtime.paths import StoreLayout
+from agent_context_hub.infrastructure.runtime.primitives import (
+    FileDiagnostics,
+    RandomIds,
+    SystemClock,
+)
+from agent_context_hub.infrastructure.storage.index import FileGateIndex
+from agent_context_hub.infrastructure.storage.objects import FileObjects
+from agent_context_hub.infrastructure.storage.sqlite import SqliteState
+
+
+@dataclass(frozen=True)
+class Runtime:
+    service: HubService
+    objects: FileObjects
+    layout: StoreLayout
+    instance_id: str
+    token: str
+    csrf: str
+    port: int
+
+
+def application_root() -> Path:
+    source = Path(__file__).resolve()
+    if source.parents[2].name == "src":
+        return source.parents[3]
+    return Path(sys.prefix).resolve()
+
+
+def _identity(layout: StoreLayout) -> str:
+    path = layout.child("identity.json")
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if data["format_version"] != 1 or not isinstance(data["store_id"], str):
+                raise ValueError("identity_format")
+            return str(uuid.UUID(data["store_id"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HubError(ErrorCode.STORAGE_CORRUPT) from exc
+    if layout.child("state.sqlite").exists():
+        raise HubError(ErrorCode.STORAGE_CORRUPT)
+    store_id = str(uuid.uuid4())
+    atomic_write(layout, path, json_bytes({"format_version": 1, "store_id": store_id}))
+    return store_id
+
+
+@contextlib.asynccontextmanager
+async def assembled(settings: Settings, port: int) -> AsyncIterator[Runtime]:
+    layout = StoreLayout.resolve(settings.store, application_root=application_root())
+    await asyncio.to_thread(layout.initialize)
+    with StoreInstance(layout):
+        store_id = await finish_io(lambda: _identity(layout))
+        state = SqliteState(layout, store_id)
+        service = HubService(
+            state, FileGateIndex(layout), SystemClock(), RandomIds(), FileDiagnostics(layout)
+        )
+        runtime = Runtime(
+            service,
+            FileObjects(layout),
+            layout,
+            str(uuid.uuid4()),
+            secrets.token_urlsafe(32),
+            secrets.token_urlsafe(32),
+            port,
+        )
+        heartbeat: asyncio.Task[None] | None = None
+        descriptor = layout.child("runtime.json")
+        try:
+            await service.start()
+            await finish_io(
+                lambda: atomic_write(
+                    layout,
+                    descriptor,
+                    json_bytes(
+                        {
+                            "format_version": 1,
+                            "store_id": store_id,
+                            "instance_id": runtime.instance_id,
+                            "host": "127.0.0.1",
+                            "port": port,
+                            "token": runtime.token,
+                        }
+                    ),
+                )
+            )
+
+            async def renew() -> None:
+                while True:
+                    await asyncio.sleep(10)
+                    try:
+                        await service.refresh_index()
+                    except Exception:
+                        service._log("index_refresh_failed")
+
+            heartbeat = asyncio.create_task(renew())
+            yield runtime
+        finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await heartbeat
+            await service.close()
+            # Hold the OS lock until descriptor removal and database closure finish.
+            with contextlib.suppress(OSError, ValueError, KeyError):
+                current = json.loads(descriptor.read_text(encoding="utf-8"))
+                if current.get("instance_id") == runtime.instance_id:
+                    descriptor.unlink()
+
+
+async def serve(settings: Settings) -> None:
+    # Heavy dependencies load only for the service process, never during a hook invocation.
+    import uvicorn
+
+    from agent_context_hub.interfaces.http import create_app
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if sys.platform == "win32":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind(("127.0.0.1", settings.port))
+        port = listener.getsockname()[1]
+        async with assembled(settings, port) as runtime:
+            stopping = asyncio.Event()
+            server = uvicorn.Server(
+                uvicorn.Config(
+                    create_app(
+                        runtime.service,
+                        token=runtime.token,
+                        csrf=runtime.csrf,
+                        instance_id=runtime.instance_id,
+                        port=port,
+                        on_shutdown=stopping.set,
+                    ),
+                    host="127.0.0.1",
+                    port=port,
+                    loop="asyncio",
+                    http="h11",
+                    ws="none",
+                    lifespan="off",
+                    workers=1,
+                    proxy_headers=False,
+                    access_log=False,
+                    log_config=None,
+                    timeout_graceful_shutdown=5,
+                )
+            )
+            serving = asyncio.create_task(server.serve(sockets=[listener]))
+            requested = asyncio.create_task(stopping.wait())
+            try:
+                await asyncio.wait((serving, requested), return_when=asyncio.FIRST_COMPLETED)
+                server.should_exit = True
+                await serving
+            finally:
+                requested.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await requested
+                if not serving.done():
+                    server.should_exit = True
+                    await asyncio.shield(serving)
+    finally:
+        listener.close()
