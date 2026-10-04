@@ -1,5 +1,8 @@
 """Read client metadata without modifying clients or retaining unrelated field values."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from agent_context_hub.adapters.projects import (
@@ -17,6 +20,17 @@ from .runtime.json_fields import JsonField, JsonFields
 
 MAX_METADATA_BYTES = 8 * 1024 * 1024
 MAX_SESSION_FILES = 2000
+_READS: ContextVar[dict[Path, JsonField | None] | None] = ContextVar("metadata_reads", default=None)
+
+
+@contextmanager
+def metadata_scope() -> Iterator[None]:
+    """An operation sees one metadata snapshot; nothing survives into the next request."""
+    token = _READS.set({})
+    try:
+        yield
+    finally:
+        _READS.reset(token)
 
 
 class LocalClientProjects:
@@ -42,11 +56,22 @@ class LocalClientProjects:
 
     @staticmethod
     def _read(path: Path) -> JsonField:
+        cache = _READS.get()
+        if cache is not None and path in cache:
+            cached = cache[path]
+            if cached is None:
+                raise ValueError("metadata_unavailable")
+            return cached
+        if cache is not None:
+            cache[path] = None
         with path.open("rb") as stream:
             raw = stream.read(MAX_METADATA_BYTES + 1)
         if len(raw) > MAX_METADATA_BYTES:
             raise ValueError("metadata_limit")
-        return JsonFields(raw.decode("utf-8")).root
+        value = JsonFields(raw.decode("utf-8")).root
+        if cache is not None:
+            cache[path] = value
+        return value
 
     def _claude(
         self, identity: NativeIdentity, workdir: ProjectKey, title: str | None

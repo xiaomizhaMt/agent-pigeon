@@ -11,10 +11,20 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent_context_hub.application.archives import ArchiveService
+from agent_context_hub.application.browsing import BrowseService
+from agent_context_hub.application.controls import ControlService
+from agent_context_hub.application.inventory import InventoryService
+from agent_context_hub.application.native_flow import NativeFlow
+from agent_context_hub.application.native_identity import NativeIdentityService
+from agent_context_hub.application.recovery import RecoveryService
 from agent_context_hub.application.service import HubService
 from agent_context_hub.application.sync import SyncService
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.models import RequestId
+from agent_context_hub.infrastructure.client_projects import metadata_scope
+
+from .control_response import control_response
+from .messages import message
 
 
 class SessionInput(BaseModel):
@@ -47,6 +57,14 @@ def create_app(
     on_shutdown: Callable[[], None] | None = None,
     archives: ArchiveService | None = None,
     sync: SyncService | None = None,
+    browsing: BrowseService | None = None,
+    store_directory: str | None = None,
+    inventory: InventoryService | None = None,
+    native_identity: NativeIdentityService | None = None,
+    hook_token: str | None = None,
+    native_flow: NativeFlow | None = None,
+    controls: ControlService | None = None,
+    recovery: RecoveryService | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     cookie = f"ach_{instance_id.replace('-', '')}"
@@ -70,7 +88,8 @@ def create_app(
                 return JSONResponse({"code": "invalid_input"}, status_code=400)
             if length > 16_384 or request.headers.get("transfer-encoding"):
                 return JSONResponse({"code": "input_too_large"}, status_code=413)
-        response = await call_next(request)
+        with metadata_scope():
+            response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -95,6 +114,10 @@ def create_app(
         ):
             raise HubError(ErrorCode.AUTHENTICATION)
 
+    def hook_authorize(request: Request) -> None:
+        if hook_token is None or not _matches(request.headers.get("x-ach-hook-token"), hook_token):
+            raise HubError(ErrorCode.AUTHENTICATION)
+
     @app.exception_handler(HubError)
     async def known_error(request: Request, error: HubError) -> JSONResponse:
         statuses = {
@@ -111,7 +134,10 @@ def create_app(
             ErrorCode.PROJECT_CHANGED: 409,
             ErrorCode.PROJECT_DIRECTORY_CONFIRMATION: 409,
         }
-        return JSONResponse({"code": error.code.value}, status_code=statuses.get(error.code, 503))
+        return JSONResponse(
+            {"code": error.code.value, "message": message(error.code.value)},
+            status_code=statuses.get(error.code, 503),
+        )
 
     @app.exception_handler(RequestValidationError)
     async def invalid_input(request: Request, error: RequestValidationError) -> JSONResponse:
@@ -175,14 +201,27 @@ def create_app(
     async def status(request: Request) -> dict[str, object]:
         authorize(request)
         view = await service.view()
-        return {
+        result = {
             "store_id": view.store_id,
             "generation": view.generation,
             "pending": sum(r.state == "pending" for r in view.requests),
             "requests": len(view.requests),
             "sync_available": False,
             "sync_controls_available": sync is not None,
+            "store_directory": store_directory,
+            "native_last_results": (
+                {key: asdict(value) for key, value in native_flow.last_results.items()}
+                if native_flow is not None
+                else {}
+            ),
+            "capabilities": {
+                "explicit_sync": sync is not None,
+                "native_hooks": native_flow is not None,
+                "search_pack": browsing is not None,
+                "native_identity": native_identity is not None,
+            },
         }
+        return await control_response(controls, request, "status", {}, result)
 
     @app.get("/v1/requests")
     async def requests(request: Request) -> list[dict[str, object]]:
@@ -203,11 +242,30 @@ def create_app(
     if archives is not None:
         from .archive_http import archive_routes
 
-        archive_routes(app, archives, authorize)
+        archive_routes(app, archives, authorize, controls)
 
     if sync is not None:
         from .sync_http import sync_routes
 
-        sync_routes(app, sync, authorize, panel_authorize)
+        sync_routes(app, sync, authorize, panel_authorize, controls)
+        if sync.recoveries is not None:
+            from .recovery_http import recovery_routes
+
+            recovery_routes(app, sync.recoveries, recovery, authorize, panel_authorize)
+
+    if browsing is not None:
+        from .browse_http import browse_routes
+
+        browse_routes(app, browsing, authorize)
+
+    if inventory is not None:
+        from .inventory_http import inventory_routes
+
+        inventory_routes(app, inventory, authorize)
+
+    if native_identity is not None:
+        from .native_http import native_routes
+
+        native_routes(app, native_identity, hook_authorize, native_flow)
 
     return app

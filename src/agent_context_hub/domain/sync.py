@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from .archive import ArchiveGap, RecordPointer
 from .errors import ErrorCode, HubError
 from .intervals import advance_confirmed_prefix, merge_coverage
+from .inventory import inventory_scope
 from .models import ByteRange, ConfirmedByteOffset, NativeIdentity, ObjectRef, ProjectKey
 from .projects import ClientProject
 
@@ -79,6 +80,16 @@ class BoundSource:
     baseline_end: int
     workdir: ProjectKey
     workspace_key: str | None = None
+    scope_key: ProjectKey | None = None
+    active_boundary: int | None = None
+
+    @property
+    def lock_key(self) -> ProjectKey:
+        return self.scope_key or self.workdir
+
+    @property
+    def boundary(self) -> int:
+        return self.baseline_end if self.active_boundary is None else self.active_boundary
 
 
 @dataclass(frozen=True)
@@ -114,6 +125,14 @@ class ProjectScope:
 
 
 @dataclass(frozen=True)
+class BranchOrder:
+    displayed_revision: int
+    left_snapshot: str
+    right_snapshot: str
+    choice: str
+
+
+@dataclass(frozen=True)
 class Pair:
     pair_id: str
     project: ProjectKey
@@ -135,6 +154,7 @@ class Pair:
     claude_desktop_id: str | None = None
     left_project: ClientProject | None = None
     right_project: ClientProject | None = None
+    last_order: BranchOrder | None = None
 
     def member(self, side: str) -> BoundSource:
         if side not in ("left", "right"):
@@ -178,6 +198,7 @@ class Delivery:
     transform_version: int = 1
     # Renewable observation attached to this batch, not part of its immutable body.
     identity_probe_id: str | None = None
+    superseded_by: str | None = None
 
     def __post_init__(self) -> None:
         states = {
@@ -190,8 +211,11 @@ class Delivery:
             "reference_complete",
             "delivery_unknown",
             "blocked",
+            "superseded",
         }
         if self.status not in states or self.side not in ("left", "right") or self.revision < 1:
+            raise HubError(ErrorCode.INVALID_INPUT)
+        if (self.status == "superseded") != (self.superseded_by is not None):
             raise HubError(ErrorCode.INVALID_INPUT)
         if not self.items or len(self.item_spans) != len(self.items) or self.body.size <= 0:
             raise HubError(ErrorCode.INVALID_INPUT)
@@ -307,7 +331,12 @@ def bind(view: SourceView) -> BoundSource:
         view.complete_end,
         view.project,
         view.client_project.workspace_key if view.identity.endpoint == "claude" else None,
+        stable_scope(view.client_project),
     )
+
+
+def stable_scope(project: ClientProject) -> ProjectKey | None:
+    return inventory_scope(project)
 
 
 def confirm_pair(
@@ -381,16 +410,21 @@ def check_extension(bound: BoundSource, view: SourceView) -> None:
         raise HubError(ErrorCode.TARGET_CHANGED)
 
 
-def extend_pair(pair: Pair, left: SourceView, right: SourceView, copies: frozenset[str]) -> Pair:
+def extend_pair(
+    pair: Pair,
+    left: SourceView,
+    right: SourceView,
+    copies: frozenset[str],
+    *,
+    order: str | None = None,
+) -> Pair:
     if pair.state != "active":
         raise HubError(ErrorCode.PAIRING_REQUIRED)
     check_extension(pair.left, left)
     check_extension(pair.right, right)
     if left.title is None or right.title is None or left.title.strip() != right.title.strip():
         raise HubError(ErrorCode.TARGET_CHANGED)
-    if blockers_after(left, pair.left.baseline_end) or blockers_after(
-        right, pair.right.baseline_end
-    ):
+    if blockers_after(left, pair.left.boundary) or blockers_after(right, pair.right.boundary):
         raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
     additions = []
     members = []
@@ -400,7 +434,7 @@ def extend_pair(pair: Pair, left: SourceView, right: SourceView, copies: frozens
             for i in view.items
             if i.origin not in old.seen
             and i.origin not in copies
-            and i.source_span.end > old.baseline_end
+            and i.source_span.end > old.boundary
         )
         additions.append(fresh)
         known = tuple(dict.fromkeys((*old.known, *(i.origin for i in fresh))))
@@ -414,14 +448,19 @@ def extend_pair(pair: Pair, left: SourceView, right: SourceView, copies: frozens
                 known=known,
             )
         )
-    if additions[0] and additions[1]:
+    if order is not None and (
+        order not in ("left_first", "right_first") or not additions[0] or not additions[1]
+    ):
+        raise HubError(ErrorCode.STALE_DECISION)
+    if additions[0] and additions[1] and order is None:
         raise HubError(ErrorCode.DIVERGED)
+    ordered = additions if order != "right_first" else list(reversed(additions))
     return replace(
         pair,
         left=members[0],
         right=members[1],
         title=left.title.strip(),
-        timeline=(*pair.timeline, *additions[0], *additions[1]),
+        timeline=(*pair.timeline, *ordered[0], *ordered[1]),
         revision=pair.revision + 1,
     )
 

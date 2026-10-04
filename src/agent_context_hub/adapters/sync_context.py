@@ -122,6 +122,7 @@ class ContextCodec:
         branch: str,
         copies: frozenset[str],
         controls: frozenset[str] = frozenset(),
+        bridge_controls: frozenset[str] = frozenset(),
     ) -> tuple[SourceView, tuple[bytes, ...]]:
         # The archive keeps an unfinished tail, but sync/branch anchors stop at complete records.
         selected = tuple(
@@ -176,6 +177,9 @@ class ContextCodec:
                 resolved.add((record.ordinal, "tool_result_representation_unresolved"))
             for part in record.parts:
                 key = origin(manifest, record, part.pointer)
+                if key in bridge_controls:
+                    excluded.append((record.ordinal, part.pointer, "verified_bridge_control"))
+                    continue
                 if key in controls:
                     excluded.append((record.ordinal, part.pointer, "verified_identity_control"))
                     continue

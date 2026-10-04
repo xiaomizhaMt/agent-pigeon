@@ -4,11 +4,14 @@ import json
 import sys
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 from agent_context_hub.domain.gating import GateContext, GateDecision, TitleState, evaluate_gate
+from agent_context_hub.domain.models import ProjectKey
 from agent_context_hub.infrastructure.runtime.codec import identity, mapping, string
 from agent_context_hub.infrastructure.runtime.files import atomic_write, json_bytes
+from agent_context_hub.infrastructure.runtime.offline import is_paused
 from agent_context_hub.infrastructure.runtime.paths import StoreLayout, normalized_project
 from agent_context_hub.infrastructure.storage.index import FileGateIndex
 
@@ -22,6 +25,12 @@ def render_result(
         store = mapping(json.loads(layout.child("identity.json").read_text(encoding="utf-8")))
         store_id = string(store["store_id"])
         snapshot = FileGateIndex(layout).read()
+        stable = ProjectKey("client-folder:" + context.project)
+        if not any(p.project == context.project for p in snapshot.projects) and any(
+            p.project == stable for p in snapshot.projects
+        ):
+            # --project names the configured installation folder, not a log's moving cwd.
+            context = replace(context, project=stable)
         decision = evaluate_gate(context, snapshot, now=time.time(), store_id=store_id)
     except Exception:
         decision = GateDecision(not context.enabled_scope, "index_unknown")
@@ -66,6 +75,8 @@ def run(layout: StoreLayout, project: Path, *, enabled_scope: bool) -> int:
         return 0
     result: dict[str, object] | None
     try:
+        if is_paused(layout, project):
+            return 0
         raw = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
         if len(raw) > MAX_INPUT_BYTES:
             raise ValueError("input_too_large")

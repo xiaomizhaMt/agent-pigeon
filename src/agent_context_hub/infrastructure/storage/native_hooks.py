@@ -1,0 +1,115 @@
+import json
+from dataclasses import asdict
+
+from pydantic import TypeAdapter
+
+from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.domain.native_hooks import HookAuthorization, HookObservation
+
+from .sqlite import SqliteState
+from .sync_codec import decode
+
+OBSERVATION = TypeAdapter(HookObservation)
+AUTHORIZATION = TypeAdapter(HookAuthorization)
+
+
+class SqliteHooks:
+    def __init__(self, state: SqliteState) -> None:
+        self.state = state
+
+    async def observe(self, value: HookObservation) -> None:
+        def write() -> None:
+            db = self.state._db()
+            old = db.execute(
+                "SELECT payload FROM hook_observations WHERE observation_id=?",
+                (value.observation_id,),
+            ).fetchone()
+            payload = json.dumps(asdict(value), ensure_ascii=False, allow_nan=False)
+            if old:
+                if old[0] != payload:
+                    raise HubError(ErrorCode.STALE_DECISION)
+                return
+            db.execute(
+                "INSERT INTO hook_observations VALUES(?,?,?,?,?)",
+                (
+                    value.observation_id,
+                    value.endpoint,
+                    value.native_id,
+                    value.desktop_id,
+                    payload,
+                ),
+            )
+
+        await self.state._run(lambda: self.state._transaction(self.state._view().generation, write))
+
+    async def observation(self, identifier: str) -> HookObservation:
+        def read() -> HookObservation:
+            row = (
+                self.state._db()
+                .execute(
+                    "SELECT payload FROM hook_observations WHERE observation_id=?", (identifier,)
+                )
+                .fetchone()
+            )
+            if row is None:
+                raise HubError(ErrorCode.NOT_FOUND)
+            value = decode(OBSERVATION, row[0])
+            if value.format_version != 1:
+                raise HubError(ErrorCode.STORAGE_CORRUPT)
+            return value
+
+        return await self.state._run(read)
+
+    async def latest(self, endpoint: str, identity: str) -> HookObservation | None:
+        def read() -> HookObservation | None:
+            # Claude is addressed by the stable desktop identity, Codex by its native task ID.
+            column = "desktop_id" if endpoint == "claude" else "native_id"
+            row = (
+                self.state._db()
+                .execute(
+                    f"SELECT payload FROM hook_observations WHERE endpoint=? AND {column}=? "
+                    "ORDER BY rowid DESC LIMIT 1",
+                    (endpoint, identity),
+                )
+                .fetchone()
+            )
+            if row is None:
+                return None
+            value = decode(OBSERVATION, row[0])
+            if value.format_version != 1:
+                raise HubError(ErrorCode.STORAGE_CORRUPT)
+            return value
+
+        return await self.state._run(read)
+
+    async def authorize(self, proof: HookAuthorization) -> None:
+        def write() -> None:
+            self.state._db().execute(
+                "INSERT INTO hook_authorizations VALUES(?,?,?)",
+                (
+                    proof.authorization_id,
+                    proof.pair_id,
+                    json.dumps(asdict(proof), ensure_ascii=False, allow_nan=False),
+                ),
+            )
+
+        await self.state._run(lambda: self.state._transaction(self.state._view().generation, write))
+
+    async def authorization(self, identifier: str) -> HookAuthorization:
+        def read() -> HookAuthorization:
+            row = (
+                self.state._db()
+                .execute(
+                    "SELECT payload FROM hook_authorizations WHERE authorization_id=?",
+                    (identifier,),
+                )
+                .fetchone()
+            )
+            if row is None:
+                raise HubError(ErrorCode.RUNTIME_IDENTITY_REQUIRED)
+            value = decode(AUTHORIZATION, row[0])
+            if value.format_version != 1:
+                raise HubError(ErrorCode.STORAGE_CORRUPT)
+            return value
+
+        return await self.state._run(read)

@@ -35,13 +35,12 @@ def probe_output(probe_id: str) -> str:
 
 
 class ClaudeProbeCodec:
-    def __init__(self, python: str, entry: tuple[str, ...], store: Path) -> None:
+    def __init__(
+        self, python: str, entry: tuple[str, ...], store: Path, *, frozen: bool = False
+    ) -> None:
         self.prefix = (
             python.replace("\\", "/"),
-            "-B",
-            "-X",
-            "utf8",
-            *entry,
+            *(() if frozen else ("-B", "-X", "utf8", *entry)),
             "--store",
             store.as_posix(),
             "identity-observe",

@@ -8,6 +8,7 @@ from agent_context_hub.domain.runtime_identity import PURPOSES, RuntimeAuthoriza
 from agent_context_hub.domain.sync import BoundSource, Delivery, Pair
 
 from .archives import ArchiveService
+from .native_identity import NativeIdentityService
 from .runtime_ports import ProbeCatalog, ProbeCodec
 from .service import HubService
 from .sync_ports import SyncCatalog
@@ -29,9 +30,11 @@ class RuntimeIdentityService:
         catalog: ProbeCatalog,
         codec: ProbeCodec,
         instance_id: str,
+        native: NativeIdentityService | None = None,
     ) -> None:
         self.hub, self.archives, self.pairs = hub, archives, pairs
         self.catalog, self.codec, self.instance_id = catalog, codec, instance_id
+        self.native = native
 
     async def request(self, pair: Pair, purpose: str) -> RuntimeProbe:
         if purpose not in PURPOSES or pair.state != ("proposed" if purpose == "bind" else "active"):
@@ -150,6 +153,11 @@ class RuntimeIdentityService:
         """Capacity/pointer/read controls reuse only this batch's current prepare observation."""
         if pair.issue == ErrorCode.RUNTIME_IDENTITY_CHANGED.value:
             raise HubError(ErrorCode.RUNTIME_IDENTITY_CHANGED)
+        if delivery.identity_probe_id and delivery.identity_probe_id.startswith("hook:"):
+            if self.native is None:
+                raise HubError(ErrorCode.RUNTIME_IDENTITY_REQUIRED)
+            await self.native.authorize_batch(pair, delivery)
+            return
         if delivery.identity_probe_id is None or pair.claude_desktop_id is None:
             raise HubError(ErrorCode.RUNTIME_IDENTITY_REQUIRED)
         probe = await self.catalog.get(delivery.identity_probe_id)

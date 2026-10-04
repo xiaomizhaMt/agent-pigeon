@@ -9,16 +9,28 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent_context_hub.adapters.controls import NativeControls
+from agent_context_hub.adapters.inheritance import NativeInheritance
 from agent_context_hub.adapters.receipts import NativeReceipts
 from agent_context_hub.adapters.runtime_identity import ClaudeProbeCodec
+from agent_context_hub.adapters.search import NativeTextFields
 from agent_context_hub.adapters.sync_context import ContextCodec
 from agent_context_hub.application.archives import ArchiveService
+from agent_context_hub.application.browsing import BrowseService
+from agent_context_hub.application.controls import ControlService
+from agent_context_hub.application.inventory import InventoryService
+from agent_context_hub.application.native_flow import NativeFlow
+from agent_context_hub.application.native_identity import NativeIdentityService
+from agent_context_hub.application.native_ports import CurrentClients
 from agent_context_hub.application.project_ports import ClientProjects
+from agent_context_hub.application.recovery import RecoveryService
 from agent_context_hub.application.runtime_identity import RuntimeIdentityService
 from agent_context_hub.application.service import HubService
 from agent_context_hub.application.sync import SyncService
 from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.infrastructure.client_inventory import LocalInventory, UnavailableInventory
 from agent_context_hub.infrastructure.client_projects import LocalClientProjects
+from agent_context_hub.infrastructure.native_clients import LocalCurrentClients
 from agent_context_hub.infrastructure.runtime.config import Settings
 from agent_context_hub.infrastructure.runtime.files import atomic_write, finish_io, json_bytes
 from agent_context_hub.infrastructure.runtime.instance import StoreInstance
@@ -31,9 +43,12 @@ from agent_context_hub.infrastructure.runtime.primitives import (
 from agent_context_hub.infrastructure.sources import LocalSources
 from agent_context_hub.infrastructure.storage.archive_catalog import SqliteArchives
 from agent_context_hub.infrastructure.storage.archive_codec import ArchiveCodec
+from agent_context_hub.infrastructure.storage.controls import SqliteControls
 from agent_context_hub.infrastructure.storage.delivery_files import FileDeliveries
 from agent_context_hub.infrastructure.storage.index import FileGateIndex
+from agent_context_hub.infrastructure.storage.native_hooks import SqliteHooks
 from agent_context_hub.infrastructure.storage.objects import FileObjects
+from agent_context_hub.infrastructure.storage.recovery import SqliteRecovery
 from agent_context_hub.infrastructure.storage.runtime_probes import SqliteProbes
 from agent_context_hub.infrastructure.storage.sqlite import SqliteState
 from agent_context_hub.infrastructure.storage.sync_catalog import SqliteSync
@@ -50,6 +65,13 @@ class Runtime:
     port: int
     archives: ArchiveService
     sync: SyncService
+    browsing: BrowseService
+    inventory: InventoryService
+    native_identity: NativeIdentityService | None
+    hook_token: str
+    native_flow: NativeFlow | None
+    controls: ControlService
+    recovery: RecoveryService | None
 
 
 def application_root() -> Path:
@@ -78,7 +100,11 @@ def _identity(layout: StoreLayout) -> str:
 
 @contextlib.asynccontextmanager
 async def assembled(
-    settings: Settings, port: int, *, projects: ClientProjects | None = None
+    settings: Settings,
+    port: int,
+    *,
+    projects: ClientProjects | None = None,
+    current_clients: CurrentClients | None = None,
 ) -> AsyncIterator[Runtime]:
     layout = StoreLayout.resolve(settings.store, application_root=application_root())
     await asyncio.to_thread(layout.initialize)
@@ -89,8 +115,9 @@ async def assembled(
             state, FileGateIndex(layout), SystemClock(), RandomIds(), FileDiagnostics(layout)
         )
         objects = FileObjects(layout)
+        local_sources = LocalSources(settings.source_roots, forbidden=layout.root)
         archives = ArchiveService(
-            LocalSources(settings.source_roots, forbidden=layout.root),
+            local_sources,
             objects,
             SqliteArchives(state),
             ArchiveCodec(),
@@ -110,9 +137,42 @@ async def assembled(
             archives,
             sync_catalog,
             SqliteProbes(state),
-            ClaudeProbeCodec(sys.executable, entry, layout.root),
+            ClaudeProbeCodec(
+                sys.executable, entry, layout.root, frozen=bool(getattr(sys, "frozen", False))
+            ),
             instance_id,
         )
+        client_projects = (
+            projects
+            if projects is not None
+            else LocalClientProjects(
+                settings.codex_state, settings.claude_metadata_roots, settings.claude_desktop_ids
+            )
+        )
+        if current_clients is None and isinstance(client_projects, LocalClientProjects):
+            current_clients = LocalCurrentClients(client_projects, local_sources)
+        native_identity = (
+            NativeIdentityService(
+                service,
+                archives,
+                sync_catalog,
+                SqliteHooks(state),
+                current_clients,
+                settings.native_scopes,
+                instance_id,
+            )
+            if current_clients is not None and settings.native_scopes
+            else None
+        )
+        runtime_identity.native = native_identity
+        control_prefix = (
+            sys.executable.replace("\\", "/"),
+            *(() if getattr(sys, "frozen", False) else ("-B", "-X", "utf8", *entry)),
+            "--store",
+            layout.root.as_posix(),
+        )
+        controls = ControlService(service, SqliteControls(state), NativeControls(control_prefix))
+        recovery_catalog = SqliteRecovery(state)
         sync = SyncService(
             service,
             archives,
@@ -123,11 +183,23 @@ async def assembled(
             FileDeliveries(layout),
             RandomIds(),
             runtime_identity,
-            projects
-            if projects is not None
-            else LocalClientProjects(
-                settings.codex_state, settings.claude_metadata_roots, settings.claude_desktop_ids
-            ),
+            client_projects,
+            controls=controls,
+            recoveries=recovery_catalog,
+        )
+        inventory = InventoryService(
+            service,
+            LocalInventory(client_projects)
+            if isinstance(client_projects, LocalClientProjects)
+            else UnavailableInventory(),
+        )
+        native_flow = NativeFlow(native_identity, sync, inventory) if native_identity else None
+        if native_identity is not None and native_flow is not None:
+            native_identity.binding_check = native_flow.check_binding
+        recovery = (
+            RecoveryService(sync, native_identity, recovery_catalog, NativeInheritance())
+            if native_identity
+            else None
         )
         runtime = Runtime(
             service,
@@ -139,6 +211,13 @@ async def assembled(
             port,
             archives,
             sync,
+            BrowseService(archives, NativeTextFields()),
+            inventory,
+            native_identity,
+            secrets.token_urlsafe(32),
+            native_flow,
+            controls,
+            recovery,
         )
         heartbeat: asyncio.Task[None] | None = None
         collector: asyncio.Task[None] | None = None
@@ -158,6 +237,7 @@ async def assembled(
                             "host": "127.0.0.1",
                             "port": port,
                             "token": runtime.token,
+                            "hook_token": runtime.hook_token,
                         }
                     ),
                 )
@@ -182,8 +262,13 @@ async def assembled(
                     await asyncio.sleep(2)
 
             collector = asyncio.create_task(collect())
+            service._log("service_started", instance_id=instance_id, port=port)
             yield runtime
+        except BaseException:
+            service._log("service_interrupted", instance_id=instance_id)
+            raise
         finally:
+            service._log("service_stopping", instance_id=instance_id)
             if heartbeat is not None:
                 heartbeat.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -199,6 +284,7 @@ async def assembled(
                 current = json.loads(descriptor.read_text(encoding="utf-8"))
                 if current.get("instance_id") == runtime.instance_id:
                     descriptor.unlink()
+            service._log("service_stopped", instance_id=instance_id)
 
 
 async def serve(settings: Settings) -> None:
@@ -225,6 +311,14 @@ async def serve(settings: Settings) -> None:
                         port=port,
                         archives=runtime.archives,
                         sync=runtime.sync,
+                        browsing=runtime.browsing,
+                        store_directory=str(runtime.layout.root),
+                        inventory=runtime.inventory,
+                        native_identity=runtime.native_identity,
+                        hook_token=runtime.hook_token,
+                        native_flow=runtime.native_flow,
+                        controls=runtime.controls,
+                        recovery=runtime.recovery,
                         on_shutdown=stopping.set,
                     ),
                     host="127.0.0.1",

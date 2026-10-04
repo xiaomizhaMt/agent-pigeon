@@ -2,9 +2,12 @@
 
 Windows 本机的 Agent 上下文接续工具，目标是保留原始讨论，并在已绑定的原生会话中补齐缺失内容。
 
-当前提供本地服务、确认面板，以及 P2 的只读会话发现、选定来源归档、分页浏览和校验。
+当前提供本地服务、确认面板、只读会话发现、选定来源归档、分页浏览、原文检索和校验，
+以及经面板确认的配对、固定批次和原生读取回执核对。
 支持已识别的 Codex／Claude JSONL 形态；未知记录、缺失依赖和分支歧义会保留并报告。
-**尚未启用原生 hook、真实会话配对或历史投递，不代表完整上下文接续已经完成。**
+**自动 hook 接续默认关闭。** 已实现可选的原生入口、身份采集和经确认的日志迁移；
+真实 Claude hook 的身份变量继承已有单次样本，完整自动接续仍待客户端验收。
+显式接续已验证最小本机往返；长历史、容量判断、真实日志迁移和最终界面仍需验证。
 测试、实验、验证记录和测试专用工作流保留在维护者本地，不随 Git 仓库发布。
 运行和构建不依赖这些本地资料；合成实验成功不能替代真实客户端验收。
 
@@ -26,8 +29,8 @@ Windows 本机的 Agent 上下文接续工具，目标是保留原始讨论，�
 & $ProjectPython -X utf8 scripts/run_hub.py --store $Store open
 ~~~
 
-确认检查只生成合成请求，不连接真实会话。关闭面板不会做出选择；选择保存在 SQLite，
-不等同于会话已配对或正文已接收。CLI 可以提出请求，不能直接替面板确认。
+`doctor --request-confirmation` 只生成合成检查请求。关闭面板不会做出选择；
+配对与容量选择不等同于正文已接收。CLI 可以提出请求，不能直接替面板确认。
 需要关闭服务时运行 `stop`，或在服务终端按 Ctrl+C。
 
 安装本项目包后也可使用 `python -m agent_context_hub` 和 `agent-context-hub` 命令。
@@ -54,6 +57,25 @@ Windows 本机的 Agent 上下文接续工具，目标是保留原始讨论，�
 普通浏览页只附本页缺口和全快照汇总，归档成功响应也不塞入整份缺口列表。
 
 来源覆盖、附件边界、持续采集与故障说明见 [归档使用说明](docs/archives.md)。
+
+## 检索、上下文包和本机工具入口
+
+~~~powershell
+& $ProjectPython -X utf8 scripts/run_hub.py --store $Store sources
+& $ProjectPython -X utf8 scripts/run_hub.py --store $Store scan
+& $ProjectPython -X utf8 scripts/run_hub.py --store $Store search '更正' --source $SnapshotId
+& $ProjectPython -X utf8 scripts/run_hub.py --store $Store pack $SnapshotId
+& $ProjectPython -X utf8 scripts/run_hub.py --store $Store mcp
+~~~
+
+`sources` 列出已选择的来源，`scan` 只补采这些来源。检索使用固定快照中的原始字符串，
+区分大小写，返回证据指针和分页游标。上下文包提供目录与未引用区间；可传入带证据的既有笔记，
+不会自动生成摘要。检索和包的计数范围为普通用户／助手／工具记录，不含 thinking 或配置内容。
+
+MCP 入口通过标准输入输出连接同一个本机服务，不另起业务实现。
+插件包先预览再生成；不会改写客户端全局配置或自动启用 hook。
+开发启动器和发布 EXE 的配置分开生成，不在公开清单里写开发者路径。
+详细命令、恢复边界和接口见 [接入说明](docs/integration.md)。
 
 ## 源码检查与构建
 

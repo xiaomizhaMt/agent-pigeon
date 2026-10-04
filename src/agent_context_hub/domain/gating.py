@@ -18,6 +18,7 @@ class GateContext:
     title: str | None
     # Supplied by the installation scope, not inferred from a broken index.
     enabled_scope: bool = True
+    desktop_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ class GateProject:
     peers: tuple[PeerTitles, ...] = ()
     inventory_complete: bool = False
     excluded: tuple[ExcludedCandidate, ...] = ()
+    related_desktops: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -85,12 +87,33 @@ def evaluate_gate(
     """Related/uncertain contexts stay blocked; P1 never declares a target synced."""
     if not context.enabled_scope:
         return GateDecision(True, "scope_disabled")
-    if snapshot is None or snapshot.store_id != store_id or snapshot.format_version != 1:
+    if snapshot is None or snapshot.store_id != store_id or snapshot.format_version not in (1, 2):
         return GateDecision(False, "index_unknown")
     if snapshot.expires_at <= now or now < snapshot.published_at:
         return GateDecision(False, "index_stale")
     if context.project in snapshot.reconciling:
         return GateDecision(False, "state_reconciling")
+    if context.desktop_id is not None and context.identity is not None:
+        desktop_related = tuple(
+            p for p in snapshot.projects if context.desktop_id in p.related_desktops
+        )
+        if desktop_related and not any(
+            (known.endpoint, known.session_id)
+            == (context.identity.endpoint, context.identity.session_id)
+            for p in desktop_related
+            for known in p.related
+        ):
+            return GateDecision(False, "runtime_identity_changed")
+    if context.identity is not None:
+        related_scopes = {
+            candidate.project
+            for candidate in snapshot.projects
+            for known in candidate.related
+            if (known.endpoint, known.session_id)
+            == (context.identity.endpoint, context.identity.session_id)
+        }
+        if related_scopes and context.project not in related_scopes:
+            return GateDecision(False, "target_changed")
     project = next((p for p in snapshot.projects if p.project == context.project), None)
     if project is None:
         # An installed scope cannot become unrelated merely by missing from an index.

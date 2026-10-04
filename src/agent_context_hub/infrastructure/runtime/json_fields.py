@@ -124,6 +124,25 @@ class JsonField:
         value = self.child(key)
         return None if value is None else value.value()
 
+    def keys(self, limit: int = 10000) -> tuple[str, ...]:
+        """Names only; used for an explicitly selected client membership map."""
+        doc, text = self.document, self.document.text
+        if text[self.start] != "{":
+            raise ValueError("metadata_object")
+        result: list[str] = []
+        pos = doc._ws(self.start + 1)
+        while text[pos] != "}":
+            if len(result) >= limit:
+                raise ValueError("metadata_limit")
+            end = doc._string_end(pos)
+            result.append(json.loads(text[pos:end]))
+            begin = doc._ws(doc._ws(end) + 1)
+            pos = doc._ws(doc._end(begin, 0))
+            if text[pos] == "}":
+                break
+            pos = doc._ws(pos + 1)
+        return tuple(result)
+
     def items(self, limit: int = 10000) -> tuple[JsonField, ...]:
         doc, text = self.document, self.document.text
         if text[self.start] != "[":

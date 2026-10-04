@@ -14,15 +14,36 @@ RECEIPT = TypeAdapter(NativeReceipt)
 
 
 def encode(value: Pair | Delivery | NativeReceipt) -> str:
-    return json.dumps(asdict(value), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    data = asdict(value)
+    if isinstance(value, Pair) and value.format_version < 5:
+        if value.last_order is not None or any(
+            member.scope_key is not None for member in (value.left, value.right)
+        ):
+            raise HubError(ErrorCode.STORAGE_CORRUPT)
+        data.pop("last_order")
+        for side in ("left", "right"):
+            data[side].pop("scope_key")
+            project = data.get(side + "_project")
+            if project is not None:
+                project.pop("display_directory")
+    if isinstance(value, Pair) and value.format_version < 6:
+        for side in ("left", "right"):
+            if data[side]["active_boundary"] is not None:
+                raise HubError(ErrorCode.STORAGE_CORRUPT)
+            data[side].pop("active_boundary")
+    if isinstance(value, Delivery) and value.format_version < 3:
+        if value.superseded_by is not None:
+            raise HubError(ErrorCode.STORAGE_CORRUPT)
+        data.pop("superseded_by")
+    return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
 def decode[T](adapter: TypeAdapter[T], raw: str) -> T:
     try:
         result = adapter.validate_json(raw, strict=True, extra="forbid")
-        if isinstance(result, Pair) and result.format_version not in (1, 2, 3, 4):
+        if isinstance(result, Pair) and result.format_version not in (1, 2, 3, 4, 5, 6):
             raise ValueError("unknown_version")
-        if isinstance(result, Delivery) and result.format_version not in (1, 2):
+        if isinstance(result, Delivery) and result.format_version not in (1, 2, 3):
             raise ValueError("unknown_version")
         if isinstance(result, Delivery) and result.transform_version not in (1, 2):
             raise ValueError("unknown_transform")
@@ -34,7 +55,13 @@ def decode[T](adapter: TypeAdapter[T], raw: str) -> T:
 def gate_projects(pairs: tuple[Pair, ...]) -> tuple[GateProject, ...]:
     projects: dict[ProjectKey, GateProject] = {}
     for pair in pairs:
-        for workdir in dict.fromkeys((pair.left.workdir, pair.right.workdir)):
+        claude_project = (
+            pair.left_project if pair.left.identity.endpoint == "claude" else pair.right_project
+        )
+        desktop_id = pair.claude_desktop_id or (
+            claude_project.desktop_id if claude_project else None
+        )
+        for workdir in dict.fromkeys((pair.left.lock_key, pair.right.lock_key)):
             old = projects.get(workdir, GateProject(workdir))
             projects[workdir] = GateProject(
                 workdir,
@@ -54,6 +81,14 @@ def gate_projects(pairs: tuple[Pair, ...]) -> tuple[GateProject, ...]:
                         if pair.state == "rejected"
                         else ()
                     ),
+                ),
+                tuple(
+                    dict.fromkeys(
+                        (
+                            *old.related_desktops,
+                            *((desktop_id,) if desktop_id and pair.state != "rejected" else ()),
+                        )
+                    )
                 ),
             )
     return tuple(projects.values())

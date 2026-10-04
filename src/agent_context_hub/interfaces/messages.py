@@ -1,0 +1,26 @@
+"""Safe, actionable explanations; never interpolate native record or exception text."""
+
+MESSAGES = {
+    "unsupported_format": "客户端记录格式尚未识别。原文已保留；请查看缺口并等待适配。",
+    "client_project_unknown": "项目归属证据不足或结构已变化。请重新核对客户端元数据，不接受手填。",
+    "client_project_ambiguous": "有多个同名且同项目的会话，无法唯一选择；请在客户端区分名称。",
+    "client_project_changed": "项目归属与确认时不同。配对已停止继续，需要核对原会话。",
+    "runtime_identity_required": "需要新的当前会话身份观察；此前的观察已过期或不可用。",
+    "runtime_identity_changed": "桌面任务对应的日志实例已变化，旧接收回执不能确认新实例。",
+    "target_changed": "目标身份、所选目录、标题或分支发生变化，需先核对。原批次和回执保留。",
+    "independent_work_on_both_sides": "两端都有独立新工作；已保留两条分支，等待明确的接续顺序。",
+    "delivery_unknown": "接收结果未知，不能自动重读或重发；请核对原批次的原生证据。",
+    "stale_decision": "页面显示的版本已过期，请重新读取后再选择。",
+    "metadata_unavailable": "客户端元数据不可读或格式未支持，项目归属保持未知。",
+    "workspace_metadata_conflict": "工作区字段互相矛盾，暂不能确认所选文件夹。",
+    "folder_evidence_missing": "缺少所选文件夹的正面证据，不能根据工作目录猜测归属。",
+    "scratch_metadata_conflict": "临时工作区字段不符合已验证结构，不能推断为无项目。",
+    "git_root_mismatch": "Git 根与所选文件夹不一致，此工作区形态尚未验证。",
+    "multiple_project_roots": "项目包含多个目录，尚不能唯一确定接续范围。",
+    "identity_metadata_ambiguous": "发现多个身份映射，暂不能确定唯一的桌面任务。",
+    "nonlocal_source": "此会话未被确认为受支持的本机会话。",
+}
+
+
+def message(code: str | None) -> str | None:
+    return MESSAGES.get(code) if code is not None else None

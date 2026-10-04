@@ -21,7 +21,7 @@ class Connection:
         return f"http://127.0.0.1:{self.port}"
 
 
-def connection(layout: StoreLayout) -> Connection:
+def connection(layout: StoreLayout, *, hook: bool = False) -> Connection:
     try:
         identity = mapping(json.loads(layout.child("identity.json").read_text(encoding="utf-8")))
         data = mapping(json.loads(layout.child("runtime.json").read_text(encoding="utf-8")))
@@ -30,7 +30,7 @@ def connection(layout: StoreLayout) -> Connection:
         if data["store_id"] != identity["store_id"]:
             raise ValueError("store_mismatch")
         port = integer(data["port"])
-        token = string(data["token"])
+        token = string(data["hook_token" if hook else "token"])
         if not 0 < port <= 65535 or len(token) < 32:
             raise ValueError("runtime_format")
         return Connection(port, token, string(data["instance_id"]))
@@ -39,14 +39,23 @@ def connection(layout: StoreLayout) -> Connection:
 
 
 def call(
-    target: Connection, path: str, *, post: bool = False, payload: object = None, timeout: float = 3
+    target: Connection,
+    path: str,
+    *,
+    post: bool = False,
+    payload: object = None,
+    timeout: float = 3,
+    hook: bool = False,
+    control: str | None = "cli",
 ) -> object:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def exchange(endpoint: str, authorized: bool, write: bool = False) -> object:
         headers = {"Content-Type": "application/json"}
         if authorized:
-            headers["X-ACH-Token"] = target.token
+            headers["X-ACH-Hook-Token" if hook else "X-ACH-Token"] = target.token
+            if control is not None and not hook:
+                headers["X-ACH-Control"] = control
         request = urllib.request.Request(
             target.base_url + endpoint,
             data=json_bytes({} if payload is None else payload) if write else None,

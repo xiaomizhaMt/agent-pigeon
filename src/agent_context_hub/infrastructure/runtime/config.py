@@ -2,7 +2,10 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent_context_hub.adapters.projects import windows_directory
 from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.domain.models import ProjectKey
+from agent_context_hub.domain.native_hooks import HookScope
 
 from .codec import integer, mapping, sequence, string
 
@@ -15,6 +18,7 @@ class Settings:
     codex_state: Path | None = None
     claude_metadata_roots: tuple[Path, ...] | None = None
     claude_desktop_ids: tuple[str, ...] | None = None
+    native_scopes: tuple[HookScope, ...] = ()
 
 
 def load_settings(
@@ -37,7 +41,14 @@ def load_settings(
             data = mapping(json.loads(path.read_text(encoding="utf-8")))
             if integer(data.get("format_version")) != 1:
                 raise HubError(ErrorCode.CONFIGURATION)
-            if set(data) - {"format_version", "store", "port", "source_roots", "client_metadata"}:
+            if set(data) - {
+                "format_version",
+                "store",
+                "port",
+                "source_roots",
+                "client_metadata",
+                "native_scopes",
+            }:
                 raise HubError(ErrorCode.CONFIGURATION)
             values.update({k: v for k, v in data.items() if k != "format_version"})
         chosen = store if store is not None else Path(string(values["store"]))
@@ -77,6 +88,29 @@ def load_settings(
             )
         ):
             raise HubError(ErrorCode.CONFIGURATION)
-        return Settings(chosen, chosen_port, roots, codex, claude, ids)
+        scopes = []
+        for value in sequence(values.get("native_scopes", [])):
+            scope = mapping(value)
+            if set(scope) != {"scope_id", "endpoint", "project", "identities"}:
+                raise HubError(ErrorCode.CONFIGURATION)
+            project = string(scope["project"])
+            if project != "client-projectless":
+                if not project.startswith("client-folder:"):
+                    raise HubError(ErrorCode.CONFIGURATION)
+                directory = windows_directory(project.removeprefix("client-folder:"))
+                if directory is None:
+                    raise HubError(ErrorCode.CONFIGURATION)
+                project = "client-folder:" + directory
+            scopes.append(
+                HookScope(
+                    string(scope["scope_id"]),
+                    string(scope["endpoint"]),
+                    ProjectKey(project),
+                    tuple(string(i) for i in sequence(scope["identities"])),
+                )
+            )
+        if len({s.scope_id for s in scopes}) != len(scopes):
+            raise HubError(ErrorCode.CONFIGURATION)
+        return Settings(chosen, chosen_port, roots, codex, claude, ids, tuple(scopes))
     except (OSError, ValueError, KeyError, TypeError, HubError) as exc:
         raise HubError(ErrorCode.CONFIGURATION) from exc

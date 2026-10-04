@@ -10,6 +10,7 @@ from agent_context_hub.domain.gating import (
     evaluate_gate,
     review_projects,
 )
+from agent_context_hub.domain.inventory import InventoryRead, inventory_projects, merge_inventory
 from agent_context_hub.domain.models import (
     NativeIdentity,
     ProjectKey,
@@ -45,6 +46,8 @@ class HubService:
         self._lock = asyncio.Lock()
         self._operations: set[asyncio.Task[object]] = set()
         self._closing = False
+        self._inventory: InventoryRead | None = None
+        self._inventory_at = 0.0
 
     def _log(self, event: str, **identifiers: str | int) -> None:
         try:
@@ -54,14 +57,29 @@ class HubService:
             pass
 
     def _snapshot(self, view: StateView, pending: tuple[ProjectKey, ...] = ()) -> GateSnapshot:
+        projects = review_projects(view.projects, view.requests)
+        expires = self.clock.now() + self.index_ttl
+        if self._inventory is not None:
+            fresh = 0 <= self.clock.now() - self._inventory_at < self.index_ttl
+            projects = merge_inventory(projects, inventory_projects(self._inventory), fresh)
+            if fresh:
+                expires = min(expires, self._inventory_at + self.index_ttl)
         return GateSnapshot(
             view.store_id,
             view.generation,
-            self.clock.now() + self.index_ttl,
-            review_projects(view.projects, view.requests),
+            expires,
+            projects,
             pending,
+            format_version=2,
             published_at=self.clock.now(),
         )
+
+    async def set_inventory(self, value: InventoryRead) -> None:
+        async with self._lock:
+            self._inventory = value
+            self._inventory_at = self.clock.now()
+            await self._publish(await self.state.view())
+        self._log("inventory_observed", complete=int(value.complete), members=len(value.members))
 
     async def _publish(self, view: StateView, pending: tuple[ProjectKey, ...] = ()) -> None:
         try:

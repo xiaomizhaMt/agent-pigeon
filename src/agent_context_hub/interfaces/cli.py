@@ -22,19 +22,69 @@ def main() -> int:
     commands.add_parser("requests", help="查看确认请求")
     commands.add_parser("open", help="打开本机确认面板")
     commands.add_parser("stop", help="正常关闭本地服务")
+    commands.add_parser("mcp", help="标准输入输出 MCP；连接既有本机服务，不启动模型")
+    commands.add_parser("inventory", help="显式读取两端本机会话元数据清单；不选择归档")
+    commands.add_parser("drafts", help="离线列出被拦草稿；不输出正文")
+    draft = commands.add_parser("draft", help="离线取回一条草稿原话；不会自动重发")
+    draft.add_argument("draft_id")
+    for name in ("pause", "resume"):
+        control = commands.add_parser(name, help="离线暂停／恢复本项目桥接；不改变接收水位")
+        pause_target = control.add_mutually_exclusive_group(required=True)
+        pause_target.add_argument("--project", type=Path)
+        pause_target.add_argument("--scope", help="只暂停／恢复这个已配置的原生入口")
+    plugin = commands.add_parser("plugin", help="预览、生成和移除仅由本工具拥有的插件包")
+    actions = plugin.add_subparsers(dest="action", required=True)
+    preview = actions.add_parser("preview", help="仅预览文件和哈希；不安装到客户端")
+    preview.add_argument("--endpoint", choices=("codex", "claude"), required=True)
+    preview.add_argument("--destination", type=Path, required=True)
+    launcher = preview.add_mutually_exclusive_group(required=True)
+    launcher.add_argument("--python", type=Path)
+    launcher.add_argument("--core", type=Path)
+    preview.add_argument("--entry", type=Path)
+    preview.add_argument("--out", type=Path, help="另存 UTF-8 审阅计划；目标必须不存在")
+    preview.add_argument("--service-config", type=Path, help="插件使用的本机服务配置")
+    preview.add_argument("--native-scope", help="同时包装配置中明确启用的原生入口；仍需客户端信任")
+    apply = actions.add_parser("apply", help="按已审阅计划的哈希生成新插件目录")
+    apply.add_argument("--plan", type=Path, required=True)
+    apply.add_argument("--sha256", required=True)
+    remove_preview = actions.add_parser("remove-preview")
+    remove_preview.add_argument("--destination", type=Path, required=True)
+    remove = actions.add_parser("remove")
+    remove.add_argument("--destination", type=Path, required=True)
+    remove.add_argument("--sha256", required=True)
     doctor = commands.add_parser("doctor", help="检查本地服务")
     doctor.add_argument("--request-confirmation", action="store_true", help="提交合成确认流程检查")
     hook = commands.add_parser("hook", help="规范化事件入口；真实客户端接入尚未启用")
     hook.add_argument("--project", type=Path, required=True)
     hook.add_argument("--enabled-scope", action="store_true")
+    native_hook = commands.add_parser("native-hook", help="已配置范围的原生 UserPromptSubmit 入口")
+    native_hook.add_argument("--scope", required=True)
     sessions = commands.add_parser(
         "list-sessions", aliases=["list_sessions"], help="只读发现会话；不自动归档"
     )
     sessions.add_argument("--source", action="append", default=[])
     archive = commands.add_parser("archive", help="选择并完整归档一个源文件，随后持续采集")
     archive.add_argument("path", type=Path)
-    commands.add_parser("archives", help="查看已选来源、最新快照及采集错误")
-    commands.add_parser("refresh", help="补采已选择来源，不触发同步")
+    archive_key = commands.add_parser(
+        "archive-source", help="按刚发现的来源标识归档，不输出私有路径"
+    )
+    archive_key.add_argument("source_key")
+    commands.add_parser("archives", aliases=["sources"], help="查看已选来源、最新快照及采集错误")
+    commands.add_parser("refresh", aliases=["scan"], help="补采已选择来源，不触发同步")
+    search = commands.add_parser("search", help="在固定归档中按原文字串检索；不经过摘要")
+    search.add_argument("query")
+    search.add_argument("--source", required=True, help="固定快照 ID")
+    search.add_argument("--branch", default="all")
+    search.add_argument("--cursor", help="上次返回的 next_cursor JSON")
+    search.add_argument("--limit", type=int, default=20)
+    pack = commands.add_parser("pack", help="原文目录、既有提炼及未引用区间；不生成摘要")
+    pack.add_argument("snapshot")
+    pack.add_argument("--branch", default="all")
+    pack.add_argument("--notes", type=Path, help="带原文指针的既有提炼 JSON 文件")
+    pack.add_argument("--start", type=int, default=0)
+    pack.add_argument("--limit", type=int, default=20)
+    verify_pack = commands.add_parser("verify-pack", help="核对上下文包指针、目录和覆盖声明")
+    verify_pack.add_argument("path", type=Path)
     show = commands.add_parser(
         "show", aliases=["read-session", "read_session"], help="按固定快照分页列出原文指针"
     )
@@ -108,6 +158,19 @@ def main() -> int:
             from .hook import run
 
             return run(layout, args.project, enabled_scope=args.enabled_scope)
+        if args.command == "native-hook":
+            from .native_hook import run as native_run
+
+            return native_run(settings, layout, args.scope)
+        if args.command == "mcp":
+            from .mcp import run as run_mcp
+
+            return run_mcp(layout)
+        if args.command in ("drafts", "draft", "pause", "resume", "plugin"):
+            from .local_cli import dispatch as local_dispatch
+
+            sys.stdout.buffer.write(json_bytes(local_dispatch(layout, args)))
+            return 0
         from agent_context_hub.infrastructure.runtime.client import call, connection
 
         target = connection(layout)
@@ -132,8 +195,14 @@ def main() -> int:
             "list-sessions",
             "list_sessions",
             "archive",
+            "archive-source",
             "archives",
+            "sources",
             "refresh",
+            "scan",
+            "search",
+            "pack",
+            "verify-pack",
             "show",
             "read-session",
             "read_session",
@@ -155,6 +224,8 @@ def main() -> int:
             result = {"opened": True}
         elif args.command == "requests":
             result = call(target, "/v1/requests")
+        elif args.command == "inventory":
+            result = call(target, "/v1/inventory/refresh", post=True, timeout=60)
         elif args.command == "doctor" and args.request_confirmation:
             result = call(target, "/v1/diagnostic-request", post=True)
         elif args.command == "stop":
@@ -166,8 +237,8 @@ def main() -> int:
     except KeyboardInterrupt:
         return 130
     except HubError as exc:
-        if args.command == "hook":
-            if args.enabled_scope:
+        if args.command in ("hook", "native-hook"):
+            if args.command == "native-hook" or args.enabled_scope:
                 sys.stdout.buffer.write(
                     json_bytes(
                         {
@@ -183,8 +254,8 @@ def main() -> int:
         sys.stderr.buffer.write(json_bytes(details))
         return 1
     except OSError, json.JSONDecodeError:
-        if args.command == "hook":
-            if args.enabled_scope:
+        if args.command in ("hook", "native-hook"):
+            if args.command == "native-hook" or args.enabled_scope:
                 sys.stdout.buffer.write(
                     json_bytes(
                         {

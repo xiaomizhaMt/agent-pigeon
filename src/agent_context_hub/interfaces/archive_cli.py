@@ -23,10 +23,56 @@ def dispatch(target: Connection, args: argparse.Namespace) -> object:
                 payload={"path": str(args.path.resolve())},
                 timeout=60,
             )
-        if args.command == "archives":
+        if args.command == "archive-source":
+            return call(
+                target,
+                "/v1/archive/select-key",
+                post=True,
+                payload={"source_key": args.source_key},
+                timeout=60,
+            )
+        if args.command in ("archives", "sources"):
             return call(target, "/v1/archive/selected")
-        if args.command == "refresh":
+        if args.command in ("refresh", "scan"):
             return call(target, "/v1/archive/refresh", post=True, timeout=60)
+        if args.command == "search":
+            return call(
+                target,
+                "/v1/search",
+                post=True,
+                timeout=60,
+                payload={
+                    "snapshot_id": str(UUID(args.source)),
+                    "query": args.query,
+                    "branch": args.branch,
+                    "limit": args.limit,
+                    "cursor": json.loads(args.cursor) if args.cursor else None,
+                },
+            )
+        if args.command == "pack":
+            return call(
+                target,
+                "/v1/pack",
+                post=True,
+                timeout=60,
+                payload={
+                    "snapshot_id": str(UUID(args.snapshot)),
+                    "branch": args.branch,
+                    "notes": json.loads(args.notes.read_text(encoding="utf-8"))
+                    if args.notes
+                    else [],
+                    "start": args.start,
+                    "limit": args.limit,
+                },
+            )
+        if args.command == "verify-pack":
+            return call(
+                target,
+                "/v1/pack/verify",
+                post=True,
+                timeout=60,
+                payload=json.loads(args.path.read_text(encoding="utf-8")),
+            )
         if args.command in ("gaps", "branches", "dependencies"):
             return call(
                 target,

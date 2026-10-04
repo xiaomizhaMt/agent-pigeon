@@ -81,7 +81,7 @@ def review_request(value: object) -> ReviewRequest:
 
 def gate_snapshot(value: object) -> GateSnapshot:
     data = mapping(value)
-    if integer(data.get("format_version")) != 1:
+    if integer(data.get("format_version")) not in (1, 2):
         raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
     generation = integer(data["generation"])
     if generation < 0:
@@ -115,6 +115,7 @@ def gate_snapshot(value: object) -> GateSnapshot:
                     )
                     for e in sequence(project.get("excluded", []))
                 ),
+                tuple(string(i) for i in sequence(project.get("related_desktops", []))),
             )
         )
     return GateSnapshot(
@@ -123,5 +124,6 @@ def gate_snapshot(value: object) -> GateSnapshot:
         number(data["expires_at"]),
         tuple(projects),
         tuple(ProjectKey(string(i)) for i in sequence(data["reconciling"])),
+        format_version=integer(data["format_version"]),
         published_at=number(data["published_at"]),
     )

@@ -1,6 +1,6 @@
 """Client membership observations, independent of working-directory heuristics."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .errors import ErrorCode, HubError
 
@@ -16,6 +16,7 @@ class ClientProject:
     issue: str | None = "metadata_unavailable"
     # Opaque originCwd fingerprint; scratch paths may contain account identifiers.
     workspace_key: str | None = None
+    display_directory: str | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.kind not in ("project", "projectless", "unknown"):
@@ -23,7 +24,10 @@ class ClientProject:
         if self.kind == "project":
             if not all((self.name, self.project_id, self.directory)):
                 raise HubError(ErrorCode.INVALID_INPUT)
-        elif any(value is not None for value in (self.name, self.project_id, self.directory)):
+        elif any(
+            value is not None
+            for value in (self.name, self.project_id, self.directory, self.display_directory)
+        ):
             raise HubError(ErrorCode.INVALID_INPUT)
         if self.kind != "unknown" and (self.issue is not None or self.evidence == "unknown"):
             raise HubError(ErrorCode.INVALID_INPUT)

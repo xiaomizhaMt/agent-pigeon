@@ -48,6 +48,7 @@ class StoreLayout:
         layout.child("objects", "ff", "f" * 62)
         layout.child("tmp", "f" * 32 + ".tmp")
         layout.child("backups", "state-0000000000000000.sqlite")
+        layout.child("pause-scope-" + "f" * 64 + ".json")
         return layout
 
     def child(self, *parts: str) -> Path:

@@ -140,6 +140,7 @@ class ArchiveService:
         self._operations: set[asyncio.Task[object]] = set()
         self._closing = False
         self._observations: dict[str, tuple[FileObservation, float]] = {}
+        self._discovered: dict[str, tuple[SourceSession, float]] = {}
 
     def _log(self, event: str, **identifiers: str | int) -> None:
         try:
@@ -163,7 +164,24 @@ class ArchiveService:
         return await asyncio.shield(task)
 
     async def list_sessions(self, roots: tuple[str, ...] = ()) -> Discovery:
-        return await self.sources.list_sessions(roots)
+        found = await self.sources.list_sessions(roots)
+        now = self.clock.now()
+        self._discovered = {
+            self.sources.source_key(source): (source, now) for source in found.sessions
+        }
+        return found
+
+    async def select_discovered(self, source_key: str) -> SnapshotManifest:
+        item = self._discovered.get(source_key)
+        if item is None or not 0 <= self.clock.now() - item[1] < 300:
+            raise HubError(ErrorCode.STALE_DECISION)
+        source = await self.sources.probe(item[0].source_locator)
+        if self.sources.source_key(source) != source_key:
+            raise HubError(ErrorCode.TARGET_CHANGED)
+        # The normal selection path re-probes and persists the source; never trust a caller path.
+        return await self._complete(
+            self._select_and_capture(source.source_locator, expected_key=source_key)
+        )
 
     async def selected(self) -> tuple[SelectedSource, ...]:
         return await self.catalog.selected()
@@ -171,10 +189,14 @@ class ArchiveService:
     async def archive_selected(self, locator: str) -> SnapshotManifest:
         return await self._complete(self._select_and_capture(locator))
 
-    async def _select_and_capture(self, locator: str) -> SnapshotManifest:
+    async def _select_and_capture(
+        self, locator: str, *, expected_key: str | None = None
+    ) -> SnapshotManifest:
         async with self._lock:
             source = await self.sources.probe(locator)
             key = self.sources.source_key(source)
+            if expected_key is not None and key != expected_key:
+                raise HubError(ErrorCode.TARGET_CHANGED)
             await self.catalog.select(key, source)
             return await self._capture_checked(key, source)
 
@@ -206,6 +228,19 @@ class ArchiveService:
                 raise HubError(ErrorCode.STORAGE_CORRUPT)
             records.append((record, raw))
         return manifest, projection, tuple(records)
+
+    async def record_bytes(self, snapshot_id: str, record: RecordInfo) -> bytes:
+        """Verify one indexed record without materializing the whole native log."""
+        manifest = await self.manifest(snapshot_id)
+        projection = await self._projection(manifest)
+        if not 1 <= record.ordinal <= len(projection.records):
+            raise HubError(ErrorCode.NOT_FOUND)
+        if projection.records[record.ordinal - 1] != record:
+            raise HubError(ErrorCode.INSUFFICIENT_EVIDENCE)
+        raw = await self._range(manifest.objects, record.position)
+        if self.objects.digest(raw) != record.sha256:
+            raise HubError(ErrorCode.STORAGE_CORRUPT)
+        return raw
 
     @staticmethod
     def overview(manifest: SnapshotManifest) -> SnapshotOverview:

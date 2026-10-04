@@ -94,11 +94,18 @@ def codex_project(data: JsonField, session_id: str) -> ClientProject:
     entries = roots.items()
     if len(entries) != 1:
         return unknown("multiple_project_roots")
-    directory = windows_directory(entries[0].value())
+    raw_directory = entries[0].value()
+    directory = windows_directory(raw_directory)
     if directory is None:
         return unknown("unsupported_project_path")
     return ClientProject(
-        "project", name.strip(), project_id, directory, "codex-desktop/1", issue=None
+        "project",
+        name.strip(),
+        project_id,
+        directory,
+        "codex-desktop/1",
+        issue=None,
+        display_directory=str(raw_directory),
     )
 
 
@@ -181,4 +188,5 @@ def claude_project(
         desktop_id,
         None,
         workspace_key=workspace_key(origin),
+        display_directory=raw_directory,
     )

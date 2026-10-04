@@ -6,8 +6,10 @@ from dataclasses import asdict, replace
 from agent_context_hub.domain.archive import RecordInfo, SnapshotManifest
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.projects import ClientProject, matching_projects
+from agent_context_hub.domain.runtime_identity import RuntimeAuthorization
 from agent_context_hub.domain.sync import (
     BoundSource,
+    BranchOrder,
     Chunk,
     Delivery,
     Exclusion,
@@ -24,11 +26,14 @@ from agent_context_hub.domain.sync import (
     credit_pair,
     extend_pair,
     missing_items,
+    stable_scope,
 )
 
 from .archives import ArchiveService
+from .controls import ControlService
 from .ports import ArchivePort, Identifiers
 from .project_ports import ClientProjects
+from .recovery_ports import RecoveryCatalog
 from .runtime_identity import RuntimeIdentityService
 from .service import HubService
 from .sync_ports import CapacityPort, DeliveryFiles, ReceiptReader, SyncCatalog, SyncCodec
@@ -50,6 +55,8 @@ class SyncService:
         identity: RuntimeIdentityService,
         projects: ClientProjects,
         capacity: CapacityPort | None = None,
+        controls: ControlService | None = None,
+        recoveries: RecoveryCatalog | None = None,
     ) -> None:
         self.hub = hub
         self.archives = archives
@@ -62,7 +69,24 @@ class SyncService:
         self.identity = identity
         self.projects = projects
         self.capacity = capacity
+        self.controls = controls
+        self.recoveries = recoveries
         self._lock = asyncio.Lock()
+
+    async def _authorize(
+        self, pair: Pair, purpose: str, side: str | None = None
+    ) -> RuntimeAuthorization:
+        if self.identity.native is not None:
+            try:
+                proof = await self.identity.native.authorize(pair, purpose, side)
+                if proof is not None:
+                    return proof
+            except HubError as exc:
+                if exc.code != ErrorCode.RUNTIME_IDENTITY_REQUIRED:
+                    raise
+                # A user-requested, freshly verified P3 collection remains available.
+                # Changes/conflicts above must never fall back around the pause.
+        return await self.identity.authorize(pair, purpose)
 
     def _log(self, event: str, pair: Pair, delivery: Delivery | None = None) -> None:
         fields: dict[str, str | int] = {
@@ -85,6 +109,7 @@ class SyncService:
         branch: str | None = None,
         bound: BoundSource | None = None,
         copies: frozenset[str] = frozenset(),
+        pair_id: str | None = None,
     ) -> SourceView:
         manifest, projection, records = await self.archives.evidence(snapshot)
         if bound:
@@ -123,7 +148,33 @@ class SyncService:
         ):
             raise HubError(ErrorCode.AMBIGUOUS_BRANCH)
         controls = await self.identity.controls(manifest, records)
-        value, bodies = self.codec.render(manifest, projection, records, branch, copies, controls)
+        aliases = (
+            {
+                a.origin: a.canonical
+                for a in await self.recoveries.aliases(
+                    pair_id, manifest.source_key, manifest.source_generation
+                )
+            }
+            if self.recoveries is not None and pair_id is not None
+            else {}
+        )
+        copies = copies | frozenset(
+            raw for raw, canonical in aliases.items() if canonical in copies
+        )
+        bridge_controls = (
+            await self.controls.origins(manifest, records)
+            if self.controls is not None
+            else frozenset()
+        )
+        value, bodies = self.codec.render(
+            manifest, projection, records, branch, copies, controls, bridge_controls
+        )
+        value = replace(
+            value,
+            items=tuple(
+                replace(item, origin=aliases.get(item.origin, item.origin)) for item in value.items
+            ),
+        )
         for item, body in zip(value.items, bodies, strict=True):
             if await self.objects.put(body) != item.body:
                 raise HubError(ErrorCode.STORAGE_CORRUPT)
@@ -135,13 +186,15 @@ class SyncService:
             check_extension(bound, value)
             if any(
                 issue.code in ("rollback_view_unresolved", "branch_structure_unresolved")
-                and (issue.start is None or issue.start >= bound.baseline_end)
+                and (issue.start is None or issue.start >= bound.boundary)
                 for issue in value.blocking_issues
             ):
                 raise HubError(ErrorCode.TARGET_CHANGED)
         return value
 
-    async def _refresh(self, member: BoundSource, copies: frozenset[str]) -> SourceView:
+    async def _refresh(
+        self, member: BoundSource, copies: frozenset[str], pair_id: str | None = None
+    ) -> SourceView:
         original = await self.archives.manifest(member.snapshot)
         source = await self.archives.sources.probe(original.source.source_locator)
         if (
@@ -150,7 +203,7 @@ class SyncService:
         ):
             raise HubError(ErrorCode.TARGET_CHANGED)
         current = await self.archives.archive_selected(source.source_locator)
-        return await self.view(current.snapshot_id, bound=member, copies=copies)
+        return await self.view(current.snapshot_id, bound=member, copies=copies, pair_id=pair_id)
 
     async def project_sources(self) -> tuple[SourceView, ...]:
         views = []
@@ -266,13 +319,13 @@ class SyncService:
                 scope = self._scope(left.client_project, right.client_project)
             pair = Pair(
                 self.ids.new(),
-                left.project,
+                stable_scope(left.client_project) or left.project,
                 (left.title or "").strip(),
                 bind(left),
                 bind(right),
                 project_scope=scope,
                 scope_evidence="automatic_client_metadata/1",
-                format_version=4,
+                format_version=5,
                 left_project=left.client_project,
                 right_project=right.client_project,
             )
@@ -297,7 +350,7 @@ class SyncService:
                 self._log("pair_proposed", pair)
                 return pair
 
-            return await self.hub.change((pair.left.workdir, pair.right.workdir), write)
+            return await self.hub.change((pair.left.lock_key, pair.right.lock_key), write)
 
     async def decide_pair(
         self,
@@ -354,7 +407,7 @@ class SyncService:
                     "from_boundaries",
                 ):
                     raise HubError(ErrorCode.STALE_DECISION)
-                authorization = await self.identity.authorize(pair, "bind")
+                authorization = await self._authorize(pair, "bind")
                 left = await self._refresh(pair.left, frozenset())
                 right = await self._refresh(pair.right, frozenset())
                 await self._check_projects(pair, left, right)
@@ -374,7 +427,7 @@ class SyncService:
                 updated = replace(
                     updated,
                     claude_desktop_id=authorization.desktop_id,
-                    format_version=4,
+                    format_version=5,
                     scope_evidence="automatic_client_metadata/1",
                 )
                 await self.catalog.save(
@@ -392,7 +445,7 @@ class SyncService:
                 self._log("pair_decided", updated)
                 return updated
 
-            return await self.hub.change((pair.left.workdir, pair.right.workdir), write)
+            return await self.hub.change((pair.left.lock_key, pair.right.lock_key), write)
 
     async def _copies(self, pair_id: str) -> frozenset[str]:
         return frozenset(
@@ -401,17 +454,88 @@ class SyncService:
             for key in (*r.call_origins, *r.result_origins)
         )
 
+    async def inspect_order(self, pair_id: str) -> tuple[Pair, SourceView, SourceView]:
+        """Archive a preview only; no ordering decision, coverage credit or delivery."""
+        async with self._lock:
+            pair = await self.catalog.pair(pair_id)
+            if pair.state != "active":
+                raise HubError(ErrorCode.PAIRING_REQUIRED)
+            if any(
+                d.status not in ("confirmed", "superseded")
+                for d in await self.catalog.deliveries(pair_id)
+            ):
+                raise HubError(ErrorCode.DELIVERY_UNKNOWN)
+            copies = await self._copies(pair_id)
+            left = await self._refresh(pair.left, copies, pair.pair_id)
+            right = await self._refresh(pair.right, copies, pair.pair_id)
+            await self._check_projects(pair, left, right)
+            # Full validation without persisting the proposed order.
+            extend_pair(pair, left, right, copies, order="left_first")
+            return pair, left, right
+
+    async def decide_order(self, pair_id: str, value: BranchOrder) -> Pair:
+        async with self._lock:
+            pair = await self.catalog.pair(pair_id)
+            if pair.last_order == value:
+                return pair
+            if pair.revision != value.displayed_revision or value.choice not in (
+                "left_first",
+                "right_first",
+            ):
+                raise HubError(ErrorCode.STALE_DECISION)
+
+            async def write() -> Pair:
+                if any(
+                    d.status not in ("confirmed", "superseded")
+                    for d in await self.catalog.deliveries(pair_id)
+                ):
+                    raise HubError(ErrorCode.DELIVERY_UNKNOWN)
+                await self._authorize(pair, "prepare")
+                copies = await self._copies(pair_id)
+                left = await self._refresh(pair.left, copies, pair.pair_id)
+                right = await self._refresh(pair.right, copies, pair.pair_id)
+                if (left.snapshot, right.snapshot) != (value.left_snapshot, value.right_snapshot):
+                    raise HubError(ErrorCode.STALE_DECISION)
+                await self._check_projects(pair, left, right)
+                updated = replace(
+                    extend_pair(pair, left, right, copies, order=value.choice),
+                    last_order=value,
+                    format_version=max(pair.format_version, 5),
+                )
+                await self.catalog.save(
+                    updated,
+                    pair.revision,
+                    decision=SyncDecision(
+                        pair_id,
+                        "independent_branch_order",
+                        value.displayed_revision,
+                        value.choice + ":" + value.left_snapshot + ":" + value.right_snapshot,
+                        self.hub.clock.now(),
+                    ),
+                )
+                self._log("branch_order_decided", updated)
+                return updated
+
+            return await self.hub.change((pair.left.lock_key, pair.right.lock_key), write)
+
     async def _eligible_target(self, pair: Pair, delivery: Delivery, purpose: str) -> SourceView:
+        member = pair.member(delivery.side)
+        if (
+            delivery.status == "superseded"
+            or delivery.target != member.identity
+            or delivery.target_generation != member.generation
+        ):
+            raise HubError(ErrorCode.TARGET_CHANGED)
         if purpose == "ack":
-            await self.identity.authorize(pair, "ack")
+            await self._authorize(pair, "ack", delivery.side)
         else:
             await self.identity.authorize_batch(pair, delivery)
         return await self._check_target(pair, delivery.side)
 
     async def _check_target(self, pair: Pair, side: str) -> SourceView:
         copies = await self._copies(pair.pair_id)
-        left = await self._refresh(pair.left, copies)
-        right = await self._refresh(pair.right, copies)
+        left = await self._refresh(pair.left, copies, pair.pair_id)
+        right = await self._refresh(pair.right, copies, pair.pair_id)
         await self._check_projects(pair, left, right)
         if (
             not left.title
@@ -432,10 +556,10 @@ class SyncService:
                 nonlocal pair
                 if pair.state != "active":
                     raise HubError(ErrorCode.PAIRING_REQUIRED)
-                authorization = await self.identity.authorize(pair, "prepare")
+                authorization = await self._authorize(pair, "prepare", side)
                 # Never create a replacement for a partial/unknown/reference batch.
                 for pending in await self.catalog.deliveries(pair_id):
-                    if pending.status != "confirmed":
+                    if pending.status not in ("confirmed", "superseded"):
                         if pending.side != side:
                             raise HubError(ErrorCode.DELIVERY_UNKNOWN)
                         await self._check_target(pair, side)
@@ -455,12 +579,17 @@ class SyncService:
                         )
                         return renewed
                 copies = await self._copies(pair_id)
-                left = await self._refresh(pair.left, copies)
-                right = await self._refresh(pair.right, copies)
+                left = await self._refresh(pair.left, copies, pair.pair_id)
+                right = await self._refresh(pair.right, copies, pair.pair_id)
                 await self._check_projects(pair, left, right)
                 evidence_cache: EvidenceCache = {}
                 for completed in await self.catalog.deliveries(pair_id):
-                    if completed.status == "confirmed":
+                    member = pair.member(completed.side)
+                    if (
+                        completed.status == "confirmed"
+                        and completed.target == member.identity
+                        and completed.target_generation == member.generation
+                    ):
                         await self._record_receipts(
                             pair,
                             completed,
@@ -514,7 +643,7 @@ class SyncService:
                         for issue in source_view.blocking_issues
                         if issue.record is not None
                         and issue.start is not None
-                        and issue.start < baseline.baseline_end
+                        and issue.start < baseline.boundary
                     )
                     exclusions.extend(
                         Exclusion(item.snapshot, item.ordinal, item.pointer, "verified_transfer")
@@ -531,7 +660,7 @@ class SyncService:
                                 item.snapshot, item.ordinal, item.pointer, "before_confirmed_scope"
                             )
                             for item in source_view.items
-                            if item.source_span.end <= baseline.baseline_end
+                            if item.source_span.end <= baseline.boundary
                         )
                 # No default runtime estimator has passed yet: production currently returns unknown.
                 delivery = Delivery(
@@ -557,7 +686,7 @@ class SyncService:
                 self._log("delivery_prepared", updated, delivery)
                 return delivery
 
-            return await self.hub.change((pair.left.workdir, pair.right.workdir), write)
+            return await self.hub.change((pair.left.lock_key, pair.right.lock_key), write)
 
     async def decide_capacity(self, delivery_id: str, revision: int, choice: str) -> Delivery:
         async with self._lock:
@@ -603,7 +732,7 @@ class SyncService:
                 self._log("delivery_choice_recorded", pair, updated)
                 return updated
 
-            return await self.hub.change((pair.left.workdir, pair.right.workdir), write)
+            return await self.hub.change((pair.left.lock_key, pair.right.lock_key), write)
 
     async def read_chunk(
         self, delivery_id: str, index: int, target_session: str
@@ -637,7 +766,7 @@ class SyncService:
                 )
                 return updated, raw
 
-            return await self.hub.change((pair.left.workdir, pair.right.workdir), read)
+            return await self.hub.change((pair.left.lock_key, pair.right.lock_key), read)
 
     async def reconcile(self, delivery_id: str) -> Delivery:
         async with self._lock:
@@ -650,7 +779,7 @@ class SyncService:
                 target = await self._eligible_target(pair, delivery, "ack")
                 return await self._record_receipts(pair, delivery, target, {})
 
-            return await self.hub.change((pair.left.workdir, pair.right.workdir), write)
+            return await self.hub.change((pair.left.lock_key, pair.right.lock_key), write)
 
     async def offer_chunk(self, delivery_id: str, index: int, target_session: str) -> Delivery:
         """Expose a verified native-read pointer without body in a control response."""
@@ -698,7 +827,7 @@ class SyncService:
                 )
                 return updated, chunks, next_start
 
-            return await self.hub.change((pair.left.workdir, pair.right.workdir), offer)
+            return await self.hub.change((pair.left.lock_key, pair.right.lock_key), offer)
 
     async def recover(self) -> None:
         await self.catalog.recover()
