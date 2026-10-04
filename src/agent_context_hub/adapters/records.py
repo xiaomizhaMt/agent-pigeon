@@ -61,6 +61,7 @@ class Interpretation:
     message_id: str | None = None
     message_role: str | None = None
     parent_relation: str = "parent"
+    nonblocking_issues: tuple[str, ...] = ()
 
 
 class RecordParser(Protocol):
@@ -103,7 +104,8 @@ async def project_records(
                     issue = "session_identity_mismatch"
             except ValueError, TypeError, RecursionError, OverflowError:
                 issue = "invalid_record"
-        issues = value.issues + ((issue,) if issue else ())
+        blocking_issues = value.issues + ((issue,) if issue else ())
+        issues = tuple(dict.fromkeys((*blocking_issues, *value.nonblocking_issues)))
         record = RecordInfo(
             ordinal,
             ByteRange(start, end),
@@ -122,7 +124,10 @@ async def project_records(
         )
         records.append(record)
         dependencies.extend(value.dependencies)
-        gaps.extend(ArchiveGap(code, start, end, ordinal) for code in issues)
+        gaps.extend(
+            ArchiveGap(code, start, end, ordinal, blocking=code in blocking_issues)
+            for code in issues
+        )
         pending.clear()
         start = end
         digest = hashlib.sha256()

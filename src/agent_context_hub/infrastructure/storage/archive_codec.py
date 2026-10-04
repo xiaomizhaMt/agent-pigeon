@@ -133,7 +133,7 @@ class ArchiveCodec:
             d = mapping(json.loads(raw.decode("utf-8")))
             version = integer(d["format_version"])
             parser_version = integer(d["parser_version"])
-            if (version, parser_version) not in ((1, 1), (2, 2), (2, 3)):
+            if (version, parser_version) not in ((1, 1), (2, 2), (2, 3), (2, 4), (2, 5)):
                 raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
             branches = []
             for item in sequence(d["branches"]):

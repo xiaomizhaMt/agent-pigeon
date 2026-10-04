@@ -3,7 +3,7 @@
 import math
 
 from agent_context_hub.domain.errors import ErrorCode, HubError
-from agent_context_hub.domain.gating import GateProject, GateSnapshot, PeerTitles
+from agent_context_hub.domain.gating import ExcludedCandidate, GateProject, GateSnapshot, PeerTitles
 from agent_context_hub.domain.models import (
     NativeIdentity,
     ProjectKey,
@@ -94,15 +94,27 @@ def gate_snapshot(value: object) -> GateSnapshot:
             peer = mapping(peer_item)
             peers.append(
                 PeerTitles(
-                    string(peer["endpoint"]), tuple(string(t) for t in sequence(peer["titles"]))
+                    string(peer["endpoint"]),
+                    tuple(string(t) for t in sequence(peer["titles"])),
+                    None if peer.get("identity") is None else identity(peer["identity"]),
                 )
             )
+            if peers[-1].identity is not None and peers[-1].identity.endpoint != peers[-1].endpoint:
+                raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
         projects.append(
             GateProject(
                 ProjectKey(string(project["project"])),
                 tuple(identity(i) for i in sequence(project["related"])),
                 tuple(peers),
                 boolean(project["inventory_complete"]),
+                tuple(
+                    ExcludedCandidate(
+                        identity(mapping(e)["left"]),
+                        identity(mapping(e)["right"]),
+                        string(mapping(e)["title"]),
+                    )
+                    for e in sequence(project.get("excluded", []))
+                ),
             )
         )
     return GateSnapshot(

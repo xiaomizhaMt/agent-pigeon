@@ -6,6 +6,19 @@ from agent_context_hub.domain.models import RecordKind as K
 from .records import Interpretation, obj, text
 
 
+def desktop_task_seed(payload: dict[str, object]) -> bool:
+    """Observed Desktop-created task text, with an item id but no invocation link."""
+    identifier = text(payload.get("id"))
+    return (
+        payload.get("type") == "function_call_output"
+        and payload.get("namespace") == "codex_app"
+        and payload.get("name") == "create_thread"
+        and bool(identifier and identifier.strip())
+        and "call_id" not in payload
+        and isinstance(payload.get("output"), str)
+    )
+
+
 class CodexRecords:
     def interpret(self, value: dict[str, object], ordinal: int) -> Interpretation:
         kind = value.get("type")
@@ -14,6 +27,7 @@ class CodexRecords:
         parts: list[ContentPart] = []
         dependencies: list[Dependency] = []
         issues: list[str] = []
+        notes: list[str] = []
         if kind == "response_item":
             if subtype == "message":
                 role = payload.get("role")
@@ -63,7 +77,10 @@ class CodexRecords:
                 )
                 if payload.get("truncated") is True:
                     issues.append("source_output_truncated")
-                if not text(payload.get("call_id")) or not isinstance(
+                if desktop_task_seed(payload):
+                    # Preserve the text and real item identity. Never synthesize call_id.
+                    notes.append("codex_task_seed_call_unlinked")
+                elif not text(payload.get("call_id")) or not isinstance(
                     payload.get("output"), (str, list)
                 ):
                     issues.append("incomplete_tool_result")
@@ -119,6 +136,7 @@ class CodexRecords:
             version=text(payload.get("cli_version")) if kind == "session_meta" else None,
             dependencies=tuple(dependencies),
             issues=tuple(issues),
+            nonblocking_issues=tuple(notes),
         )
 
     def branches(self, records: tuple[RecordInfo, ...]) -> tuple[BranchView, ...]:

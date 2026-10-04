@@ -32,6 +32,33 @@ def dependency(value: object, ordinal: int, pointer: str) -> tuple[Dependency, .
     return ()
 
 
+def instructions_snapshot(attachment: dict[str, object]) -> bool:
+    """Recognize the observed configuration snapshot, never follow its file paths.
+
+    An unfamiliar field or incomplete file entry stays unknown. File contents (including
+    empty files) are archived verbatim, but are not ordinary transferable context.
+    """
+    files = attachment.get("files")
+    return (
+        set(attachment) == {"type", "files", "changed", "reason"}
+        and attachment["type"] == "instructions"
+        and type(attachment["changed"]) is bool
+        and isinstance(attachment["reason"], str)
+        and isinstance(files, list)
+        and bool(files)
+        and all(
+            isinstance(item, dict)
+            and set(item) == {"path", "type", "content"}
+            and isinstance(item["path"], str)
+            and bool(item["path"])
+            and isinstance(item["type"], str)
+            and bool(item["type"])
+            and isinstance(item["content"], str)
+            for item in files
+        )
+    )
+
+
 class ClaudeRecords:
     def interpret(self, value: dict[str, object], ordinal: int) -> Interpretation:
         kind = value.get("type")
@@ -93,6 +120,12 @@ class ClaudeRecords:
                 if isinstance(content, list):
                     for i, body in enumerate(content):
                         dependencies.extend(dependency(body, ordinal, f"/attachment/content/{i}"))
+            elif (
+                attachment_type == "instructions"
+                and instructions_snapshot(attachment)
+                and ("truncated" not in value or value["truncated"] is False)
+            ):
+                parts.append(ContentPart(K.CONFIGURATION, "/attachment"))
             elif attachment_type in {
                 "environment",
                 "model",

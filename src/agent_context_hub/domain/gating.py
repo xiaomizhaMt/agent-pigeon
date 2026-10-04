@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from .models import NativeIdentity, ProjectKey, ReviewRequest
@@ -24,6 +24,20 @@ class GateContext:
 class PeerTitles:
     endpoint: str
     titles: tuple[str, ...]
+    identity: NativeIdentity | None = None
+
+
+@dataclass(frozen=True)
+class ExcludedCandidate:
+    left: NativeIdentity
+    right: NativeIdentity
+    title: str
+
+    def matches(self, identity: NativeIdentity, peer: NativeIdentity | None, title: str) -> bool:
+        return title.strip() == self.title.strip() and (
+            (identity == self.left and peer == self.right)
+            or (identity == self.right and peer == self.left)
+        )
 
 
 @dataclass(frozen=True)
@@ -32,6 +46,7 @@ class GateProject:
     related: tuple[NativeIdentity, ...] = ()
     peers: tuple[PeerTitles, ...] = ()
     inventory_complete: bool = False
+    excluded: tuple[ExcludedCandidate, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -58,11 +73,8 @@ def review_projects(
     by_project = {item.project: item for item in projects}
     for request in requests:
         old = by_project.get(request.project, GateProject(request.project))
-        by_project[request.project] = GateProject(
-            old.project,
-            tuple(dict.fromkeys((*old.related, *request.subjects))),
-            old.peers,
-            old.inventory_complete,
+        by_project[request.project] = replace(
+            old, related=tuple(dict.fromkeys((*old.related, *request.subjects)))
         )
     return tuple(by_project[key] for key in sorted(by_project))
 
@@ -101,5 +113,10 @@ def evaluate_gate(
     for peer in project.peers:
         if peer.endpoint != context.identity.endpoint:
             if context.title.strip() in (title.strip() for title in peer.titles):
+                if any(
+                    candidate.matches(context.identity, peer.identity, context.title)
+                    for candidate in project.excluded
+                ):
+                    continue
                 return GateDecision(False, "pairing_pending")
     return GateDecision(True, "unrelated")

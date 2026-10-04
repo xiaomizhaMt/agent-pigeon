@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import TypeVar
 
 from agent_context_hub.domain.errors import ErrorCode, HubError
@@ -166,3 +166,19 @@ class HubService:
         if self._operations:
             await asyncio.gather(*tuple(self._operations), return_exceptions=True)
         await self.state.close()
+
+    async def change(
+        self, project: ProjectKey | tuple[ProjectKey, ...], operation: Callable[[], Awaitable[T]]
+    ) -> T:
+        """One coordinator owns conservative publication for every authoritative mutation."""
+
+        async def guarded() -> T:
+            async with self._lock:
+                before = await self.state.view()
+                await self._publish(before, project if isinstance(project, tuple) else (project,))
+                try:
+                    return await operation()
+                finally:
+                    await self._refresh_after_write(RequestId("sync"))
+
+        return await self._keep_running(guarded())

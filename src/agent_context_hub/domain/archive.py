@@ -62,7 +62,7 @@ class Projection:
     dependencies: tuple[Dependency, ...]
     gaps: tuple[ArchiveGap, ...]
     versions: tuple[str, ...]
-    parser_version: int = 3
+    parser_version: int = 5
     format_version: int = 2
 
 

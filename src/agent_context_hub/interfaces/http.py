@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agent_context_hub.application.archives import ArchiveService
 from agent_context_hub.application.service import HubService
+from agent_context_hub.application.sync import SyncService
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.models import RequestId
 
@@ -45,6 +46,7 @@ def create_app(
     port: int,
     on_shutdown: Callable[[], None] | None = None,
     archives: ArchiveService | None = None,
+    sync: SyncService | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     cookie = f"ach_{instance_id.replace('-', '')}"
@@ -85,6 +87,14 @@ def create_app(
         ):
             raise HubError(ErrorCode.AUTHENTICATION)
 
+    def panel_authorize(request: Request) -> None:
+        if (
+            request.headers.get("origin") != origin
+            or not _matches(request.cookies.get(cookie), token)
+            or not _matches(request.headers.get("x-ach-csrf"), csrf)
+        ):
+            raise HubError(ErrorCode.AUTHENTICATION)
+
     @app.exception_handler(HubError)
     async def known_error(request: Request, error: HubError) -> JSONResponse:
         statuses = {
@@ -92,6 +102,14 @@ def create_app(
             ErrorCode.NOT_FOUND: 404,
             ErrorCode.INVALID_INPUT: 400,
             ErrorCode.STALE_DECISION: 409,
+            ErrorCode.RUNTIME_IDENTITY_REQUIRED: 409,
+            ErrorCode.RUNTIME_IDENTITY_CHANGED: 409,
+            ErrorCode.RUNTIME_IDENTITY_UNVERIFIED: 409,
+            ErrorCode.PROJECT_UNKNOWN: 409,
+            ErrorCode.PROJECT_MISMATCH: 409,
+            ErrorCode.PROJECT_AMBIGUOUS: 409,
+            ErrorCode.PROJECT_CHANGED: 409,
+            ErrorCode.PROJECT_DIRECTORY_CONFIRMATION: 409,
         }
         return JSONResponse({"code": error.code.value}, status_code=statuses.get(error.code, 503))
 
@@ -163,6 +181,7 @@ def create_app(
             "pending": sum(r.state == "pending" for r in view.requests),
             "requests": len(view.requests),
             "sync_available": False,
+            "sync_controls_available": sync is not None,
         }
 
     @app.get("/v1/requests")
@@ -178,17 +197,17 @@ def create_app(
     @app.post("/v1/requests/{request_id}/decision")
     async def decide(request_id: UUID, data: DecisionInput, request: Request) -> dict[str, object]:
         # A CLI/MCP bearer token alone cannot accidentally approve a user decision.
-        if (
-            request.headers.get("origin") != origin
-            or not _matches(request.cookies.get(cookie), token)
-            or not _matches(request.headers.get("x-ach-csrf"), csrf)
-        ):
-            raise HubError(ErrorCode.AUTHENTICATION)
+        panel_authorize(request)
         return asdict(await service.decide(RequestId(str(request_id)), data.revision, data.choice))
 
     if archives is not None:
         from .archive_http import archive_routes
 
         archive_routes(app, archives, authorize)
+
+    if sync is not None:
+        from .sync_http import sync_routes
+
+        sync_routes(app, sync, authorize, panel_authorize)
 
     return app

@@ -9,9 +9,16 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent_context_hub.adapters.receipts import NativeReceipts
+from agent_context_hub.adapters.runtime_identity import ClaudeProbeCodec
+from agent_context_hub.adapters.sync_context import ContextCodec
 from agent_context_hub.application.archives import ArchiveService
+from agent_context_hub.application.project_ports import ClientProjects
+from agent_context_hub.application.runtime_identity import RuntimeIdentityService
 from agent_context_hub.application.service import HubService
+from agent_context_hub.application.sync import SyncService
 from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.infrastructure.client_projects import LocalClientProjects
 from agent_context_hub.infrastructure.runtime.config import Settings
 from agent_context_hub.infrastructure.runtime.files import atomic_write, finish_io, json_bytes
 from agent_context_hub.infrastructure.runtime.instance import StoreInstance
@@ -24,9 +31,12 @@ from agent_context_hub.infrastructure.runtime.primitives import (
 from agent_context_hub.infrastructure.sources import LocalSources
 from agent_context_hub.infrastructure.storage.archive_catalog import SqliteArchives
 from agent_context_hub.infrastructure.storage.archive_codec import ArchiveCodec
+from agent_context_hub.infrastructure.storage.delivery_files import FileDeliveries
 from agent_context_hub.infrastructure.storage.index import FileGateIndex
 from agent_context_hub.infrastructure.storage.objects import FileObjects
+from agent_context_hub.infrastructure.storage.runtime_probes import SqliteProbes
 from agent_context_hub.infrastructure.storage.sqlite import SqliteState
+from agent_context_hub.infrastructure.storage.sync_catalog import SqliteSync
 
 
 @dataclass(frozen=True)
@@ -39,6 +49,7 @@ class Runtime:
     csrf: str
     port: int
     archives: ArchiveService
+    sync: SyncService
 
 
 def application_root() -> Path:
@@ -66,7 +77,9 @@ def _identity(layout: StoreLayout) -> str:
 
 
 @contextlib.asynccontextmanager
-async def assembled(settings: Settings, port: int) -> AsyncIterator[Runtime]:
+async def assembled(
+    settings: Settings, port: int, *, projects: ClientProjects | None = None
+) -> AsyncIterator[Runtime]:
     layout = StoreLayout.resolve(settings.store, application_root=application_root())
     await asyncio.to_thread(layout.initialize)
     with StoreInstance(layout):
@@ -85,21 +98,54 @@ async def assembled(settings: Settings, port: int) -> AsyncIterator[Runtime]:
             RandomIds(),
             FileDiagnostics(layout),
         )
+        instance_id = str(uuid.uuid4())
+        entry = (
+            ((application_root() / "scripts/run_hub.py").as_posix(),)
+            if (application_root() / "src").is_dir()
+            else ("-m", "agent_context_hub")
+        )
+        sync_catalog = SqliteSync(state)
+        runtime_identity = RuntimeIdentityService(
+            service,
+            archives,
+            sync_catalog,
+            SqliteProbes(state),
+            ClaudeProbeCodec(sys.executable, entry, layout.root),
+            instance_id,
+        )
+        sync = SyncService(
+            service,
+            archives,
+            sync_catalog,
+            ContextCodec(),
+            NativeReceipts(),
+            objects,
+            FileDeliveries(layout),
+            RandomIds(),
+            runtime_identity,
+            projects
+            if projects is not None
+            else LocalClientProjects(
+                settings.codex_state, settings.claude_metadata_roots, settings.claude_desktop_ids
+            ),
+        )
         runtime = Runtime(
             service,
             objects,
             layout,
-            str(uuid.uuid4()),
+            instance_id,
             secrets.token_urlsafe(32),
             secrets.token_urlsafe(32),
             port,
             archives,
+            sync,
         )
         heartbeat: asyncio.Task[None] | None = None
         collector: asyncio.Task[None] | None = None
         descriptor = layout.child("runtime.json")
         try:
             await service.start()
+            await sync.recover()
             await finish_io(
                 lambda: atomic_write(
                     layout,
@@ -178,6 +224,7 @@ async def serve(settings: Settings) -> None:
                         instance_id=runtime.instance_id,
                         port=port,
                         archives=runtime.archives,
+                        sync=runtime.sync,
                         on_shutdown=stopping.set,
                     ),
                     host="127.0.0.1",

@@ -19,6 +19,8 @@ from agent_context_hub.domain.models import (
 from agent_context_hub.infrastructure.runtime.codec import review_request
 from agent_context_hub.infrastructure.runtime.paths import StoreLayout
 
+from .sync_codec import PAIR, decode, gate_projects
+
 T = TypeVar("T")
 
 
@@ -57,7 +59,7 @@ class SqliteState:
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA busy_timeout=5000")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2):
+            if version not in (0, 1, 2, 3, 4):
                 raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
             if version == 0:
                 if connection.execute(
@@ -80,7 +82,7 @@ class SqliteState:
             row = connection.execute("SELECT store_id FROM hub_meta WHERE id=1").fetchone()
             if row is None or row[0] != self.store_id:
                 raise HubError(ErrorCode.STORAGE_CORRUPT)
-            if version == 1:
+            if version < 4:
                 # SQLite backup captures a consistent database, including committed WAL.
                 # P1 data and decisions are never discarded to initialize the archive schema.
                 backup_path = self.layout.child(
@@ -93,13 +95,21 @@ class SqliteState:
                     backup.close()
                 connection.execute("BEGIN IMMEDIATE")
                 try:
-                    sql = (
-                        files(__package__).joinpath("002_archives.sql").read_text(encoding="utf-8")
-                    )
-                    for statement in sql.split(";"):
-                        if statement.strip():
-                            connection.execute(statement)
-                    connection.execute("PRAGMA user_version=2")
+                    migrations = {
+                        2: "002_archives.sql",
+                        3: "003_sync.sql",
+                        4: "004_runtime_identity.sql",
+                    }
+                    for next_version in range(version + 1, 5):
+                        sql = (
+                            files(__package__)
+                            .joinpath(migrations[next_version])
+                            .read_text(encoding="utf-8")
+                        )
+                        for statement in sql.split(";"):
+                            if statement.strip():
+                                connection.execute(statement)
+                        connection.execute(f"PRAGMA user_version={next_version}")
                     connection.execute("COMMIT")
                 except BaseException:
                     connection.execute("ROLLBACK")
@@ -128,8 +138,8 @@ class SqliteState:
             self._decode(row[0])
             for row in db.execute("SELECT payload FROM review_requests ORDER BY rowid")
         )
-        # Native source inventories are introduced in P2; projection rules live in the domain.
-        return StateView(self.store_id, generation, requests, ())
+        pairs = tuple(decode(PAIR, row[0]) for row in db.execute("SELECT payload FROM sync_pairs"))
+        return StateView(self.store_id, generation, requests, gate_projects(pairs))
 
     async def view(self) -> StateView:
         return await self._run(self._view)

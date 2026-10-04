@@ -58,6 +58,35 @@ def main() -> int:
         metadata.add_argument("snapshot")
         metadata.add_argument("--start", type=int, default=0)
         metadata.add_argument("--limit", type=int, default=20)
+    commands.add_parser("pairs", help="查看已提交的配对请求与正文覆盖；不自动配对")
+    commands.add_parser("candidates", help="在已选归档中按客户端项目归属列出同名候选")
+    link = commands.add_parser("link", help="提出配对；必须到面板确认范围")
+    link.add_argument("left_snapshot")
+    link.add_argument("right_snapshot")
+    link.add_argument("--left-branch")
+    link.add_argument("--right-branch")
+    sync = commands.add_parser("sync", help="准备或返回固定批次，不主动启动目标")
+    sync.add_argument("pair_id")
+    sync.add_argument("--to", choices=("left", "right"), required=True)
+    for name in ("delivery", "read-delivery", "offer", "offer-page", "ack"):
+        command = commands.add_parser(name, help="查看批次／显式读取／核对原生接收证据")
+        command.add_argument("delivery_id")
+        if name in ("read-delivery", "offer"):
+            command.add_argument("--index", type=int, required=True)
+        if name in ("read-delivery", "offer", "offer-page"):
+            command.add_argument("--target-session", required=True)
+        if name == "offer-page":
+            command.add_argument("--start", type=int, default=0)
+            command.add_argument("--limit", type=int, default=16)
+    request_identity = commands.add_parser(
+        "identity-request", help="生成仅用于下一次操作的 Claude 身份采集请求"
+    )
+    request_identity.add_argument("pair_id")
+    request_identity.add_argument("--purpose", choices=("bind", "prepare", "ack"), required=True)
+    observe_identity = commands.add_parser(
+        "identity-observe", help="仅在 Claude 工具子进程中读取两个白名单会话变量"
+    )
+    observe_identity.add_argument("probe_id")
     args = parser.parse_args()
     try:
         settings = load_settings(
@@ -82,7 +111,24 @@ def main() -> int:
         from agent_context_hub.infrastructure.runtime.client import call, connection
 
         target = connection(layout)
+        result: object
         if args.command in (
+            "pairs",
+            "candidates",
+            "link",
+            "sync",
+            "delivery",
+            "read-delivery",
+            "offer",
+            "offer-page",
+            "ack",
+            "identity-request",
+            "identity-observe",
+        ):
+            from .sync_cli import dispatch as sync_dispatch
+
+            result = sync_dispatch(target, args)
+        elif args.command in (
             "list-sessions",
             "list_sessions",
             "archive",
@@ -99,7 +145,7 @@ def main() -> int:
         ):
             from .archive_cli import dispatch
 
-            result: object = dispatch(target, args)
+            result = dispatch(target, args)
         elif args.command == "open":
             import webbrowser
 

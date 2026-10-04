@@ -22,6 +22,18 @@ class ErrorCode(StrEnum):
     ALREADY_RUNNING = "already_running"
     SERVICE_UNAVAILABLE = "service_unavailable"
     AUTHENTICATION = "authentication"
+    PAIRING_REQUIRED = "pairing_required"
+    TARGET_CHANGED = "target_changed"
+    DIVERGED = "independent_work_on_both_sides"
+    ALREADY_CONFIRMED = "already_confirmed"
+    RUNTIME_IDENTITY_REQUIRED = "runtime_identity_required"
+    RUNTIME_IDENTITY_CHANGED = "runtime_identity_changed"
+    RUNTIME_IDENTITY_UNVERIFIED = "runtime_identity_unverified"
+    PROJECT_UNKNOWN = "client_project_unknown"
+    PROJECT_MISMATCH = "client_project_mismatch"
+    PROJECT_AMBIGUOUS = "client_project_ambiguous"
+    PROJECT_CHANGED = "client_project_changed"
+    PROJECT_DIRECTORY_CONFIRMATION = "project_directory_confirmation"
 
 
 class HubError(Exception):

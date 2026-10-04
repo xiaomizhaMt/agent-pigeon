@@ -12,6 +12,9 @@ class Settings:
     store: Path
     port: int = 0
     source_roots: tuple[str, ...] = ()
+    codex_state: Path | None = None
+    claude_metadata_roots: tuple[Path, ...] | None = None
+    claude_desktop_ids: tuple[str, ...] | None = None
 
 
 def load_settings(
@@ -34,7 +37,7 @@ def load_settings(
             data = mapping(json.loads(path.read_text(encoding="utf-8")))
             if integer(data.get("format_version")) != 1:
                 raise HubError(ErrorCode.CONFIGURATION)
-            if set(data) - {"format_version", "store", "port", "source_roots"}:
+            if set(data) - {"format_version", "store", "port", "source_roots", "client_metadata"}:
                 raise HubError(ErrorCode.CONFIGURATION)
             values.update({k: v for k, v in data.items() if k != "format_version"})
         chosen = store if store is not None else Path(string(values["store"]))
@@ -48,6 +51,32 @@ def load_settings(
         roots = tuple(string(i) for i in sequence(values["source_roots"]))
         if any(not Path(root).is_absolute() for root in roots):
             raise HubError(ErrorCode.CONFIGURATION)
-        return Settings(chosen, chosen_port, roots)
+        metadata = mapping(values.get("client_metadata", {}))
+        if set(metadata) - {"codex_state", "claude_roots", "claude_desktop_ids"}:
+            raise HubError(ErrorCode.CONFIGURATION)
+        codex = Path(string(metadata["codex_state"])) if "codex_state" in metadata else None
+        claude = (
+            tuple(Path(string(x)) for x in sequence(metadata["claude_roots"]))
+            if "claude_roots" in metadata
+            else None
+        )
+        ids = (
+            tuple(string(x) for x in sequence(metadata["claude_desktop_ids"]))
+            if "claude_desktop_ids" in metadata
+            else None
+        )
+        if (
+            (codex is not None and not codex.is_absolute())
+            or (claude is not None and any(not p.is_absolute() for p in claude))
+            or (
+                ids is not None
+                and any(
+                    not x.startswith("local_") or len(x) > 512 or any(c in x for c in "/\\:\0")
+                    for x in ids
+                )
+            )
+        ):
+            raise HubError(ErrorCode.CONFIGURATION)
+        return Settings(chosen, chosen_port, roots, codex, claude, ids)
     except (OSError, ValueError, KeyError, TypeError, HubError) as exc:
         raise HubError(ErrorCode.CONFIGURATION) from exc

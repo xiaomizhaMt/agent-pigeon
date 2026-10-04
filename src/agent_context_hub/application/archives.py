@@ -193,6 +193,20 @@ class ArchiveService:
             raise HubError(ErrorCode.STORAGE_CORRUPT)
         return manifest
 
+    async def evidence(
+        self, snapshot_id: str
+    ) -> tuple[SnapshotManifest, Projection, tuple[tuple[RecordInfo, bytes], ...]]:
+        """Internal bounded-record evidence; public browsing remains paginated."""
+        manifest = await self.manifest(snapshot_id)
+        projection = await self._projection(manifest)
+        records = []
+        for record in projection.records:
+            raw = await self._range(manifest.objects, record.position)
+            if self.objects.digest(raw) != record.sha256:
+                raise HubError(ErrorCode.STORAGE_CORRUPT)
+            records.append((record, raw))
+        return manifest, projection, tuple(records)
+
     @staticmethod
     def overview(manifest: SnapshotManifest) -> SnapshotOverview:
         return SnapshotOverview(
