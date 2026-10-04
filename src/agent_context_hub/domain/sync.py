@@ -51,6 +51,7 @@ class SourceView:
     complete_end: int
     blocking_issues: tuple[ArchiveGap, ...] = ()
     client_project: ClientProject = ClientProject()
+    warnings: tuple[str, ...] = ()
 
 
 def blockers_after(view: SourceView, boundary: int) -> tuple[str, ...]:
@@ -82,6 +83,8 @@ class BoundSource:
     workspace_key: str | None = None
     scope_key: ProjectKey | None = None
     active_boundary: int | None = None
+    carried_known: tuple[str, ...] = ()
+    carried_from: str | None = None
 
     @property
     def lock_key(self) -> ProjectKey:
@@ -199,6 +202,7 @@ class Delivery:
     # Renewable observation attached to this batch, not part of its immutable body.
     identity_probe_id: str | None = None
     superseded_by: str | None = None
+    warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         states = {
@@ -466,7 +470,8 @@ def extend_pair(
 
 
 def missing_items(pair: Pair, side: str) -> tuple[WorkItem, ...]:
-    known = frozenset(pair.member(side).known)
+    member = pair.member(side)
+    known = frozenset((*member.known, *member.carried_known))
     return tuple(item for item in pair.timeline if item.origin not in known)
 
 
@@ -523,3 +528,11 @@ def logical_prefix(pair: Pair, side: str) -> int:
         if item.origin not in known:
             return index
     return len(pair.timeline)
+
+
+def continuation_prefix(pair: Pair, side: str) -> int:
+    member = pair.member(side)
+    known = frozenset((*member.known, *member.carried_known))
+    return next(
+        (i for i, item in enumerate(pair.timeline) if item.origin not in known), len(pair.timeline)
+    )

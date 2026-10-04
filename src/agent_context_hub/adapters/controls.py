@@ -6,14 +6,14 @@ import shlex
 from collections import defaultdict
 
 from agent_context_hub.domain.archive import RecordInfo, SnapshotManifest
-from agent_context_hub.domain.controls import ControlCandidate, ControlTicket
+from agent_context_hub.domain.controls import READ_OPERATIONS, ControlCandidate, ControlTicket
 from agent_context_hub.domain.models import RecordKind
 
 from .receipts import codex_read_index
 from .records import obj, strict_json
 from .sync_context import at, origin
 
-OPERATIONS = frozenset(
+OPERATIONS = READ_OPERATIONS | frozenset(
     (
         "status",
         "pairs",
@@ -160,6 +160,58 @@ class NativeControls:
             argv = ("archive", str(args["path"]))
         elif op == "archive_source" and set(args) == {"source_key"}:
             argv = ("archive-source", str(args["source_key"]))
+        elif op == "read_delivery" and set(args) == {"delivery_id", "index", "target_session"}:
+            argv = (
+                "read-delivery",
+                str(args["delivery_id"]),
+                "--index",
+                str(args["index"]),
+                "--target-session",
+                str(args["target_session"]),
+            )
+        elif op == "read" and set(args) == {"snapshot_id", "ordinal", "sha256", "offset", "limit"}:
+            pointer = (
+                "ach://"
+                + str(args["snapshot_id"])
+                + "/records/"
+                + str(args["ordinal"])
+                + "/"
+                + str(args["sha256"])
+            )
+            argv = ("read", pointer, "--offset", str(args["offset"]), "--limit", str(args["limit"]))
+        elif op == "read_session" and set(args) == {
+            "snapshot_id",
+            "branch",
+            "next_index",
+            "byte_offset",
+            "limit",
+        }:
+            argv = (
+                "read-session",
+                str(args["snapshot_id"]),
+                "--branch",
+                str(args["branch"]),
+                "--limit",
+                str(args["limit"]),
+            )
+            if args["next_index"] or args["byte_offset"]:
+                cursor = {
+                    k: args[k] for k in ("snapshot_id", "branch", "next_index", "byte_offset")
+                }
+                argv += ("--cursor", json.dumps(cursor, ensure_ascii=False))
+        elif op == "search" and set(args) == {"snapshot_id", "query", "branch", "cursor", "limit"}:
+            argv = (
+                "search",
+                str(args["query"]),
+                "--source",
+                str(args["snapshot_id"]),
+                "--branch",
+                str(args["branch"]),
+                "--limit",
+                str(args["limit"]),
+            )
+            if args["cursor"] is not None:
+                argv += ("--cursor", json.dumps(args["cursor"], ensure_ascii=False))
         elif op == "link" and set(args) == {
             "left_snapshot",
             "right_snapshot",
@@ -294,4 +346,36 @@ class NativeControls:
         if candidate.operation == "offer_page":
             arguments.setdefault("start", 0)
             arguments.setdefault("limit", 16)
+        defaults: dict[str, dict[str, object]] = {
+            "read_session": {"branch": "all", "next_index": 0, "byte_offset": 0, "limit": 20},
+            "read": {"offset": 0, "limit": 65536},
+            "search": {"branch": "all", "cursor": None, "limit": 20},
+        }
+        for key, value in defaults.get(candidate.operation, {}).items():
+            arguments.setdefault(key, value)
         return candidate.operation == ticket.operation and equivalent(arguments, ticket.arguments)
+
+    def read_results(
+        self, manifest: SnapshotManifest, records: tuple[tuple[RecordInfo, bytes], ...]
+    ) -> frozenset[str]:
+        calls: set[str] = set()
+        results: list[tuple[str, str]] = []
+        for record, raw in records:
+            try:
+                value = strict_json(raw)
+            except ValueError, RecursionError:
+                continue
+            for part in record.parts:
+                if not part.call_id or part.pointer == "/toolUseResult":
+                    continue
+                if part.kind == RecordKind.TOOL_CALL:
+                    data = obj(at(value, part.pointer))
+                    op = operation(data.get("name"), data.get("namespace"))
+                    if data.get("name") == "exec" and isinstance(data.get("input"), str):
+                        parsed = script_call(str(data["input"]))
+                        op = parsed[0] if parsed else op
+                    if op in READ_OPERATIONS:
+                        calls.add(part.call_id)
+                elif part.kind == RecordKind.TOOL_RESULT:
+                    results.append((part.call_id, origin(manifest, record, part.pointer)))
+        return frozenset(value for call, value in results if call in calls)

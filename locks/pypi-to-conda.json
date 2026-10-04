@@ -1,0 +1,12 @@
+{
+  "build": {
+    "pypi_name": "build",
+    "conda_name": "python-build",
+    "conda_forge": "python-build"
+  },
+  "playwright": {
+    "pypi_name": "playwright",
+    "conda_name": "playwright-python",
+    "conda_forge": "playwright-python"
+  }
+}

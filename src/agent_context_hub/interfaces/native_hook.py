@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 from agent_context_hub.adapters.runtime_identity import collect_claude_identity
-from agent_context_hub.domain.gating import GateContext, evaluate_gate
+from agent_context_hub.domain.gating import GateContext, evaluate_gate, unbound_outside_scope
 from agent_context_hub.domain.inventory import inventory_scope
 from agent_context_hub.domain.native_hooks import HookEvent, HookScope
 from agent_context_hub.infrastructure.client_projects import LocalClientProjects
@@ -86,20 +86,50 @@ def _offline_unrelated(
         ),
         LocalSources(settings.source_roots, forbidden=layout.root),
     )
-    current = reader.peek_metadata(event)
-    if current.project.kind == "unknown" or inventory_scope(current.project) != scope.project:
-        return False
+    actor = event.desktop_id if event.endpoint == "claude" else event.session_id
     snapshot = FileGateIndex(layout).read()
+    identity = json.loads(layout.child("identity.json").read_text(encoding="utf-8"))
+    if actor is None:
+        if (
+            event.log_id not in (None, event.session_id)
+            or snapshot.format_version != 2
+            or snapshot.store_id != identity["store_id"]
+            or snapshot.reconciling
+            or not snapshot.published_at <= time.time() < snapshot.expires_at
+        ):
+            return False
+        desktops: set[str] = set()
+        for indexed in snapshot.projects:
+            members = tuple(i for i in indexed.related if i.endpoint == "claude")
+            if len(indexed.related_desktops) < len(members) or any(
+                i.session_id == event.session_id for i in members
+            ):
+                return False
+            desktops.update(indexed.related_desktops)
+        # A missing variable cannot hide a rotation of an already paired desktop.
+        return all(
+            reader.identify_metadata("claude", desktop).identity.session_id != event.session_id
+            for desktop in desktops
+        )
+    if event.endpoint == "claude" and event.log_id != event.session_id:
+        return False
+    current = reader.identify_metadata(event.endpoint, actor)
+    project = inventory_scope(current.project)
+    if project is None or current.identity.session_id != event.session_id:
+        return False
     if event.endpoint == "claude" and snapshot.format_version < 2:
         return False  # A legacy index cannot exclude a rotated, already paired desktop.
-    identity = json.loads(layout.child("identity.json").read_text(encoding="utf-8"))
     context = GateContext(
-        scope.project,
+        project,
         current.identity,
         current.title_state,
         current.title,
         desktop_id=event.desktop_id,
     )
+    if project != scope.project:
+        return unbound_outside_scope(
+            context, scope.project, snapshot, now=time.time(), store_id=identity["store_id"]
+        )
     return evaluate_gate(context, snapshot, now=time.time(), store_id=identity["store_id"]).allowed
 
 

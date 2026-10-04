@@ -82,18 +82,24 @@ class LocalCurrentClients:
         except (OSError, ValueError, TypeError, RecursionError) as exc:
             raise HubError(ErrorCode.RUNTIME_IDENTITY_UNVERIFIED) from exc
 
-    async def identify(self, endpoint: str, identity: str) -> CurrentClient:
+    def identify_metadata(self, endpoint: str, identity: str) -> CurrentClient:
         if endpoint == "claude":
-            return await self.claude_desktop(identity)
+            return self._claude(identity)
         if endpoint != "codex":
             raise HubError(ErrorCode.RUNTIME_IDENTITY_UNVERIFIED)
         native = NativeIdentity("codex", identity)
-        project = await self.projects.observe(native, ProjectKey("unknown"), None)
+        project = self.projects._observe(native, ProjectKey("unknown"), None)
         try:
-            title, state = await finish_io(lambda: self._codex_title(identity))
+            title, state = self._codex_title(identity)
         except (OSError, ValueError, TypeError, RecursionError) as exc:
             raise HubError(ErrorCode.RUNTIME_IDENTITY_UNVERIFIED) from exc
         return CurrentClient(native, project, title, state)
+
+    async def identify(self, endpoint: str, identity: str) -> CurrentClient:
+        try:
+            return await finish_io(lambda: self.identify_metadata(endpoint, identity))
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            raise HubError(ErrorCode.RUNTIME_IDENTITY_UNVERIFIED) from exc
 
     def _codex_title(self, native_id: str) -> tuple[str | None, TitleState]:
         index = self.projects.codex_state.with_name("session_index.jsonl")

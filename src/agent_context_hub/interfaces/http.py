@@ -100,11 +100,15 @@ def create_app(
         return response
 
     def authorize(request: Request) -> None:
-        if not (
-            _matches(request.headers.get("x-ach-token"), token)
-            or _matches(request.cookies.get(cookie), token)
-        ):
+        # Explicit CLI/MCP credentials do not depend on browser ambient authority.
+        if _matches(request.headers.get("x-ach-token"), token):
+            return
+        if not _matches(request.cookies.get(cookie), token):
             raise HubError(ErrorCode.AUTHENTICATION)
+        # Keep cookie protection uniform, including read-shaped POST operations.
+        # User decisions still use panel_authorize directly and remain panel-only.
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            panel_authorize(request)
 
     def panel_authorize(request: Request) -> None:
         if (
@@ -133,6 +137,8 @@ def create_app(
             ErrorCode.PROJECT_AMBIGUOUS: 409,
             ErrorCode.PROJECT_CHANGED: 409,
             ErrorCode.PROJECT_DIRECTORY_CONFIRMATION: 409,
+            ErrorCode.HISTORY_CONFIRMATION: 409,
+            ErrorCode.INHERITANCE_UNRESOLVED: 409,
         }
         return JSONResponse(
             {"code": error.code.value, "message": message(error.code.value)},
@@ -256,7 +262,7 @@ def create_app(
     if browsing is not None:
         from .browse_http import browse_routes
 
-        browse_routes(app, browsing, authorize)
+        browse_routes(app, browsing, authorize, controls)
 
     if inventory is not None:
         from .inventory_http import inventory_routes

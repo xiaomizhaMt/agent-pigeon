@@ -42,6 +42,7 @@ class SyncCodec(Protocol):
         copies: frozenset[str],
         controls: frozenset[str] = frozenset(),
         bridge_controls: frozenset[str] = frozenset(),
+        read_copies: frozenset[str] = frozenset(),
     ) -> tuple[SourceView, tuple[bytes, ...]]: ...
     def body(
         self, items: tuple[tuple[str, str, bytes], ...]

@@ -26,7 +26,9 @@ class NativeFlow:
     ) -> None:
         self.native, self.sync, self.inventory = native, sync, inventory
         self._lock = asyncio.Lock()
-        self._opened: set[tuple[str, str]] = set()
+        self._opened: dict[tuple[str, str], str] = {}
+        self._event_id = ""
+        self._panel_opened_at: float | None = None
         self.last_results: dict[str, HookReply] = {}
 
     @staticmethod
@@ -46,9 +48,17 @@ class NativeFlow:
         delivery_id: str | None = None,
     ) -> HookReply:
         key = subject, reason
-        opened = bool(subject) and key not in self._opened
+        requested = bool(subject) and self._opened.get(key) != self._event_id
+        now = self.sync.hub.clock.now()
+        opened = requested and (
+            self._panel_opened_at is None
+            or now < self._panel_opened_at
+            or now - self._panel_opened_at >= 30
+        )
+        if requested:
+            self._opened[key] = self._event_id
         if opened:
-            self._opened.add(key)
+            self._panel_opened_at = now
         return HookReply(False, reason, opened, pair_id, delivery_id)
 
     async def _members(self) -> tuple[InventoryMember, ...]:
@@ -192,21 +202,22 @@ class NativeFlow:
         if pair.issue:
             return self._blocked(pair.issue, pair.pair_id, pair.revision, pair_id=pair.pair_id)
         for batch in await self.sync.catalog.deliveries(pair.pair_id):
+            if batch.status not in ("confirmed", "superseded") and batch.side != side:
+                return self._blocked(
+                    "peer_delivery_pending",
+                    batch.delivery_id,
+                    batch.revision,
+                    pair_id=pair.pair_id,
+                    delivery_id=batch.delivery_id,
+                )
             if batch.status in ("offered", "receiving", "partial", "delivery_unknown"):
-                if batch.side != side:
-                    return self._blocked(
-                        "delivery_unknown",
-                        batch.delivery_id,
-                        batch.revision,
-                        pair_id=pair.pair_id,
-                        delivery_id=batch.delivery_id,
-                    )
                 batch = await self.sync.reconcile(batch.delivery_id)
                 if batch.status != "confirmed":
                     # Refresh only the identity proof, preserving the body, unknown state
                     # and receipt ranges. Retrying a read remains a panel decision.
                     renewed = await self.sync.prepare(pair.pair_id, side)
-                    assert renewed is not None and renewed.delivery_id == batch.delivery_id
+                    if renewed is None or renewed.delivery_id != batch.delivery_id:
+                        raise HubError(ErrorCode.STALE_DECISION)
                     return self._blocked(
                         "delivery_unknown",
                         batch.delivery_id,
@@ -283,6 +294,7 @@ class NativeFlow:
 
     async def handle(self, event: HookEvent) -> HookReply:
         async with self._lock:
+            self._event_id = event.event_id
             pair: Pair | None = None
             try:
                 observation = await self.native.observe(event)

@@ -163,7 +163,7 @@ def archive_routes(
             cursor=BrowseCursor(snapshot, data.branch, data.next_index, data.byte_offset),
             limit=data.limit,
         )
-        return {
+        result: dict[str, object] = {
             "snapshot_id": snapshot,
             "source_key": page.source_key,
             "source_generation": page.source_generation,
@@ -192,6 +192,7 @@ def archive_routes(
                 for b in page.branches
             ],
         }
+        return await control_response(controls, request, "read_session", data.model_dump(), result)
 
     @app.get("/v1/archive/snapshots/{snapshot_id}/records/{ordinal}")
     async def read(
@@ -206,13 +207,26 @@ def archive_routes(
         page = await archives.read(
             RecordPointer(str(snapshot_id), ordinal, sha256), offset=offset, limit=limit
         )
-        return {
+        result: dict[str, object] = {
             "pointer": asdict(page.pointer),
             "offset": page.offset,
             "next_offset": page.next_offset,
             "total_bytes": page.total_bytes,
             **encoded_bytes(page.data),
         }
+        return await control_response(
+            controls,
+            request,
+            "read",
+            {
+                "snapshot_id": str(snapshot_id),
+                "ordinal": ordinal,
+                "sha256": sha256,
+                "offset": offset,
+                "limit": limit,
+            },
+            result,
+        )
 
     @app.get("/v1/archive/snapshots/{snapshot_id}/dependencies/{index}")
     async def read_dependency(

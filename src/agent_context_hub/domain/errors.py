@@ -12,6 +12,8 @@ class ErrorCode(StrEnum):
     AMBIGUOUS_BRANCH = "ambiguous_branch"
     TARGET_BUSY = "target_busy"
     CAPACITY_CONFIRMATION = "capacity_confirmation"
+    HISTORY_CONFIRMATION = "history_confirmation"
+    INHERITANCE_UNRESOLVED = "inheritance_unresolved"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
     DELIVERY_UNKNOWN = "delivery_unknown"
     STORAGE_CORRUPT = "storage_corrupt"

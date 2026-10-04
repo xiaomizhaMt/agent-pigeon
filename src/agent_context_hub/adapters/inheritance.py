@@ -1,13 +1,85 @@
 from collections import defaultdict
 
-from agent_context_hub.domain.archive import RecordInfo, SnapshotManifest
+from agent_context_hub.domain.archive import RecordInfo, RecordPointer, SnapshotManifest
 from agent_context_hub.domain.errors import ErrorCode, HubError
-from agent_context_hub.domain.recovery import OriginAlias
+from agent_context_hub.domain.recovery import InheritanceDifference, OriginAlias
+from agent_context_hub.infrastructure.runtime.json_fields import JsonFields
 
 from .sync_context import origin
 
 
 class NativeInheritance:
+    def differences(
+        self,
+        old: SnapshotManifest,
+        old_records: tuple[tuple[RecordInfo, bytes], ...],
+        new: SnapshotManifest,
+        new_records: tuple[tuple[RecordInfo, bytes], ...],
+    ) -> tuple[InheritanceDifference, ...]:
+        def index(
+            records: tuple[tuple[RecordInfo, bytes], ...],
+        ) -> dict[str, list[tuple[RecordInfo, bytes]]]:
+            result: dict[str, list[tuple[RecordInfo, bytes]]] = defaultdict(list)
+            for record, raw in records:
+                if record.native_id is not None:
+                    result[record.native_id].append((record, raw))
+            return result
+
+        a, b = index(old_records), index(new_records)
+        result = []
+        allowed = {
+            "sessionId",
+            "slug",
+            "promptId",
+            "parentUuid",
+            "message",
+            "attachment",
+            "timestamp",
+            "type",
+            "uuid",
+            "cwd",
+            "isSidechain",
+            "userType",
+            "version",
+        }
+        for identifier in sorted(a.keys() & b.keys()):
+            before, before_raw = a[identifier][0]
+            after, after_raw = b[identifier][0]
+            ambiguous = len(a[identifier]) != 1 or len(b[identifier]) != 1
+            if (
+                not ambiguous
+                and before_raw == after_raw
+                and before.native_session_id == after.native_session_id
+                and before.parts == after.parts
+            ):
+                continue
+            left, right = (
+                JsonFields(before_raw.decode("utf-8")).root,
+                JsonFields(after_raw.decode("utf-8")).root,
+            )
+            left_keys, right_keys = set(left.keys()), set(right.keys())
+            changed = []
+            for key in left_keys & right_keys:
+                x, y = left.child(key), right.child(key)
+                assert x is not None and y is not None
+                if x.document.text[x.start : x.end] != y.document.text[y.start : y.end]:
+                    changed.append(key if key in allowed else "other_field")
+            result.append(
+                InheritanceDifference(
+                    RecordPointer(old.snapshot_id, before.ordinal, before.sha256),
+                    RecordPointer(new.snapshot_id, after.ordinal, after.sha256),
+                    tuple(sorted(set(changed))) or ("record_bytes",),
+                    tuple(
+                        sorted(k if k in allowed else "other_field" for k in right_keys - left_keys)
+                    ),
+                    tuple(
+                        sorted(k if k in allowed else "other_field" for k in left_keys - right_keys)
+                    ),
+                    ambiguous,
+                )
+            )
+        return tuple(result)
+
     def aliases(
         self,
         old: SnapshotManifest,

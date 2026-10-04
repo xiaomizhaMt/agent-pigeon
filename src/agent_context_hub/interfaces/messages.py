@@ -10,6 +10,16 @@ MESSAGES = {
     "target_changed": "目标身份、所选目录、标题或分支发生变化，需先核对。原批次和回执保留。",
     "independent_work_on_both_sides": "两端都有独立新工作；已保留两条分支，等待明确的接续顺序。",
     "delivery_unknown": "接收结果未知，不能自动重读或重发；请核对原批次的原生证据。",
+    "peer_delivery_pending": "对端仍有未决接收批次。请先处理对端的接收选择或回执，再继续本端。",
+    "history_confirmation": (
+        "请明确选择重新接收，或沿用旧实例的已确认历史范围。沿用不表示新实例已读取。"
+    ),
+    "inheritance_unresolved": (
+        "重录记录的继承关系尚未核实。差异与原文已保留，不能按时间跳过或改绑。"
+    ),
+    "unverified_read_copy_retained": (
+        "有读取结果尚不能核验为本配对的副本，已保留；同步时可能带回这部分内容。"
+    ),
     "stale_decision": "页面显示的版本已过期，请重新读取后再选择。",
     "metadata_unavailable": "客户端元数据不可读或格式未支持，项目归属保持未知。",
     "workspace_metadata_conflict": "工作区字段互相矛盾，暂不能确认所选文件夹。",

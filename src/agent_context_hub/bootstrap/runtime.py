@@ -23,6 +23,7 @@ from agent_context_hub.application.native_flow import NativeFlow
 from agent_context_hub.application.native_identity import NativeIdentityService
 from agent_context_hub.application.native_ports import CurrentClients
 from agent_context_hub.application.project_ports import ClientProjects
+from agent_context_hub.application.read_copies import ReadCopyService
 from agent_context_hub.application.recovery import RecoveryService
 from agent_context_hub.application.runtime_identity import RuntimeIdentityService
 from agent_context_hub.application.service import HubService
@@ -48,6 +49,7 @@ from agent_context_hub.infrastructure.storage.delivery_files import FileDeliveri
 from agent_context_hub.infrastructure.storage.index import FileGateIndex
 from agent_context_hub.infrastructure.storage.native_hooks import SqliteHooks
 from agent_context_hub.infrastructure.storage.objects import FileObjects
+from agent_context_hub.infrastructure.storage.read_copies import SqliteReadCopies
 from agent_context_hub.infrastructure.storage.recovery import SqliteRecovery
 from agent_context_hub.infrastructure.storage.runtime_probes import SqliteProbes
 from agent_context_hub.infrastructure.storage.sqlite import SqliteState
@@ -186,6 +188,9 @@ async def assembled(
             client_projects,
             controls=controls,
             recoveries=recovery_catalog,
+            read_copies=ReadCopyService(
+                archives, controls, sync_catalog, recovery_catalog, SqliteReadCopies(state)
+            ),
         )
         inventory = InventoryService(
             service,

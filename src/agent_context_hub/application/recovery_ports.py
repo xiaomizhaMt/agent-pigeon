@@ -1,7 +1,7 @@
 from typing import Protocol
 
 from agent_context_hub.domain.archive import RecordInfo, SnapshotManifest
-from agent_context_hub.domain.recovery import NativeRecovery, OriginAlias
+from agent_context_hub.domain.recovery import InheritanceDifference, NativeRecovery, OriginAlias
 from agent_context_hub.domain.sync import Delivery, Pair, SyncDecision
 
 
@@ -24,6 +24,14 @@ class RecoveryCatalog(Protocol):
 
 
 class InheritanceCodec(Protocol):
+    def differences(
+        self,
+        old: SnapshotManifest,
+        old_records: tuple[tuple[RecordInfo, bytes], ...],
+        new: SnapshotManifest,
+        new_records: tuple[tuple[RecordInfo, bytes], ...],
+    ) -> tuple[InheritanceDifference, ...]: ...
+
     def aliases(
         self,
         old: SnapshotManifest,

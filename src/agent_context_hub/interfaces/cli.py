@@ -5,7 +5,7 @@ from pathlib import Path
 
 from agent_context_hub import __version__
 from agent_context_hub.domain.errors import ErrorCode, HubError
-from agent_context_hub.infrastructure.runtime.config import load_settings
+from agent_context_hub.infrastructure.runtime.config import Settings, load_settings
 from agent_context_hub.infrastructure.runtime.files import json_bytes
 from agent_context_hub.infrastructure.runtime.paths import StoreLayout
 
@@ -139,14 +139,31 @@ def main() -> int:
     observe_identity.add_argument("probe_id")
     args = parser.parse_args()
     try:
-        settings = load_settings(
-            store=args.store, config=args.config, port=getattr(args, "port", None)
-        )
         package_file = Path(__file__).resolve()
         app_root = (
             package_file.parents[3] if package_file.parents[2].name == "src" else Path(sys.prefix)
         )
-        layout = StoreLayout.resolve(settings.store, application_root=app_root)
+        layout = None
+        if args.store is not None and args.command in ("hook", "native-hook"):
+            from agent_context_hub.infrastructure.runtime.offline import is_paused, is_scope_paused
+
+            layout = StoreLayout.resolve(args.store, application_root=app_root)
+            if (
+                args.command == "native-hook"
+                and is_scope_paused(layout, args.scope)
+                or args.command == "hook"
+                and is_paused(layout, args.project)
+            ):
+                return 0
+        settings = (
+            Settings(args.store)
+            if args.store is not None and args.command in ("pause", "resume", "drafts", "draft")
+            else load_settings(
+                store=args.store, config=args.config, port=getattr(args, "port", None)
+            )
+        )
+        if layout is None:
+            layout = StoreLayout.resolve(settings.store, application_root=app_root)
         if args.command == "serve":
             import asyncio
 

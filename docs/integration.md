@@ -59,12 +59,26 @@ verify_pack / sync / offer_page / read_delivery / ack`。没有代替面板确�
 无关会话不会因此归档。只有唯一同名候选、已有配对或明确选择来源才进入归档流程。
 完整性不明、未知归属、多个同名对象或身份冲突都阻断，交给面板说明。
 项目配置与真正加载位置需要核对；现有会话不一定会采用后来选择的文件夹。
+`client_metadata.claude_desktop_ids` 是只读取部分 Claude 桌面任务的测试名单。配置它时，
+不能再配置 `identities` 为空的原生范围（任一端），Claude 范围列出的桌面 ID 也必须都在名单内，
+否则配置加载失败：部分名单无法证明全量清单。
 
 原生入口将事件身份与当前客户端记录交叉核对；Claude 的两个变量为
 `CLAUDE_CODE_HOST_SESSION_ID` 与 `CLAUDE_CODE_SESSION_ID`。
 观察有效期为 5 分钟，服务重启后旧观察不能授权新操作。
 只有接收端需要当次新鲜观察；另一端的已确认桌面映射仍须经当前元数据核验。
 首次配对、目录差异、容量选择、独立工作顺序和实例迁移仍由用户在面板确认。
+
+按项目启用时，能核验属于其他项目或无项目、且与任何未拒绝配对都无关的会话返回
+`outside_scope`：不归档、不拦截，也不要求其日志位于允许的归档根下。已配对成员换了项目仍暂停。
+缺少 Claude 桌面变量的入口，先排除已绑定的原生 ID，再核对各配对桌面任务的当前日志映射，
+都无关时才放行；已配对、身份冲突、元数据读不到或无法排除日志实例变化时仍拦截。
+离线分支另需新鲜、未在处理中且属于同一 store 的绑定索引。
+配对请求中明确选择「不配对」（pairing choice=reject）才排除该候选；关闭面板不写选择，
+下次新的提交会再次提示，同一事件的网络重试不重复打开面板。
+自动打开面板的请求在同一服务实例中最多每 30 秒一次；被限频时仍提示、拦截并保存原话，
+不当作确认或取消。这不检测浏览器页面是否仍打开，客户端或浏览器是否复用已有页面也未验证。
+对端有未完成的批次时返回 `peer_delivery_pending`，与本端的 `delivery_unknown` 分开。
 
 正常 UserPromptSubmit 只携带元数据到服务。无待收内容时不输出通知；已批准范围的
 固定批次只返回短通知，指引模型调用 `offer_page`、精确原生读取和 `ack`。
@@ -83,8 +97,16 @@ verify_pack / sync / offer_page / read_delivery / ack`。没有代替面板确�
 识别需要原生调用 ID、调用与结果顺序及服务记录完全相符；不能靠标记字样或模型自述。
 已覆盖状态、配对列表／候选、已选来源、补采、归档选择、配对提案、sync、offer_page 和 ack。
 MCP 限本插件的工具名称；Shell 限单条规范命令，未知包装、组合命令或截断保持原样。
-用户请求以及原文浏览／搜索结果不因出现本工具名称而被排除。
-原始归档不会删除控制记录；同步投影给出 `verified_bridge_control` 排除原因。
+用户请求不因出现本工具名称而被排除。原始归档不会删除控制记录；
+同步投影给出 `verified_bridge_control` 排除原因。
+
+`read_session`、`read`、`search`、`read_delivery` 的响应同样保存操作、参数和结果。
+可核验的读取副本不回流对端：归档读取须对应本配对当前或已确认迁移来源的固定记录锚点；
+批次读取须属于本配对，且读取任务就是该批次的目标身份与源代次。只排除这样的工具结果，
+排除原因为 `verified_read_copy`；工具调用、用户请求和助手的新解释都保留。
+副本来源证据另行保存，不产生原生回执或接收区间。已识别为读取、但无法核验的结果保留，
+并给出 `unverified_read_copy_retained` 提示。插件安装后的实际工具名称尚未核实，
+有限名称和标准命令之外的包装不保证能被识别。
 
 ## 搜索与上下文包
 
@@ -119,12 +141,26 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 `POST /v1/sync/recoveries/<id>/decision`，提交 `revision, choice`。
 `choice` 为 `adopt_log` 或 `cancel`；存在旧未决批次时必须明确
 `acknowledge_unresolved: true`，两端均有新增内容时还要选择 `order`。
+旧实例有已确认的历史范围时，还须提交 `history_choice`：`replay` 让新日志重新接收，
+`carry_confirmed` 表示用户逐次选择沿用旧实例已确认的范围；未提交时返回 `history_confirmation`。
 预览 5 分钟过期，任一快照、身份或配对版本变化均拒绝旧选择。
 
+提案摘要包含 `eligible_history`、`eligible_history_bytes`、`history_choice`、
+`carried_history_is_new_receipt`（恒为 false）、`can_adopt`、`difference_count`、
+`difference_preview`（默认前 20 项）、`next_difference_start` 和 `blocked_reason`。
+旧格式预览的 `blocked_reason` 为 `stale_decision`，须重新生成；有继承差异时为 `inheritance_unresolved`。
+`GET /v1/sync/recoveries/<id>/differences?start=0&limit=20` 分页返回冻结的差异，
+`limit` 最大 100；原文经已有的归档读取指针查看，不内嵌在迁移列表中。
+
 继承映射要求唯一原生记录 ID 与原始字节、所属会话和内容部件完全一致；无记录 ID 的
-继承内容只在整个原前缀和会话 ID 链都能校验时映射。不按正文相似度去重。
+继承内容只在整个原前缀和会话 ID 链都能校验时映射。不按正文相似度去重，也不按旧时间跳过。
+同一原生记录 ID 的内容发生变化时，预览列出新旧原文指针、变动及增删字段与身份歧义标志；
+此时 `can_adopt` 为 false，`adopt_log` 返回 `inheritance_unresolved`，选择沿用也不能绕过。
+已观察到的 Claude 重启后重录形态目前只能预览差异、不能采用，其对应规则尚未商定。
 新实例沿用原配对起点，并另外保存新的活动边界；旧日志尾部和新工作均保留。
 旧未决批次保留正文与范围并标为 superseded，旧回执不抵扣新目标的接收量。
+选择沿用时，范围保存为成员的 `carried_known`／`carried_from`，不写入新实例的已接收集合，
+不生成原生回执，也不改动旧批次；因此不会整批重投，`confirmed_through` 不因沿用推进。
 取消保持暂停，缺少明确映射或格式不支持时不能自动采用新日志。
 
 `drafts` 离线列出被拦草稿，`draft <id>` 取回原话，不自动重发。
@@ -132,6 +168,9 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 `resume --project <同一项目>` 恢复检查。两者不修改历史接收状态。
 无项目或只想停用一条原生入口时，用 `pause --scope <id>`／`resume --scope <id>`。
 此离线开关只影响本工具，不能停用第三方 hook；真实客户端入口仍须验证解除步骤。
+显式指定 `--store` 时，`pause`、`resume`、`drafts`、`draft` 不解析客户端配置；
+已暂停的 `native-hook`、`hook` 入口即使配置损坏也安静退出。未暂停的入口和服务仍严格校验配置；
+恢复暂停不会修复配置，也不会提交原话。
 
 ## 面板对接
 
@@ -147,8 +186,11 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 | 同名候选与未知来源 | `GET /v1/sync/candidates`：candidates、sources、warnings |
 | 归属与路径展示 | client_project.directory 用于规范比较；display_directory 用于显示原样大小写 |
 | 配对、容量和接收区间 | 现有 sync pairs/requests/delivery；选择仍校验显示版本 |
+| 用户沿用的历史 | 配对成员的 continuation_through（含沿用决定的逻辑进度，不是原生接收量）、carried_history_parts、carried_history_recovery、carried_history_is_new_receipt=false；confirmed_through 不含沿用 |
+| 批次提示 | 批次摘要的 warnings 与固定 warning_messages |
 | 独立工作恢复 | order-preview、order-decision；关闭／取消不作选择 |
-| 日志实例迁移 | recovery、recoveries、recovery decision；列出旧未决批次和继承范围 |
+| 日志实例迁移 | recovery、recoveries、recovery decision（含 history_choice）、differences 分页；列出旧未决批次、可沿用范围、继承差异与 blocked_reason |
+| 新提示码 | history_confirmation、inheritance_unresolved、peer_delivery_pending、unverified_read_copy_retained |
 | 原生触发诊断 | status.native_last_results：本次服务内各范围最后的判定，不代表正文回执 |
 | 检索与提炼浏览 | search、pack、pack/verify |
 
@@ -157,6 +199,8 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 P2 元数据响应省略工作目录和来源文件路径；显式 `read` 的原始字节保持完整，不做打码改写。
 No folder 的账号／组织临时路径不进入常规列表。
 
-普通新配对格式为 5，迁移后为 6；数据库版本为 6，门控索引格式为 2。
-旧配对仍可读，缺少新证据时保守阻断。被迁移替代的批次使用格式 3。
-归档解析策略和原生正文回执规则保持不变；新增控制分类不提供接收信用。
+普通新配对格式为 5，经迁移的配对为格式 7（格式 6 为此前的迁移版本）；新批次格式为 4，
+被迁移替代的批次至少为格式 3；迁移预览格式为 3，旧预览须重新生成后才能采用。
+数据库版本为 7（新增读取副本表，先备份再事务迁移），门控索引格式为 2。
+旧格式仍可读，缺少新证据时保守阻断。归档解析策略仍为 5，原生正文回执规则不变；
+控制分类与读取副本都不提供接收信用。

@@ -20,6 +20,16 @@ class Settings:
     claude_desktop_ids: tuple[str, ...] | None = None
     native_scopes: tuple[HookScope, ...] = ()
 
+    def __post_init__(self) -> None:
+        if self.claude_desktop_ids is not None and any(
+            not scope.identities
+            or scope.endpoint == "claude"
+            and not set(scope.identities) <= set(self.claude_desktop_ids)
+            for scope in self.native_scopes
+        ):
+            # Whole-project inventory cannot be proven through a test-only allowlist.
+            raise HubError(ErrorCode.CONFIGURATION)
+
 
 def load_settings(
     *,

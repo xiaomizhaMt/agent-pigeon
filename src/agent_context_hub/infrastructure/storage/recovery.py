@@ -14,7 +14,21 @@ RECOVERY = TypeAdapter(NativeRecovery)
 
 
 def payload(value: NativeRecovery) -> str:
-    return json.dumps(asdict(value), ensure_ascii=False, allow_nan=False)
+    data = asdict(value)
+    if value.format_version < 3:
+        if value.differences:
+            raise HubError(ErrorCode.STORAGE_CORRUPT)
+        data.pop("differences")
+    if value.format_version == 1:
+        if (
+            value.eligible_history
+            or value.eligible_history_bytes
+            or value.history_choice is not None
+        ):
+            raise HubError(ErrorCode.STORAGE_CORRUPT)
+        for field in ("eligible_history", "eligible_history_bytes", "history_choice"):
+            data.pop(field)
+    return json.dumps(data, ensure_ascii=False, allow_nan=False)
 
 
 class SqliteRecovery:
@@ -30,7 +44,7 @@ class SqliteRecovery:
         if row is None:
             raise HubError(ErrorCode.NOT_FOUND)
         value = decode(RECOVERY, row[0])
-        if value.format_version != 1:
+        if value.format_version not in (1, 2, 3):
             raise HubError(ErrorCode.STORAGE_CORRUPT)
         return value
 
@@ -40,9 +54,9 @@ class SqliteRecovery:
     async def plans(self, pair_id: str) -> tuple[NativeRecovery, ...]:
         return await self.state._run(
             lambda: tuple(
-                decode(RECOVERY, r[0])
+                self._get(r[0])
                 for r in self.state._db().execute(
-                    "SELECT payload FROM native_recoveries WHERE pair_id=? ORDER BY rowid",
+                    "SELECT recovery_id FROM native_recoveries WHERE pair_id=? ORDER BY rowid",
                     (pair_id,),
                 )
             )
@@ -66,6 +80,7 @@ class SqliteRecovery:
                         choice=plan.choice,
                         decided_revision=plan.decided_revision,
                         selected_order=plan.selected_order,
+                        history_choice=plan.history_choice,
                     )
                     != plan
                 ):
@@ -123,10 +138,17 @@ class SqliteRecovery:
                     choice=plan.choice,
                     decided_revision=plan.decided_revision,
                     selected_order=plan.selected_order,
+                    history_choice=plan.history_choice,
                 )
                 != plan
                 or pair.claude_desktop_id != old_pair.claude_desktop_id
                 or pair.member(plan.side).identity != plan.proposed.identity
+                or plan.history_choice not in ("replay", "carry_confirmed")
+                or plan.differences
+                or pair.member(plan.side).carried_known
+                != (plan.eligible_history if plan.history_choice == "carry_confirmed" else ())
+                or pair.member(plan.side).carried_from
+                != (plan.recovery_id if plan.history_choice == "carry_confirmed" else None)
             ):
                 raise HubError(ErrorCode.STORAGE_CORRUPT)
             other_side = "right" if plan.side == "left" else "left"
@@ -156,7 +178,7 @@ class SqliteRecovery:
                         previous,
                         status="superseded",
                         superseded_by=plan.recovery_id,
-                        format_version=3,
+                        format_version=max(3, previous.format_version),
                         revision=previous.revision + 1,
                     )
                     != batch

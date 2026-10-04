@@ -105,12 +105,19 @@ class RecoveryService:
             ]
             if unsafe or (fresh.blockers and not fresh.blocking_issues):
                 raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
-            aliases = self.inheritance.aliases(
-                old_manifest,
-                tuple(r for r, _ in old_records),
-                new_manifest,
-                tuple(r for r, _ in new_records),
-                prefix_inherited=inherited_prefix,
+            differences = self.inheritance.differences(
+                old_manifest, old_records, new_manifest, new_records
+            )
+            aliases = (
+                ()
+                if differences
+                else self.inheritance.aliases(
+                    old_manifest,
+                    tuple(r for r, _ in old_records),
+                    new_manifest,
+                    tuple(r for r, _ in new_records),
+                    prefix_inherited=inherited_prefix,
+                )
             )
             previous = {
                 a.origin: a.canonical
@@ -158,6 +165,19 @@ class RecoveryService:
                 if d.side == side and d.status not in ("confirmed", "superseded")
             )
             now = self.sync.hub.clock.now()
+            history = tuple(
+                item
+                for item in pair.timeline
+                if item.origin in (*old.known, *old.carried_known) and item.origin not in old.seen
+            )
+            history_bytes = 0
+            if history:
+                body, _ = self.sync.codec.body(
+                    tuple(
+                        [(i.origin, i.kind, await self.sync.objects.read(i.body)) for i in history]
+                    )
+                )
+                history_bytes = len(body)
             plan = NativeRecovery(
                 self.sync.ids.new(),
                 pair_id,
@@ -174,10 +194,14 @@ class RecoveryService:
                 old_snapshot=old_capture.snapshot_id,
                 other=other_member,
                 order_required=bool(other_new and (own_new or old_new)),
+                eligible_history=tuple(i.origin for i in history),
+                eligible_history_bytes=history_bytes,
+                differences=differences,
             )
             for existing in await self.catalog.plans(pair_id):
                 if (
                     existing.state == "proposed"
+                    and existing.format_version == 3
                     and existing.pair_revision == pair.revision
                     and existing.proposed.snapshot == fresh.snapshot
                     and existing.old_snapshot == old_capture.snapshot_id
@@ -242,6 +266,7 @@ class RecoveryService:
         *,
         acknowledge_unresolved: bool = False,
         order: str | None = None,
+        history_choice: str | None = None,
     ) -> NativeRecovery:
         async with self.sync._lock:
             plan = await self.catalog.get(recovery_id)
@@ -250,6 +275,13 @@ class RecoveryService:
                     plan.decided_revision == revision
                     and plan.choice == choice
                     and plan.selected_order == order
+                    and (
+                        plan.history_choice == history_choice
+                        or not plan.eligible_history
+                        and plan.history_choice == "replay"
+                        and history_choice is None
+                        and choice == "adopt_log"
+                    )
                 ):
                     return plan
                 raise HubError(ErrorCode.STALE_DECISION)
@@ -266,6 +298,15 @@ class RecoveryService:
                 )
                 await self.catalog.save(cancelled, plan.revision)
                 return cancelled
+            if plan.format_version != 3:
+                raise HubError(ErrorCode.STALE_DECISION)
+            if plan.differences:
+                raise HubError(ErrorCode.INHERITANCE_UNRESOLVED)
+            if history_choice not in (None, "replay", "carry_confirmed"):
+                raise HubError(ErrorCode.INVALID_INPUT)
+            if plan.eligible_history and history_choice is None:
+                raise HubError(ErrorCode.HISTORY_CONFIRMATION)
+            history_choice = history_choice or "replay"
             if plan.pending_deliveries and not acknowledge_unresolved:
                 raise HubError(ErrorCode.DELIVERY_UNKNOWN)
             if (
@@ -329,12 +370,16 @@ class RecoveryService:
                     active_boundary=fresh.complete_end,
                     seen=tuple(item.origin for item in items),
                     known=tuple(item.origin for item in items),
+                    carried_known=plan.eligible_history
+                    if history_choice == "carry_confirmed"
+                    else (),
+                    carried_from=plan.recovery_id if history_choice == "carry_confirmed" else None,
                 )
                 updated = replace(
                     pair,
                     revision=pair.revision + 1,
                     issue=None,
-                    format_version=6,
+                    format_version=7,
                     timeline=(*pair.timeline, *tail),
                     left=member if plan.side == "left" else plan.other,
                     right=member if plan.side == "right" else plan.other,
@@ -352,7 +397,7 @@ class RecoveryService:
                         status="superseded",
                         superseded_by=plan.recovery_id,
                         revision=d.revision + 1,
-                        format_version=3,
+                        format_version=max(3, d.format_version),
                     )
                     for d in pending
                 )
@@ -363,6 +408,7 @@ class RecoveryService:
                     revision=plan.revision + 1,
                     decided_revision=revision,
                     selected_order=order,
+                    history_choice=history_choice,
                 )
                 await self.catalog.apply(
                     accepted,

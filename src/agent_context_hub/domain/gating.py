@@ -143,3 +143,38 @@ def evaluate_gate(
                     continue
                 return GateDecision(False, "pairing_pending")
     return GateDecision(True, "unrelated")
+
+
+def unbound_outside_scope(
+    context: GateContext,
+    installed_scope: ProjectKey,
+    snapshot: GateSnapshot | None,
+    *,
+    now: float,
+    store_id: str,
+) -> bool:
+    """A fresh binding index can exclude a known different project without a title scan."""
+    if (
+        context.project == installed_scope
+        or context.identity is None
+        or snapshot is None
+        or snapshot.format_version != 2
+        or snapshot.store_id != store_id
+        or not snapshot.published_at <= now < snapshot.expires_at
+        or snapshot.reconciling
+    ):
+        return False
+    for project in snapshot.projects:
+        if any(
+            (known.endpoint, known.session_id)
+            == (context.identity.endpoint, context.identity.session_id)
+            for known in project.related
+        ):
+            return False
+        if context.identity.endpoint == "claude" and (
+            context.desktop_id is None
+            or context.desktop_id in project.related_desktops
+            or len(project.related_desktops) < sum(i.endpoint == "claude" for i in project.related)
+        ):
+            return False
+    return True

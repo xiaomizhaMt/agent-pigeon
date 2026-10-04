@@ -48,12 +48,41 @@ class NativeIdentityService:
             raise HubError(ErrorCode.CONFIGURATION)
         return value
 
+    async def _outside_is_unbound(self, event: HookEvent) -> bool:
+        for pair in await self.pairs.pairs():
+            if pair.state == "rejected":
+                continue
+            if any(
+                (member.identity.endpoint, member.identity.session_id)
+                == (event.endpoint, event.session_id)
+                for member in (pair.left, pair.right)
+            ):
+                return False
+            if event.endpoint == "claude":
+                project = (
+                    pair.left_project
+                    if pair.left.identity.endpoint == "claude"
+                    else pair.right_project
+                )
+                desktop = pair.claude_desktop_id or (project.desktop_id if project else None)
+                if desktop is None or desktop == event.desktop_id:
+                    return False
+                if event.desktop_id is None:
+                    current = await self.clients.claude_desktop(desktop)
+                    if current.identity.session_id == event.session_id:
+                        return False
+        return True
+
     async def observe(self, event: HookEvent, *, capture: bool = False) -> HookObservation | None:
         scope = self.scope(event.scope_id)
         actor = event.desktop_id if event.endpoint == "claude" else event.session_id
         if event.endpoint != scope.endpoint:
             return None
         if actor is None:
+            if event.log_id is not None and event.log_id != event.session_id:
+                raise HubError(ErrorCode.RUNTIME_IDENTITY_UNVERIFIED)
+            if await self._outside_is_unbound(event):
+                return None
             raise HubError(ErrorCode.RUNTIME_IDENTITY_REQUIRED)
         if scope.identities and actor not in scope.identities:
             if any(
@@ -67,7 +96,9 @@ class NativeIdentityService:
             ):
                 raise HubError(ErrorCode.RUNTIME_IDENTITY_UNVERIFIED)
             return None
-        current = await self.clients.inspect(event) if capture else await self.clients.peek(event)
+        # Determine installation scope from client metadata before checking the source
+        # locator. An unrelated project's log need not be in the approved archive roots.
+        current = await self.clients.identify(event.endpoint, actor)
         if (
             (current.identity.endpoint, current.identity.session_id)
             != (event.endpoint, event.session_id)
@@ -78,7 +109,13 @@ class NativeIdentityService:
         if current.project.kind == "unknown":
             raise HubError(ErrorCode.PROJECT_UNKNOWN)
         if inventory_scope(current.project) != scope.project:
+            if await self._outside_is_unbound(event):
+                return None
             raise HubError(ErrorCode.PROJECT_CHANGED)
+        inspected = await self.clients.inspect(event) if capture else await self.clients.peek(event)
+        if inspected.identity != current.identity or inspected.project != current.project:
+            raise HubError(ErrorCode.RUNTIME_IDENTITY_UNVERIFIED)
+        current = inspected
         if current.source is None:
             raise HubError(ErrorCode.RUNTIME_IDENTITY_UNVERIFIED)
         source_key = self.archives.sources.source_key(current.source)

@@ -17,7 +17,7 @@
 version: 1
 metadata:
   content_hash:
-    win-64: 3f65de11e2636194227f4b8edd954d03d3209b72f14dc2eb95ef40912f8904e6
+    win-64: 2517cb68834637faf8f0972ce1c2a6367be15de9ddb654bb2b5f9f7b412af094
   channels:
   - url: conda-forge
     used_env_vars: []
@@ -647,6 +647,22 @@ package:
     sha256: b28899d98ac49da80396bee4640455a9719caf0cd0c5ddda46dc0e3cf9e6f6a0
   category: tooling
   optional: true
+- name: greenlet
+  version: 3.5.6
+  manager: conda
+  platform: win-64
+  dependencies:
+    python: ''
+    python_abi: 3.14.*
+    ucrt: '>=10.0.20348.0'
+    vc: '>=14.3,<15'
+    vc14_runtime: '>=14.44.35208'
+  url: https://conda.anaconda.org/conda-forge/win-64/greenlet-3.5.6-py314hb98de8c_0.conda
+  hash:
+    md5: 251d97649bba363ec4ddc4225a968538
+    sha256: 3704e0a98b1f15fc963b1ec120d4855ef7fd6f2fb8eed1a27343d05fc3cfbac8
+  category: dev
+  optional: true
 - name: h11
   version: 0.16.0
   manager: conda
@@ -1174,6 +1190,17 @@ package:
     sha256: 6ed158e4e5dd8f6a10ad9e525631e35cee8557718f83de7a4e3966b1f772c4b1
   category: dev
   optional: true
+- name: nodejs
+  version: 26.10.0
+  manager: conda
+  platform: win-64
+  dependencies: {}
+  url: https://conda.anaconda.org/conda-forge/win-64/nodejs-26.10.0-h80d1838_0.conda
+  hash:
+    md5: be18f095bb76bee421bc7c809c5993ac
+    sha256: 5a37ba561a77db9bcd6ff081b69c8fc6876907f6ac8e9774c2f0e3942d2add40
+  category: dev
+  optional: true
 - name: openssl
   version: 3.6.4
   manager: conda
@@ -1274,6 +1301,33 @@ package:
     md5: 4b76957bed5e02e067a348eda60c6f94
     sha256: f23f022bbbf809cd248940eca853d1132f05752e0404984cde7b014fd6384c97
   category: tooling
+  optional: true
+- name: playwright
+  version: 1.62.0
+  manager: conda
+  platform: win-64
+  dependencies:
+    nodejs: '>=26.5.0,<27.0a0'
+  url: https://conda.anaconda.org/conda-forge/win-64/playwright-1.62.0-h8fff0a6_0.conda
+  hash:
+    md5: b574b9987fb48c10fed3b8653835712f
+    sha256: 0963e27e003f2a058fe0cd328d972a7bf82682e27665b7505dd833e71387d25e
+  category: dev
+  optional: true
+- name: playwright-python
+  version: 1.62.0
+  manager: conda
+  platform: win-64
+  dependencies:
+    greenlet: '>=3.1.1,<4'
+    playwright: ''
+    pyee: '>=13,<14'
+    python: '>=3.10'
+  url: https://conda.anaconda.org/conda-forge/noarch/playwright-python-1.62.0-pyhcf101f3_0.conda
+  hash:
+    md5: 7eaf6fc86d97097f0c0b59f65602947a
+    sha256: 1fcfa369cd42e62bd5e52c5c434a7026653d98f12bb1df7fa87295818acad57b
+  category: dev
   optional: true
 - name: pluggy
   version: 1.6.0
@@ -1376,6 +1430,19 @@ package:
     sha256: 674e1ba12010a88441f817a318d3cec7e7a7682813ebd3f427fbd1c6766a16af
   category: main
   optional: false
+- name: pyee
+  version: 13.0.1
+  manager: conda
+  platform: win-64
+  dependencies:
+    python: '>=3.10'
+    typing_extensions: ''
+  url: https://conda.anaconda.org/conda-forge/noarch/pyee-13.0.1-pyhd8ed1ab_0.conda
+  hash:
+    md5: eadf0f76d9121a6297be754e9d7cc099
+    sha256: 938ab8d67ec0183f0a920eccbf34677d1f10ad4e73377ee60b9635734e834bf5
+  category: dev
+  optional: true
 - name: pygments
   version: 2.21.0
   manager: conda

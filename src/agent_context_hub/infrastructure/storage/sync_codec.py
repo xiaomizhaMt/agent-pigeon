@@ -31,19 +31,29 @@ def encode(value: Pair | Delivery | NativeReceipt) -> str:
             if data[side]["active_boundary"] is not None:
                 raise HubError(ErrorCode.STORAGE_CORRUPT)
             data[side].pop("active_boundary")
+    if isinstance(value, Pair) and value.format_version < 7:
+        for side in ("left", "right"):
+            if data[side]["carried_known"] or data[side]["carried_from"] is not None:
+                raise HubError(ErrorCode.STORAGE_CORRUPT)
+            data[side].pop("carried_known")
+            data[side].pop("carried_from")
     if isinstance(value, Delivery) and value.format_version < 3:
         if value.superseded_by is not None:
             raise HubError(ErrorCode.STORAGE_CORRUPT)
         data.pop("superseded_by")
+    if isinstance(value, Delivery) and value.format_version < 4:
+        if value.warnings:
+            raise HubError(ErrorCode.STORAGE_CORRUPT)
+        data.pop("warnings")
     return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
 def decode[T](adapter: TypeAdapter[T], raw: str) -> T:
     try:
         result = adapter.validate_json(raw, strict=True, extra="forbid")
-        if isinstance(result, Pair) and result.format_version not in (1, 2, 3, 4, 5, 6):
+        if isinstance(result, Pair) and result.format_version not in (1, 2, 3, 4, 5, 6, 7):
             raise ValueError("unknown_version")
-        if isinstance(result, Delivery) and result.format_version not in (1, 2, 3):
+        if isinstance(result, Delivery) and result.format_version not in (1, 2, 3, 4):
             raise ValueError("unknown_version")
         if isinstance(result, Delivery) and result.transform_version not in (1, 2):
             raise ValueError("unknown_transform")

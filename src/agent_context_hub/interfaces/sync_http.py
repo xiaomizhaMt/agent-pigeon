@@ -10,7 +10,14 @@ from agent_context_hub.application.controls import ControlService
 from agent_context_hub.application.sync import SyncService
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.projects import matching_projects
-from agent_context_hub.domain.sync import BranchOrder, Delivery, Pair, SourceView, logical_prefix
+from agent_context_hub.domain.sync import (
+    BranchOrder,
+    Delivery,
+    Pair,
+    SourceView,
+    continuation_prefix,
+    logical_prefix,
+)
 
 from .archive_http import encoded_bytes
 from .control_response import control_response
@@ -86,6 +93,7 @@ def candidate_summary(value: SourceView) -> dict[str, object]:
         "title": value.title,
         "branch": value.branch,
         "blockers": value.blockers,
+        "warnings": value.warnings,
         "ordinary_parts": len(value.items),
         "complete_end": value.complete_end,
     }
@@ -138,6 +146,10 @@ def pair_summary(pair: Pair) -> dict[str, object]:
                 ),
                 "baseline_parts": len(pair.member(side).seen),
                 "confirmed_through": logical_prefix(pair, side),
+                "continuation_through": continuation_prefix(pair, side),
+                "carried_history_parts": len(pair.member(side).carried_known),
+                "carried_history_recovery": pair.member(side).carried_from,
+                "carried_history_is_new_receipt": False,
             }
             for side in ("left", "right")
         },
@@ -167,6 +179,8 @@ def delivery_summary(value: Delivery) -> dict[str, object]:
         "received": [asdict(s) for s in value.received],
         "confirmed_through": value.confirmed_through,
         "current_window": "unknown",
+        "warnings": value.warnings,
+        "warning_messages": [message(code) for code in value.warnings],
     }
 
 
@@ -354,12 +368,18 @@ def sync_routes(
         authorize(request)
         value, raw = await sync.read_chunk(str(delivery_id), data.index, data.target_session)
         chunk = value.chunks[data.index]
-        return {
-            "delivery": delivery_summary(value),
-            "chunk": asdict(chunk),
-            "receipt": False,
-            "data": encoded_bytes(raw),
-        }
+        return await control_response(
+            controls,
+            request,
+            "read_delivery",
+            {"delivery_id": str(delivery_id), **data.model_dump()},
+            {
+                "delivery": delivery_summary(value),
+                "chunk": asdict(chunk),
+                "receipt": False,
+                "data": encoded_bytes(raw),
+            },
+        )
 
     @app.post("/v1/sync/deliveries/{delivery_id}/ack")
     async def acknowledge(delivery_id: UUID, request: Request) -> dict[str, object]:

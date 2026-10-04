@@ -123,6 +123,7 @@ class ContextCodec:
         copies: frozenset[str],
         controls: frozenset[str] = frozenset(),
         bridge_controls: frozenset[str] = frozenset(),
+        read_copies: frozenset[str] = frozenset(),
     ) -> tuple[SourceView, tuple[bytes, ...]]:
         # The archive keeps an unfinished tail, but sync/branch anchors stop at complete records.
         selected = tuple(
@@ -184,7 +185,13 @@ class ContextCodec:
                     excluded.append((record.ordinal, part.pointer, "verified_identity_control"))
                     continue
                 if key in copies:
-                    excluded.append((record.ordinal, part.pointer, "verified_transfer"))
+                    excluded.append(
+                        (
+                            record.ordinal,
+                            part.pointer,
+                            "verified_read_copy" if key in read_copies else "verified_transfer",
+                        )
+                    )
                     continue
                 if part.pointer == "/toolUseResult" and shadow:
                     excluded.append((record.ordinal, part.pointer, "execution_result_archive_only"))

@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 
+READ_OPERATIONS = frozenset(("read_session", "read", "search", "read_delivery"))
+
 
 @dataclass(frozen=True)
 class ControlTicket:
@@ -23,3 +25,14 @@ class ControlCandidate:
     call_origin: str
     result_origin: str
     command: str | None = None
+
+
+@dataclass(frozen=True)
+class ReadCopyEvidence:
+    pair_id: str
+    result_origin: str
+    control_id: str
+    source_key: str
+    source_generation: str
+    source_snapshot: str
+    format_version: int = 1

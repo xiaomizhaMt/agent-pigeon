@@ -6,9 +6,12 @@ from fastapi import FastAPI, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent_context_hub.application.browsing import BrowseService
+from agent_context_hub.application.controls import ControlService
 from agent_context_hub.domain.archive import RecordPointer
 from agent_context_hub.domain.browsing import ExistingNote, SearchCursor
 from agent_context_hub.domain.errors import ErrorCode, HubError
+
+from .control_response import control_response
 
 
 class PointerInput(BaseModel):
@@ -52,7 +55,10 @@ class PackInput(BaseModel):
 
 
 def browse_routes(
-    app: FastAPI, browsing: BrowseService, authorize: Callable[[Request], None]
+    app: FastAPI,
+    browsing: BrowseService,
+    authorize: Callable[[Request], None],
+    controls: ControlService | None = None,
 ) -> None:
     async def make_pack(data: PackInput) -> dict[str, object]:
         notes = tuple(
@@ -75,7 +81,7 @@ def browse_routes(
     async def search(data: SearchInput, request: Request) -> dict[str, object]:
         authorize(request)
         cursor = SearchCursor(**data.cursor.model_dump()) if data.cursor else None
-        return asdict(
+        result = asdict(
             await browsing.search(
                 data.snapshot_id,
                 data.query,
@@ -84,6 +90,7 @@ def browse_routes(
                 limit=data.limit,
             )
         )
+        return await control_response(controls, request, "search", data.model_dump(), result)
 
     @app.post("/v1/pack")
     async def pack(data: PackInput, request: Request) -> dict[str, object]:

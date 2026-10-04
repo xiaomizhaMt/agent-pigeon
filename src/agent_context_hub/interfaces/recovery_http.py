@@ -18,6 +18,7 @@ class RecoveryChoice(BaseModel):
     choice: Literal["adopt_log", "cancel"]
     acknowledge_unresolved: bool = False
     order: Literal["left_first", "right_first"] | None = None
+    history_choice: Literal["replay", "carry_confirmed"] | None = None
 
 
 def summary(plan: NativeRecovery) -> dict[str, object]:
@@ -40,6 +41,22 @@ def summary(plan: NativeRecovery) -> dict[str, object]:
         "pending_deliveries": plan.pending_deliveries,
         "order_required": plan.order_required,
         "selected_order": plan.selected_order,
+        "eligible_history": plan.eligible_history,
+        "eligible_history_bytes": plan.eligible_history_bytes,
+        "history_choices": ["replay", "carry_confirmed"],
+        "history_choice": plan.history_choice,
+        "carried_history_is_new_receipt": False,
+        "can_adopt": not plan.differences and plan.format_version >= 3,
+        "difference_count": len(plan.differences),
+        "difference_preview": [asdict(d) for d in plan.differences[:20]],
+        "next_difference_start": 20 if len(plan.differences) > 20 else None,
+        "blocked_reason": (
+            "stale_decision"
+            if plan.format_version < 3
+            else "inheritance_unresolved"
+            if plan.differences
+            else None
+        ),
         "project": asdict(plan.project),
         "old_receipts_credit_new_target": False,
         "warning": "旧日志和回执保留。新实例的正文接收另行核对；未决旧批次可能造成重复读取。",
@@ -79,5 +96,23 @@ def recovery_routes(
                 data.choice,
                 acknowledge_unresolved=data.acknowledge_unresolved,
                 order=data.order,
+                history_choice=data.history_choice,
             )
         )
+
+    @app.get("/v1/sync/recoveries/{recovery_id}/differences")
+    async def differences(
+        recovery_id: UUID, request: Request, start: int = 0, limit: int = 20
+    ) -> dict[str, object]:
+        authorize(request)
+        if start < 0 or not 1 <= limit <= 100:
+            raise HubError(ErrorCode.INVALID_INPUT)
+        plan = await catalog.get(str(recovery_id))
+        end = min(start + limit, len(plan.differences))
+        return {
+            "recovery_id": plan.recovery_id,
+            "revision": plan.revision,
+            "items": [asdict(d) for d in plan.differences[start:end]],
+            "total": len(plan.differences),
+            "next_start": end if end < len(plan.differences) else None,
+        }

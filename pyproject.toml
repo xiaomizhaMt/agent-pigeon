@@ -26,6 +26,7 @@ dev = [
     "pytest-asyncio==1.3.0",
     "ruff==0.16.7",
     "mypy==2.3.0",
+    "playwright==1.62.0",
 ]
 # Development/build tools are not runtime dependencies of the product.
 tooling = [
@@ -37,6 +38,8 @@ tooling = [
     "wheel==0.47.0",
 ]
 
+# Lock with --pypi_to_conda_lookup_file locks/pypi-to-conda.json.
+# The Python Playwright package and its native driver use the same reviewed version.
 [tool.conda-lock]
 channels = ["conda-forge"]
 platforms = ["win-64"]

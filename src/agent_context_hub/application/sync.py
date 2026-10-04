@@ -33,6 +33,7 @@ from .archives import ArchiveService
 from .controls import ControlService
 from .ports import ArchivePort, Identifiers
 from .project_ports import ClientProjects
+from .read_copies import ReadCopyService
 from .recovery_ports import RecoveryCatalog
 from .runtime_identity import RuntimeIdentityService
 from .service import HubService
@@ -57,6 +58,7 @@ class SyncService:
         capacity: CapacityPort | None = None,
         controls: ControlService | None = None,
         recoveries: RecoveryCatalog | None = None,
+        read_copies: ReadCopyService | None = None,
     ) -> None:
         self.hub = hub
         self.archives = archives
@@ -71,6 +73,7 @@ class SyncService:
         self.capacity = capacity
         self.controls = controls
         self.recoveries = recoveries
+        self.read_copies = read_copies
         self._lock = asyncio.Lock()
 
     async def _authorize(
@@ -166,11 +169,27 @@ class SyncService:
             if self.controls is not None
             else frozenset()
         )
+        read_copies: frozenset[str] = frozenset()
+        unverified: frozenset[str] = frozenset()
+        if self.read_copies is not None and pair_id is not None:
+            selected = set(next(b for b in projection.branches if b.branch_id == branch).records)
+            read_copies, unverified = await self.read_copies.recognize(
+                await self.catalog.pair(pair_id),
+                manifest,
+                tuple((r, raw) for r, raw in records if r.ordinal in selected),
+            )
+            read_copies |= await self.read_copies.catalog.origins(pair_id)
+            read_copies |= frozenset(
+                raw for raw, canonical in aliases.items() if canonical in read_copies
+            )
+            copies |= read_copies
+            unverified -= read_copies
         value, bodies = self.codec.render(
-            manifest, projection, records, branch, copies, controls, bridge_controls
+            manifest, projection, records, branch, copies, controls, bridge_controls, read_copies
         )
         value = replace(
             value,
+            warnings=("unverified_read_copy_retained",) if unverified else (),
             items=tuple(
                 replace(item, origin=aliases.get(item.origin, item.origin)) for item in value.items
             ),
@@ -448,10 +467,15 @@ class SyncService:
             return await self.hub.change((pair.left.lock_key, pair.right.lock_key), write)
 
     async def _copies(self, pair_id: str) -> frozenset[str]:
-        return frozenset(
+        receipts = frozenset(
             key
             for r in await self.catalog.receipts(pair_id)
             for key in (*r.call_origins, *r.result_origins)
+        )
+        return receipts | (
+            await self.read_copies.catalog.origins(pair_id)
+            if self.read_copies is not None
+            else frozenset()
         )
 
     async def inspect_order(self, pair_id: str) -> tuple[Pair, SourceView, SourceView]:
@@ -568,7 +592,7 @@ class SyncService:
                         renewed = replace(
                             pending,
                             identity_probe_id=authorization.probe_id,
-                            format_version=2,
+                            format_version=max(2, pending.format_version),
                             revision=pending.revision + 1,
                         )
                         await self.catalog.save(
@@ -681,6 +705,8 @@ class SyncService:
                     choice="full_body" if capacity == "fits" else None,
                     transform_version=2,
                     identity_probe_id=authorization.probe_id,
+                    format_version=4,
+                    warnings=tuple(sorted(set((*left.warnings, *right.warnings)))),
                 )
                 await self.catalog.save(updated, pair.revision, delivery=delivery)
                 self._log("delivery_prepared", updated, delivery)

@@ -1,184 +1,2207 @@
 "use strict";
-let csrf = null;
-const byId = (id) => document.getElementById(id);
-function message(text, error = false) {
-  byId("message").textContent = text;
-  byId("message").classList.toggle("error", error);
+
+/*
+ * Agent Context Hub panel.
+ * Plain DOM APIs only: titles, names, paths and history are always rendered as text.
+ * Every decision sends the revision that was displayed; the service rejects stale ones.
+ */
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const POLL_MS = 5000;
+const ROUTES = ["inbox", "pairs", "sources", "archive", "service"];
+const CORE_VIEWS = new Set(["inbox", "pairs", "service"]);
+const ACTIONABLE_BATCH = new Set(["waiting_user", "blocked", "delivery_unknown", "partial"]);
+
+const state = {
+  loaded: false,
+  status: null,
+  requests: [],
+  syncRequests: { pairs: [], capacity: [] },
+  pairs: [],
+  recoveries: new Map(),
+  orders: new Map(),
+  differences: new Map(),
+  receipts: new Map(),
+  pairHistory: new Map(),
+  selected: null,
+  selectedError: null,
+  candidates: null,
+  discovery: null,
+  inventory: null,
+  archive: null,
+};
+
+const ui = {
+  route: "inbox",
+  param: null,
+  csrf: null,
+  connection: "connecting",
+  lastError: null,
+  busy: 0,
+  fingerprint: "",
+  forms: new Map(),
+  ordersDone: new Set(),
+  deferredRender: false,
+};
+
+/* ---------- DOM helpers ---------- */
+
+function h(tag, props, ...children) {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const [key, value] of Object.entries(props)) {
+      if (value === null || value === undefined || value === false) continue;
+      if (key === "class") node.className = value;
+      else if (key === "text") node.textContent = String(value);
+      else if (key === "dataset") Object.assign(node.dataset, value);
+      else if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2), value);
+      else node.setAttribute(key, value === true ? "" : String(value));
+    }
+  }
+  return add(node, children);
 }
-async function api(path, options = {}) {
-  const response = await fetch(path, {credentials:"same-origin", ...options});
-  const data = await response.json();
+
+function add(node, children) {
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false || child === "") continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+function icon(name) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  const use = document.createElementNS(SVG_NS, "use");
+  use.setAttribute("href", "#i-" + name);
+  svg.append(use);
+  return svg;
+}
+
+const byId = (id) => document.getElementById(id);
+const enc = encodeURIComponent;
+
+/* ---------- Service API ---------- */
+
+class ApiError extends Error {
+  constructor(code, serverMessage = null, status = 0) {
+    super(code);
+    this.code = code;
+    this.serverMessage = serverMessage;
+    this.status = status;
+  }
+}
+
+async function api(path, { method = "GET", body } = {}) {
+  const headers = {};
+  if (method !== "GET" && ui.csrf) headers["X-ACH-CSRF"] = ui.csrf;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  let response;
+  try {
+    response = await fetch(path, {
+      method,
+      headers,
+      credentials: "same-origin",
+      cache: "no-store",
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (_) {
+    throw new ApiError("network");
+  }
+  let data = null;
+  try {
+    data = await response.json();
+  } catch (_) {
+    data = null;
+  }
   if (!response.ok) {
-    const error = new Error(data.code || "service_unavailable");
-    error.code = data.code; throw error;
+    const code = data && typeof data.code === "string" ? data.code
+      : response.status === 404 ? "route_unavailable" : "service_unavailable";
+    throw new ApiError(code, data && typeof data.message === "string" ? data.message : null, response.status);
   }
   return data;
 }
-function element(tag, text, className) {
-  const node = document.createElement(tag);
-  node.textContent = text;
-  if (className) node.className = className;
+
+/* ---------- Wording ---------- */
+
+const ENDPOINTS = { codex: "Codex", claude: "Claude" };
+
+const CODE_TEXT = {
+  network: "无法连接本机服务。服务可能已关闭；重新启动后请从本机程序重新打开面板。",
+  authentication: "面板会话已失效。请从本机程序重新打开面板（例如运行 open 命令）。",
+  route_unavailable: "当前服务没有启用这项功能。",
+  stale_decision: "页面显示的版本已过期，已重新读取。请核对最新内容后再选择。",
+  not_found: "对象已不存在，可能已经处理。已重新读取。",
+  invalid_input: "提交内容不符合要求，请刷新后重试。",
+  input_too_large: "提交内容过大。",
+  service_unavailable: "本机服务暂时无法完成这项操作。",
+  runtime_identity_required: "需要新的会话身份核验（有效期 5 分钟）。请先在对应的原会话中提交一次消息（会被拦下并保存原话），再回到这里选择。",
+  runtime_identity_unverified: "身份报告与已绑定日志中的记录对不上。请确认操作的是配对的会话；不要重发正文。",
+  runtime_identity_changed: "桌面任务对应的日志实例已变化，同步已暂停。旧绑定、批次和回执都保留。",
+  client_project_mismatch: "两端的项目归属或项目名称不一致，不能配对。",
+  project_directory_confirmation: "两端同名项目的目录不同，请先勾选“已核对”再确认。",
+  delivery_unknown: "仍有未完成的接收批次，请先处理该批次。",
+  pairing_required: "配对尚未生效。",
+  target_busy: "目标正在处理其他操作，请稍后重试。",
+  insufficient_evidence: "证据不足，无法完成核对。",
+  storage_corrupt: "本地存储校验失败。请停止操作并检查备份。",
+  storage_unavailable: "本地存储暂时不可用。",
+  index_unavailable: "客户端清单不完整或已过期，无法证明无关。可以在“来源”页核查清单。",
+  source_unstable: "来源文件正在变化，请稍后重试。",
+  ambiguous_branch: "分支不唯一，无法自动选择。",
+  path_unavailable: "路径不可用。",
+  path_too_long: "路径过长。",
+  configuration: "服务配置有误。",
+  already_confirmed: "此项已经确认。",
+  capacity_confirmation: "需要先在面板选择接收方式。",
+  // Same wording as the service, kept here for statuses that arrive without a message.
+  unsupported_format: "客户端记录格式尚未识别。原文已保留；请查看缺口并等待适配。",
+  client_project_unknown: "项目归属证据不足或结构已变化。请重新读取项目归属，不接受手填。",
+  client_project_ambiguous: "有多个同名且同项目的会话，无法唯一选择；请在客户端区分名称。",
+  client_project_changed: "项目归属与确认时不同。配对已停止继续，需要核对原会话。",
+  target_changed: "目标身份、所选目录、标题或分支发生变化，需先核对。原批次和回执保留。",
+  independent_work_on_both_sides: "两端都有独立新工作；已保留两条分支，等待明确的接续顺序。",
+  peer_delivery_pending: "对端仍有未决接收批次。请先处理对端的接收选择或回执，再继续本端。",
+  history_confirmation: "请明确选择重新接收，或沿用旧实例的已确认历史范围。沿用不表示新实例已读取。",
+  inheritance_unresolved: "重录记录的继承关系尚未核实。差异与原文已保留，不能按时间跳过或改绑。",
+  unverified_read_copy_retained: "有读取结果尚不能核验为本配对的副本，已保留；同步时可能带回这部分内容。",
+  metadata_unavailable: "客户端元数据不可读或格式未支持，项目归属保持未知。",
+  workspace_metadata_conflict: "工作区字段互相矛盾，暂不能确认所选文件夹。",
+  folder_evidence_missing: "缺少所选文件夹的正面证据，不能根据工作目录猜测归属。",
+  scratch_metadata_conflict: "临时工作区字段不符合已验证结构，不能推断为无项目。",
+  git_root_mismatch: "Git 根与所选文件夹不一致，此工作区形态尚未验证。",
+  multiple_project_roots: "项目包含多个目录，尚不能唯一确定接续范围。",
+  identity_metadata_ambiguous: "发现多个身份映射，暂不能确定唯一的桌面任务。",
+  nonlocal_source: "此会话未被确认为受支持的本机会话。",
+};
+
+const REASONS = {
+  ready: ["已放行", "已配对，没有待接收内容。"],
+  read_required: ["已放行并附读取通知", "模型会按通知读取待接收批次；接收以原生读取证据核对。"],
+  unrelated: ["已放行", "与本工具无关的会话。"],
+  outside_scope: ["已放行", "不在启用范围内，且与现有配对无关。"],
+  pairing_pending: ["等待配对决定", "发现同项目（或两端都无项目）的同名会话，需要你决定是否配对。"],
+  waiting_user: ["等待选择接收方式", "有内容待发往接收会话，需要你选择接收方式。"],
+  blocked: ["接收批次已暂停", "批次暂停期间，两端的新提交都会被拦下；可改选“使用引用”。"],
+  delivery_unknown: ["接收结果未知", "需要你决定是否再次提供这个批次。"],
+  partial: ["只核验了部分接收", "需要你决定是否再次提供这个批次。"],
+  peer_delivery_pending: ["对端批次未完成", "另一端有未完成的接收批次，需要先在那一端完成读取和核验；暂停批次不会解除这项拦截。"],
+  runtime_identity_changed: ["日志实例已变化", "同步已暂停，需要在面板处理迁移。"],
+  independent_work_on_both_sides: ["两端都有新工作", "需要选择两端新增内容的先后顺序。"],
+  title_unknown: ["读不到会话名称", "无法判断是否有同名候选，因此先拦下。名称写入后再提交即可。"],
+  index_unavailable: ["客户端清单不完整", "无法证明这个会话与现有配对无关。可在“来源”页核查清单。"],
+};
+
+const DELIVERY_STATUS = {
+  waiting_user: ["等待选择", "warn"],
+  prepared: ["已准备", "info"],
+  offered: ["已发出读取通知", "info"],
+  receiving: ["读取中", "info"],
+  partial: ["部分接收", "warn"],
+  confirmed: ["已核验接收", "ok"],
+  delivery_unknown: ["结果未知", "danger"],
+  blocked: ["已暂停", "plain"],
+  superseded: ["已被替代", "plain"],
+};
+
+const BATCH_LEAD = {
+  waiting_user: (t) => `有内容等待发往 ${t} 会话。无法可靠估计该会话的剩余容量，请选择接收方式。`,
+  blocked: (t) => `本批次已暂停，不会向 ${t} 会话提供正文。两端的新提交仍会被拦下，直到你改选“使用引用”。`,
+  delivery_unknown: (t) => `${t} 会话的接收结果未知（例如服务在读取途中重启）。不会自动重读或重发；选择“使用引用”会再次提供本批次，可能产生重复读取。`,
+  partial: (t) => `${t} 会话只核验了部分内容。选择“使用引用”会再次提供本批次；已核验的范围保留。`,
+  prepared: (t) => `已准备好。下次在 ${t} 会话提交消息时，模型会收到读取通知并按需逐块读取。`,
+  offered: (t) => `已向 ${t} 会话发出读取通知，等待原生读取证据。`,
+  receiving: (t) => `${t} 会话正在读取，等待原生读取证据核对。`,
+};
+
+const KIND_LABEL = {
+  user: "用户", assistant: "助手", tool_call: "工具调用", tool_result: "工具结果", thinking: "思考",
+  configuration: "配置", compaction: "压缩摘要", blocked_input: "被拦输入", metadata: "元数据", unknown: "未识别",
+};
+const FOLDED_KINDS = new Set(["thinking", "configuration", "metadata"]);
+const TEXT_LIMIT = 6000;
+
+const GAP_LABEL = {
+  unresolved_parent: "父记录未解析",
+  source_generation_changed_unobserved_interval: "源文件换代，中间有未观察的区间",
+  duplicate_native_id: "原生记录 ID 重复",
+  branch_structure_unresolved: "分支结构未解析",
+  active_branch_unknown: "当前分支未知",
+};
+
+const VERIFY_LABEL = {
+  snapshot_id: "快照",
+  status: "归档状态",
+  source_status: "源文件",
+  gap_total: "缺口",
+  gap_summary: "缺口分类",
+  interpretation_complete: "解析完整",
+  active_view_confirmed: "当前视图已确认",
+};
+
+function gapLabel(code) {
+  if (GAP_LABEL[code]) return GAP_LABEL[code];
+  return code.startsWith("dependency_") ? `外置依赖：${code.slice("dependency_".length)}` : code;
+}
+
+function gapSummaryText(summary) {
+  return summary.map((gap) => `${gapLabel(gap.code)} ${gap.count}（阻断 ${gap.blocking_count}）`).join("；");
+}
+
+function explain(error) {
+  const code = error && error.code;
+  return CODE_TEXT[code] || (error && error.serverMessage) || "操作未完成。请刷新后核对当前状态。";
+}
+
+function codeText(code) {
+  return CODE_TEXT[code] || `状态代码：${code}`;
+}
+
+function reasonInfo(code) {
+  return REASONS[code] || [codeTitle(code), codeText(code)];
+}
+
+function codeTitle(code) {
+  const titles = {
+    runtime_identity_changed: "日志实例已变化，同步已暂停",
+    unverified_read_copy_retained: "有读取结果未能核验为副本",
+    independent_work_on_both_sides: "两端都有新工作",
+    delivery_unknown: "接收结果未知",
+    peer_delivery_pending: "对端批次未完成",
+    client_project_unknown: "项目归属未知",
+    client_project_ambiguous: "同名会话不唯一",
+    client_project_changed: "项目归属已变化",
+    client_project_mismatch: "项目归属不一致",
+    runtime_identity_required: "需要身份核验",
+    runtime_identity_unverified: "身份核验未通过",
+    target_changed: "目标已变化",
+    unsupported_format: "记录格式未识别",
+    stale_decision: "状态已变化",
+  };
+  return titles[code] || "已拦下";
+}
+
+/* ---------- Formatting ---------- */
+
+const endpointName = (endpoint) => ENDPOINTS[endpoint] || endpoint || "未知端";
+const shortId = (id, length = 8) => (id ? String(id).slice(0, length) : "—");
+const number = (value) => (value === null || value === undefined ? "—" : Number(value).toLocaleString("zh-CN"));
+
+function bytes(value) {
+  if (value === null || value === undefined) return "—";
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`;
+  return `${(value / 1024 / 1024).toFixed(2)} MiB`;
+}
+
+function when(seconds) {
+  if (!seconds) return "—";
+  return new Date(seconds * 1000).toLocaleString("zh-CN", { hour12: false });
+}
+
+function ago(seconds) {
+  if (!seconds) return "尚未检查";
+  const delta = Math.max(0, Date.now() / 1000 - seconds);
+  if (delta < 10) return "刚刚";
+  if (delta < 60) return `${Math.round(delta)} 秒前`;
+  if (delta < 3600) return `${Math.round(delta / 60)} 分钟前`;
+  if (delta < 86400) return `${Math.round(delta / 3600)} 小时前`;
+  return when(seconds);
+}
+
+function isoTime(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("zh-CN", { hour12: false });
+}
+
+function countdown(expires) {
+  const left = Math.round(expires - Date.now() / 1000);
+  if (left <= 0) return "已过期";
+  return `剩余 ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+}
+
+function receivedBytes(ranges) {
+  return (ranges || []).reduce((sum, range) => sum + Math.max(0, range.end - range.start), 0);
+}
+
+/* ---------- Components ---------- */
+
+function badge(label, tone = "plain") {
+  return h("span", { class: `badge ${tone}`, text: label });
+}
+
+function endpointChip(endpoint) {
+  return h("span", { class: `chip ${endpoint === "codex" || endpoint === "claude" ? endpoint : ""}`, text: endpointName(endpoint) });
+}
+
+function copyButton(text, label = "复制") {
+  return h("button", {
+    class: "btn ghost tiny", type: "button", title: label, "aria-label": label,
+    onclick: async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast("已复制。", "ok", 2500);
+      } catch (_) {
+        toast("复制失败，请手动选择文本。", "error");
+      }
+    },
+  }, icon("copy"));
+}
+
+function idTag(id) {
+  if (!id) return h("span", { class: "muted", text: "—" });
+  return h("span", { class: "id" }, h("code", { title: id, text: shortId(id) }), copyButton(id, "复制完整 ID"));
+}
+
+function fact(label, value) {
+  if (value === null || value === undefined || value === false) return null;
+  return [h("dt", { text: label }), h("dd", null, value)];
+}
+
+function callout(tone, title, body, ...extra) {
+  const icons = { warn: "alert", danger: "alert", info: "info", ok: "check" };
+  return h("div", { class: `callout ${tone}` }, icon(icons[tone] || "info"),
+    h("div", { class: "callout-body" },
+      title ? h("strong", { text: title }) : null,
+      typeof body === "string" ? h("p", { text: body }) : body,
+      extra));
+}
+
+function cardHead(kind, title, status, sub) {
+  return h("header", { class: "card-head" },
+    h("div", { class: "card-titles" },
+      h("span", { class: "kind", text: kind }),
+      h("h3", { text: title || "（未命名）" }),
+      sub ? h("p", { class: "card-sub", text: sub }) : null),
+    status);
+}
+
+function metaLine(items) {
+  return h("div", { class: "hint" }, items.filter(Boolean).map(([label, value], index) => [
+    index ? " · " : "",
+    `${label} `,
+    typeof value === "string" && value.length > 12 ? idTag(value) : String(value),
+  ]));
+}
+
+function pageHead(title, subtitle, ...actions) {
+  return h("header", { class: "page-head" },
+    h("div", null, h("h1", { text: title }), subtitle ? h("p", { class: "subtitle", text: subtitle }) : null),
+    actions.length ? h("div", { class: "page-actions" }, actions) : null);
+}
+
+function sectionHead(title, description, ...actions) {
+  return h("div", { class: "section-head" },
+    h("div", null, h("h2", { text: title }), description ? h("p", { text: description }) : null),
+    actions.length ? h("div", { class: "page-actions" }, actions) : null);
+}
+
+function emptyState(title, text) {
+  return h("div", { class: "empty" }, h("strong", { text: title }), text ? h("p", { text }) : null);
+}
+
+function button(label, { tone = "secondary", size = "", iconName = null, onClick, disabled = false } = {}) {
+  return h("button", {
+    class: `btn ${tone} ${size}`.trim(), type: "button", disabled, onclick: onClick,
+  }, iconName ? icon(iconName) : null, label);
+}
+
+function refreshButton(handler) {
+  const node = button("刷新", { iconName: "refresh" });
+  node.addEventListener("click", async () => {
+    node.disabled = true;
+    try {
+      await (handler ? handler() : refresh({ force: true }));
+    } finally {
+      node.disabled = false;
+    }
+  });
   return node;
 }
-function render(items) {
-  byId("pending").replaceChildren();
-  byId("decided").replaceChildren();
-  for (const item of items) {
-    const card = element("article", "", "card");
-    card.append(element("h3", item.title), element("div", item.detail, "detail"));
-    if (item.state === "pending") {
-      const actions = element("div", "", "actions");
-      for (const [choice, label] of [["confirm","确认"],["dismiss","不采用"]]) {
-        const button = element("button", label, choice === "dismiss" ? "secondary" : "");
-        button.type = "button";
-        button.addEventListener("click", async () => {
-          for (const b of actions.querySelectorAll("button")) b.disabled = true;
-          try {
-            await api("/v1/requests/" + encodeURIComponent(item.request_id) + "/decision", {
-              method:"POST", headers:{"Content-Type":"application/json","X-ACH-CSRF":csrf},
-              body:JSON.stringify({revision:item.revision, choice})
-            });
-            message("选择已保存。这不会自动提交原客户端中的消息。");
-            await refresh();
-          } catch (error) {
-            message(error.code === "stale_decision" ? "请求已变化，请刷新后重新查看。" : "保存未完成，请刷新核对当前状态。", true);
-            for (const b of actions.querySelectorAll("button")) b.disabled = false;
-          }
-        });
-        actions.append(button);
+
+function formFor(key, defaults) {
+  if (!ui.forms.has(key)) ui.forms.set(key, { ...defaults });
+  return ui.forms.get(key);
+}
+
+function choiceGroup(legend, name, options, value, onChange, disabled = false) {
+  const set = h("fieldset", { class: "choices" }, h("legend", { text: legend }));
+  for (const [id, title, detail] of options) {
+    const input = h("input", { type: "radio", name, value: id, checked: value === id, disabled });
+    const label = h("label", { class: `choice${value === id ? " selected" : ""}${disabled ? " disabled" : ""}` },
+      input, h("span", { class: "choice-text" }, h("strong", { text: title }), detail ? h("small", { text: detail }) : null));
+    input.addEventListener("change", () => {
+      for (const item of set.querySelectorAll(".choice")) {
+        item.classList.toggle("selected", item.querySelector("input").checked);
       }
-      card.append(actions);
-      byId("pending").append(card);
-    } else {
-      card.append(element("div", item.choice === "confirm" ? "已确认" : "已记录：不采用", "result"));
-      byId("decided").append(card);
-    }
-    card.append(element("div", "请求 " + item.request_id + " · 版本 " + item.revision, "meta"));
+      onChange(id);
+    });
+    set.append(label);
   }
-  if (!byId("pending").children.length) byId("pending").append(element("div", "暂无待确认请求", "empty"));
-  if (!byId("decided").children.length) byId("decided").append(element("div", "尚无已记录的选择", "empty"));
+  return set;
 }
-async function refresh() {
-  const [status, items] = await Promise.all([api("/v1/status"), api("/v1/requests")]);
-  byId("connection").textContent = "本机服务已连接";
-  byId("generation").textContent = "状态版本 " + status.generation;
-  render(items);
-  byId("sync-section").hidden = !status.sync_controls_available;
-  if (status.sync_controls_available) renderSync(await api("/v1/sync/requests"));
+
+function checkLine(text, checked, onChange) {
+  const input = h("input", { type: "checkbox", checked });
+  input.addEventListener("change", () => onChange(input.checked));
+  return h("label", { class: "check" }, input, h("span", { text }));
 }
-function renderSync(data) {
-  const container = byId("sync-pending");
-  container.replaceChildren();
-  function card(title, detail, path, revision, choices, pair = null) {
-    const node = element("article", "", "card");
-    node.append(element("h3", title), element("div", detail, "detail"));
-    if (pair) {
-      const reload = element("button", "重新读取项目归属", "secondary");
-      reload.type = "button";
-      reload.addEventListener("click", async () => {
-        reload.disabled = true;
-        try {
-          await api("/v1/sync/pairs/" + encodeURIComponent(pair.pair_id) + "/refresh-projects", {
-            method:"POST", headers:{"X-ACH-CSRF":csrf}
-          });
-          await refresh();
-        } catch (_) {
-          message("项目归属未能更新；请核对来源，不会自动配对。", true);
-          reload.disabled = false;
-        }
-      });
-      node.append(reload);
-    }
-    const actions = element("div", "", "actions");
-    for (const [choice, label] of choices) {
-      const button = element("button", label, "secondary");
-      button.type = "button";
-      button.disabled = !!pair && choice !== "reject" && !pair.project_confirmation_available;
-      button.addEventListener("click", async () => {
-        let directoryAcknowledged = false;
-        if (pair && choice !== "reject") {
-          if (!pair.project_confirmation_available) return;
-          if (pair.warnings.includes("project_directories_differ")) {
-            const scope = pair.project_scope;
-            if (!window.confirm(`两端同名项目的目录不同：
-左侧：${scope.left_directory}
-右侧：${scope.right_directory}
-仍要按所选范围建立配对吗？`)) return;
-            directoryAcknowledged = true;
-          }
-        }
-        for (const b of actions.querySelectorAll("button")) b.disabled = true;
-        try {
-          await api(path, {method:"POST", headers:{"Content-Type":"application/json", "X-ACH-CSRF":csrf},
-            body:JSON.stringify({revision, choice, ...(pair ? {directory_difference_acknowledged:directoryAcknowledged} : {})})});
-          message("选择已保存。尚未自动向原生会话发送消息；正文接收另行核对。");
-          await refresh();
-        } catch (error) {
-          const reasons = {
-            stale_decision: "范围或状态已变化，请重新提出请求后确认。",
-            client_project_unknown: "项目归属未知，请重新读取项目元数据。不会用工作目录或手填值代替。",
-            client_project_mismatch: "两端项目归属或项目名称不匹配。",
-            client_project_ambiguous: "存在多个同名候选，无法自动选择。",
-            client_project_changed: "项目归属已变化，请重新读取并审阅后再确认。",
-            project_directory_confirmation: "两端项目目录不同，需要确认提示后再继续。",
-            runtime_identity_required: "身份核验缺失或已过期。配对、准备、核对回执需要对应报告；批次中途过期时请重新采集 prepare 并执行 sync，正文不会重建。",
-            runtime_identity_unverified: "身份报告未与已绑定日志中的采集记录对上。请确认执行的是配对的 Claude 任务；等待记录落盘或重新发起采集，不要重发正文。",
-            runtime_identity_changed: "桌面任务或日志实例已变化，同步已暂停。旧绑定和批次已保留，本阶段不迁移。"
-          };
-          message(reasons[error.code] || "本次选择未完成，请核对来源、范围和当前状态。", true);
-          for (const b of actions.querySelectorAll("button")) b.disabled = !!pair && b.dataset.choice !== "reject" && !pair.project_confirmation_available;
-        }
-      });
-      button.dataset.choice = choice;
-      actions.append(button);
-    }
-    node.append(actions, element("div", "所示状态版本 " + revision, "meta"));
-    container.append(node);
-  }
-  for (const p of data.pairs) {
-    const left = p.members.left, right = p.members.right;
-    const describe = (side, m) => {
-      const project = m.client_project;
-      const membership = !project || project.kind === "unknown" ? "未知" :
-        project.kind === "projectless" ? "明确未归入项目" : `项目：${project.name}；目录：${project.directory}`;
-      return `${side}：${m.identity.endpoint} / ${m.identity.session_id}
-项目归属：${membership}
-` +
-        (project && project.kind === "project" && ["claude-folder/1", "claude-folder/2"].includes(project.evidence) ? "Claude Code 项目名取自所选文件夹名。\n" : "") +
-        `已归档普通片段 ${m.baseline_parts}；截点 ${m.baseline_end} 字节；分支 ${m.branch}`;
-    };
-    card("确认配对：" + p.title,
-      `${describe("左侧", left)}\n${describe("右侧", right)}\n` +
-      (p.warnings.includes("project_directories_differ") ? "注意：同名项目的目录不同，确认时会提示核对。\n" : "") +
-      (p.project_confirmation_available ? "项目归属已自动读取，请确认具体会话与接收范围。\n" : "归属未知或不匹配，不能确认配对。可重新读取项目归属。\n") +
-      "补齐模式保留目标已有内容。从此处开始模式会保留旧历史，但不会把它标成对方已收到。",
-      "/v1/sync/pairs/" + encodeURIComponent(p.pair_id) + "/decision", p.revision,
-      [["full_to_left","左侧为新接续目标"],["full_to_right","右侧为新接续目标"],
-       ["from_boundaries","双方从此处开始"],["reject","不配对"]], p);
-  }
-  for (const d of data.capacity) {
-    card("处理接收范围", `目标：${d.target.endpoint} / ${d.target.session_id}\n` +
-      `批次：${d.delivery_id}\n正文 ${d.body.size} 字节，${d.chunk_count} 个分块；当前状态 ${d.status}。\n` +
-      "无法可靠估计剩余容量。引用方式保留全文入口，正文由目标按需读取；不表示全文已进入当前窗口。结果未知时，重复读取可能产生重复输出。",
-      "/v1/sync/deliveries/" + encodeURIComponent(d.delivery_id) + "/decision", d.revision,
-      [["references","使用引用，按需读取"],["pause","暂停本批次"]]);
-  }
-  if (!container.children.length) container.append(element("div", "暂无待确认的同步请求", "empty"));
+
+function fieldChips(label, names) {
+  if (!names || !names.length) return null;
+  return h("div", { class: "fields" }, h("span", { text: label }), names.map((name) => h("code", { class: "field-name", text: name })));
 }
-byId("refresh").addEventListener("click", () => refresh().catch(() => {
-  message("无法连接或会话已失效，请从本机程序重新打开面板。", true);
-}));
-(async () => {
-  const token = new URLSearchParams(location.hash.slice(1)).get("session");
-  history.replaceState(null, "", "/");
+
+function toast(text, tone = "info", timeout = 6000) {
+  const node = h("div", { class: `toast ${tone}`, role: tone === "error" ? "alert" : "status" },
+    h("span", { text }),
+    h("button", { type: "button", "aria-label": "关闭提示", onclick: () => node.remove() }, icon("x")));
+  byId("toasts").append(node);
+  if (timeout) setTimeout(() => node.remove(), tone === "error" ? timeout * 2 : timeout);
+}
+
+function locate(id) {
+  const target = byId(id);
+  if (!target) {
+    toast("这一项已经处理，或不在当前列表中。", "info");
+    return;
+  }
+  target.scrollIntoView({ behavior: "smooth", block: "center" });
+  target.classList.remove("flash");
+  void target.offsetWidth;
+  target.classList.add("flash");
+}
+
+/* Two-step confirmation for choices that are hard to undo. */
+function confirmInline(host, message, confirmLabel, onConfirm) {
+  const original = [...host.childNodes];
+  const restore = () => host.replaceChildren(...original);
+  host.replaceChildren(h("div", { class: "confirm-row" },
+    h("p", { text: message }),
+    button(confirmLabel, { tone: "danger", onClick: onConfirm }),
+    button("返回", { tone: "ghost", onClick: restore })));
+}
+
+/* ---------- Data loading ---------- */
+
+async function loadCore() {
+  const [status, requests] = await Promise.all([api("/v1/status"), api("/v1/requests")]);
+  let syncRequests = { pairs: [], capacity: [] };
+  let pairs = [];
+  const recoveries = new Map();
+  if (status.sync_controls_available) {
+    const [reviews, catalog] = await Promise.all([api("/v1/sync/requests"), api("/v1/sync/pairs")]);
+    pairs = catalog.pairs;
+    // Decided batches leave the review list; keep the ones a hook result still waits on.
+    const listed = new Set(reviews.capacity.map((d) => d.delivery_id));
+    const waiting = [...new Set(Object.values(status.native_last_results || {})
+      .map((result) => result && result.delivery_id)
+      .filter((id) => id && !listed.has(id)))];
+    const extra = await Promise.all(waiting.map(async (id) => {
+      try {
+        return await api(`/v1/sync/deliveries/${enc(id)}`);
+      } catch (error) {
+        if (error.code === "authentication" || error.code === "network") throw error;
+        return null;
+      }
+    }));
+    syncRequests = { ...reviews, capacity: [...reviews.capacity, ...extra.filter(Boolean)] };
+    const paused = pairs.filter((p) => p.state === "active" && p.issue === "runtime_identity_changed");
+    await Promise.all(paused.map(async (pair) => {
+      try {
+        recoveries.set(pair.pair_id, (await api(`/v1/sync/pairs/${enc(pair.pair_id)}/recoveries`)).recoveries);
+      } catch (error) {
+        if (error.code === "authentication" || error.code === "network") throw error;
+        recoveries.set(pair.pair_id, null);
+      }
+    }));
+  }
+  return { status, requests, syncRequests, pairs, recoveries };
+}
+
+async function refresh({ force = false } = {}) {
+  if (ui.connection === "expired") return;
+  let data;
   try {
-    const session = token ? await api("/v1/session", {method:"POST",
-      headers:{"Content-Type":"application/json"}, body:JSON.stringify({token})})
-      : await api("/v1/session");
-    csrf = session.csrf;
-    await refresh();
-    message("请查看请求后再作选择。关闭页面会保留未决状态。");
-  } catch (_) {
-    message("会话已失效或服务不可达，请从本机程序重新打开。", true);
+    data = await loadCore();
+  } catch (error) {
+    noteFailure(error);
+    return;
   }
-})();
+  const recovered = ui.connection !== "online";
+  ui.connection = "online";
+  ui.lastError = null;
+  const fingerprint = JSON.stringify([data.status, data.requests, data.syncRequests, data.pairs, [...data.recoveries]]);
+  const changed = fingerprint !== ui.fingerprint;
+  if (changed) {
+    ui.fingerprint = fingerprint;
+    Object.assign(state, data, { loaded: true });
+  }
+  renderChrome();
+  if (CORE_VIEWS.has(ui.route) && (force || changed || recovered)) {
+    if (!force && editing()) ui.deferredRender = true;
+    else renderView();
+  } else if (recovered) {
+    renderView();
+  }
+}
+
+function noteFailure(error) {
+  const before = ui.connection;
+  ui.lastError = error;
+  ui.connection = error.code === "authentication" ? "expired" : error.code === "network" ? "offline" : "error";
+  renderChrome();
+  if (before !== ui.connection) renderView();
+}
+
+function editing() {
+  const active = document.activeElement;
+  return !!active && byId("view").contains(active) && (active.matches("input[type=text], input[type=search], textarea"));
+}
+
+async function act(scope, task, { success } = {}) {
+  const controls = scope ? [...scope.querySelectorAll("button, input, textarea")] : [];
+  const previous = controls.map((control) => [control, control.disabled]);
+  for (const control of controls) control.disabled = true;
+  ui.busy += 1;
+  let ok = false;
+  try {
+    await task();
+    ok = true;
+    if (success) toast(success, "ok");
+  } catch (error) {
+    reportError(error);
+  } finally {
+    ui.busy -= 1;
+    await refresh({ force: true });
+    for (const [control, disabled] of previous) if (control.isConnected) control.disabled = disabled;
+  }
+  return ok;
+}
+
+function reportError(error) {
+  if (error.code === "authentication") {
+    ui.connection = "expired";
+    renderChrome();
+  }
+  toast(explain(error), "error");
+}
+
+/* ---------- Inbox model ---------- */
+
+const pairById = (id) => state.pairs.find((pair) => pair.pair_id === id) || null;
+const nativeResults = () => Object.entries((state.status && state.status.native_last_results) || {});
+
+/* The order saved last and nothing changed since: the hook result predates that decision. */
+function orderResolved(pair) {
+  return !!pair.last_order && pair.revision === pair.last_order.displayed_revision + 1;
+}
+
+function orderPairIds() {
+  const ids = new Set();
+  for (const [, result] of nativeResults()) {
+    if (result && result.reason === "independent_work_on_both_sides" && result.pair_id) ids.add(result.pair_id);
+  }
+  for (const [id, preview] of state.orders) {
+    if (preview.left_new.length && preview.right_new.length) ids.add(id);
+  }
+  return [...ids].filter((id) => {
+    const pair = pairById(id);
+    return pair && pair.state === "active" && !pair.issue
+      && (ui.ordersDone.has(id) || state.orders.has(id) || !orderResolved(pair));
+  });
+}
+
+function inboxModel() {
+  const pairing = state.syncRequests.pairs || [];
+  const batches = (state.syncRequests.capacity || []).filter((d) => d.status !== "confirmed" && d.status !== "superseded");
+  const paused = state.pairs.filter((p) => p.state === "active" && p.issue === "runtime_identity_changed");
+  const issues = state.pairs.filter((p) => p.state === "active" && p.issue && p.issue !== "runtime_identity_changed");
+  const orders = orderPairIds();
+  const diagnostics = (state.requests || []).filter((r) => r.state === "pending");
+  const count = pairing.length
+    + batches.filter((d) => ACTIONABLE_BATCH.has(d.status)).length
+    + paused.length + issues.length
+    + orders.filter((id) => !ui.ordersDone.has(id)).length
+    + diagnostics.length;
+  return { pairing, batches, paused, issues, orders, diagnostics, count };
+}
+
+/* ---------- Chrome ---------- */
+
+function renderChrome() {
+  for (const link of document.querySelectorAll("nav a")) {
+    if (link.dataset.route === ui.route) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  const count = state.loaded ? inboxModel().count : 0;
+  byId("count-inbox").textContent = count ? String(count) : "";
+  document.title = count ? `(${count}) Agent Context Hub` : "Agent Context Hub";
+  const labels = {
+    connecting: "正在连接本机服务…",
+    online: "本机服务已连接",
+    offline: "无法连接本机服务",
+    expired: "面板会话已失效",
+    error: "服务返回错误",
+  };
+  byId("connection-dot").className = `dot ${ui.connection}`;
+  byId("connection-text").textContent = labels[ui.connection] || "";
+  byId("side-foot").title = (labels[ui.connection] || "")
+    + (state.status && state.status.store_directory ? `\n数据目录：${state.status.store_directory}` : "");
+}
+
+function connectionBanner() {
+  const texts = {
+    connecting: ["正在连接本机服务…", ""],
+    offline: ["无法连接本机服务", "服务可能已关闭。已启用的入口会拦下相关会话的提交；重新启动服务后，请从本机程序重新打开面板。服务离线时可以用暂停命令解除，见“服务”页。"],
+    expired: ["面板会话已失效", "服务可能已重启。请从本机程序重新打开面板（例如运行 open 命令）；已保存的选择不受影响。"],
+    error: ["服务返回错误", ui.lastError ? explain(ui.lastError) : ""],
+  };
+  const text = texts[ui.connection];
+  if (!text) return null;
+  return h("div", { class: `banner${ui.connection === "connecting" ? " connecting" : ""}`, role: "status" },
+    icon(ui.connection === "connecting" ? "info" : "alert"),
+    h("div", { class: "callout-body" }, h("strong", { text: text[0] }), text[1] ? h("p", { text: text[1] }) : null));
+}
+
+const VIEWS = {
+  inbox: viewInbox,
+  pairs: viewPairs,
+  sources: viewSources,
+  archive: viewArchive,
+  service: viewService,
+};
+
+function renderView() {
+  ui.deferredRender = false;
+  byId("view").replaceChildren((VIEWS[ui.route] || viewInbox)());
+  updateCountdowns();
+}
+
+function updateCountdowns() {
+  for (const node of document.querySelectorAll("[data-expires]")) {
+    const expires = Number(node.dataset.expires);
+    node.textContent = countdown(expires);
+    node.classList.toggle("danger", expires <= Date.now() / 1000);
+  }
+}
+
+/* ---------- Inbox ---------- */
+
+function viewInbox() {
+  const page = h("div", { class: "page" },
+    pageHead("待处理", "需要你决定的配对、接收方式、迁移和顺序。关闭页面不会替你做选择；未决事项在下次提交时仍会提示。", refreshButton()));
+  const banner = connectionBanner();
+  if (banner) page.append(banner);
+  if (!state.loaded) return page;
+  const model = inboxModel();
+  const summary = blockedSummary();
+  if (summary) page.append(summary);
+  const cards = [
+    ...model.pairing.map(pairingCard),
+    ...model.batches.map((d) => batchCard(d)),
+    ...model.paused.map(recoveryCard),
+    ...model.issues.map(issueCard),
+    ...model.orders.map(orderCard),
+    ...model.diagnostics.map(diagnosticCard),
+  ].filter(Boolean);
+  if (cards.length) page.append(h("div", { class: "stack" }, cards));
+  else {
+    const hooks = state.status && state.status.capabilities && state.status.capabilities.native_hooks;
+    page.append(emptyState("没有需要处理的事项", hooks
+      ? "原会话的提交被拦下时，原因和需要你做的选择会出现在这里。"
+      : "当前服务没有配置原生入口。显式同步或诊断请求需要确认时，也会出现在这里。"));
+  }
+  return page;
+}
+
+function cardIdFor(result) {
+  if (!result) return null;
+  if (result.reason === "pairing_pending" && result.pair_id) return `pair-${result.pair_id}`;
+  if (result.reason === "runtime_identity_changed" && result.pair_id) return `recovery-${result.pair_id}`;
+  if (result.reason === "independent_work_on_both_sides" && result.pair_id) return `order-${result.pair_id}`;
+  if (result.delivery_id) return `delivery-${result.delivery_id}`;
+  if (result.pair_id) return `pair-${result.pair_id}`;
+  return null;
+}
+
+/* A hook result stays until the next submission; say so when its cause is already handled. */
+function handledNote(result) {
+  const pair = result.pair_id ? pairById(result.pair_id) : null;
+  const delivery = result.delivery_id
+    ? (state.syncRequests.capacity || []).find((d) => d.delivery_id === result.delivery_id) : null;
+  if (result.reason === "pairing_pending" && pair && pair.state !== "proposed") return "已处理，回到原会话重新提交即可。";
+  if (result.reason === "runtime_identity_changed" && pair && !pair.issue) return "已处理，回到原会话重新提交即可。";
+  if (result.reason === "independent_work_on_both_sides" && (ui.ordersDone.has(result.pair_id) || (pair && orderResolved(pair)))) {
+    return "已选择顺序，回到原会话重新提交即可。";
+  }
+  if (delivery && (delivery.status === "confirmed" || delivery.status === "superseded")) {
+    return "这个批次已经结束，回到原会话重新提交即可。";
+  }
+  if (["waiting_user", "blocked", "delivery_unknown", "partial"].includes(result.reason) && delivery && delivery.status === "prepared") {
+    return "已选择使用引用，在接收会话提交下一条消息时读取。";
+  }
+  return null;
+}
+
+function blockedSummary() {
+  const rows = nativeResults().filter(([, result]) => result && result.allowed === false);
+  if (!rows.length) return null;
+  return h("section", { class: "notice-panel", "aria-labelledby": "blocked-title" },
+    h("div", { class: "notice-head" }, icon("alert"), h("h2", { id: "blocked-title", text: "被拦下的提交" })),
+    h("p", { class: "hint", text: "各入口在本次服务运行期间的最近一次判定。被拦的原话已保存为草稿；处理完下面的事项后，回到原会话重新提交即可。" }),
+    h("ul", { class: "reason-list" }, rows.map(([scope, result]) => {
+      const [title, detail] = reasonInfo(result.reason);
+      const target = cardIdFor(result);
+      const handled = handledNote(result);
+      return h("li", null,
+        h("div", { class: "reason-line" }, h("strong", { text: title }), h("span", { class: "chip", text: `入口 ${scope}` }),
+          handled ? badge("已处理", "ok") : null),
+        h("span", { class: "muted", text: handled || detail }),
+        target && !handled ? button("定位", { size: "small", iconName: "target", onClick: () => locate(target) }) : null);
+    })));
+}
+
+function membershipText(project) {
+  if (!project || project.kind === "unknown") return "未知";
+  if (project.kind === "projectless") return "明确未归入项目";
+  return project.name || "未命名项目";
+}
+
+function displayDirectory(project) {
+  return project ? project.display_directory || project.directory : null;
+}
+
+function memberPanel(pair, side, { ranges = false } = {}) {
+  const member = pair.members[side];
+  const project = member.client_project;
+  const directory = project && project.kind === "project" ? displayDirectory(project) : null;
+  return h("section", { class: "member", "aria-label": `${endpointName(member.identity.endpoint)} 会话` },
+    h("div", { class: "member-head" }, endpointChip(member.identity.endpoint), h("span", { class: "muted small", text: side === "left" ? "左侧" : "右侧" })),
+    h("dl", { class: "facts compact" },
+      fact("会话", idTag(member.identity.session_id)),
+      fact("项目", membershipText(project)),
+      directory ? fact("目录", h("span", { class: "path", text: directory })) : null,
+      fact("已归档", `${number(member.baseline_parts)} 个普通片段（截至 ${bytes(member.baseline_end)}）`),
+      member.branch && member.branch !== "main" ? fact("分支", member.branch) : null,
+      ranges ? fact("已确认接收", `${number(member.confirmed_through)} / ${number(pair.logical_parts)} 个逻辑片段`) : null,
+      ranges && member.carried_history_parts
+        ? fact("迁移沿用", `${number(member.carried_history_parts)} 项；逻辑进度至 ${number(member.continuation_through)}（不是新回执）`)
+        : null),
+    project && project.kind === "project" && /^claude-folder\//.test(project.evidence || "")
+      ? h("p", { class: "hint", text: "Claude 的项目名取自所选文件夹名。" }) : null,
+    project && project.kind === "unknown" && project.issue ? h("p", { class: "hint", text: codeText(project.issue) }) : null);
+}
+
+function membersGrid(pair, options) {
+  return h("div", { class: "members" }, memberPanel(pair, "left", options), memberPanel(pair, "right", options));
+}
+
+function scopeText(pair) {
+  const scope = pair.project_scope;
+  if (!scope) return null;
+  if (scope.kind === "projectless") return "两端都明确未归入项目";
+  if (scope.kind === "project") return `同一项目：${scope.name}`;
+  return null;
+}
+
+function pairingCard(pair) {
+  const key = `pair:${pair.pair_id}:${pair.revision}`;
+  const form = formFor(key, { choice: null, acknowledged: false });
+  const left = pair.members.left;
+  const right = pair.members.right;
+  const L = endpointName(left.identity.endpoint);
+  const R = endpointName(right.identity.endpoint);
+  const differ = pair.warnings.includes("project_directories_differ");
+  const available = pair.project_confirmation_available;
+  const card = h("article", { class: "card", id: `pair-${pair.pair_id}` },
+    cardHead("配对请求", pair.title, badge("待你决定", "warn"), scopeText(pair)),
+    h("p", { class: "lead", text: `${L} 和 ${R} 中有同名会话。确认后按所选范围同步；明确选择“不配对”后，不再为这一对会话提示。` }),
+    membersGrid(pair));
+  const submit = button("确认配对", { tone: "primary", iconName: "check" });
+  const update = () => {
+    submit.disabled = !available || !form.choice || (differ && !form.acknowledged);
+  };
+  if (pair.issue) card.append(callout("danger", codeTitle(pair.issue), pair.issue_message || codeText(pair.issue)));
+  if (!available) {
+    card.append(callout("warn", "暂不能确认配对", "项目归属未知或两端不匹配。可以重新读取项目归属；不会用工作目录或手填值代替。",
+      h("div", { class: "actions" }, button("重新读取项目归属", {
+        size: "small", iconName: "refresh",
+        onClick: () => act(card, () => api(`/v1/sync/pairs/${enc(pair.pair_id)}/refresh-projects`, { method: "POST" }),
+          { success: "已重新读取项目归属。" }),
+      }))));
+  }
+  if (pair.warnings.includes("project_directories_unknown")) {
+    card.append(callout("warn", "有一端的项目目录未知", "两端项目名相同，但无法核对目录是否一致。"));
+  }
+  if (differ) {
+    card.append(callout("warn", "同名项目的目录不同", h("dl", { class: "facts compact" },
+      fact(L, h("span", { class: "path", text: displayDirectory(left.client_project) || "未知" })),
+      fact(R, h("span", { class: "path", text: displayDirectory(right.client_project) || "未知" }))),
+    checkLine("我已核对，这两个目录属于同一个项目", form.acknowledged, (value) => {
+      form.acknowledged = value;
+      update();
+    })));
+  }
+  card.append(choiceGroup("选择同步范围", key, [
+    ["full_to_left", `补齐到 ${L}`, `${L} 会话接收 ${R} 会话的完整历史（已归档 ${number(right.baseline_parts)} 个普通片段）。${L} 已有的内容保留。`],
+    ["full_to_right", `补齐到 ${R}`, `${R} 会话接收 ${L} 会话的完整历史（已归档 ${number(left.baseline_parts)} 个普通片段）。${R} 已有的内容保留。`],
+    ["from_boundaries", "从现在开始", "两端都只同步此后的新内容。已有历史各自保留，不会标记为对方已收到。"],
+  ], form.choice, (value) => {
+    form.choice = value;
+    update();
+  }, !available));
+  submit.addEventListener("click", () => act(card, () => api(`/v1/sync/pairs/${enc(pair.pair_id)}/decision`, {
+    method: "POST",
+    body: { revision: pair.revision, choice: form.choice, directory_difference_acknowledged: differ && form.acknowledged },
+  }), { success: "配对已确认。回到原会话重新提交即可继续；面板不会替你提交消息。" }));
+  const actions = h("div", { class: "actions" }, submit);
+  actions.append(button("不配对", {
+    onClick: () => confirmInline(actions, "选择“不配对”后，这一对会话不会建立同步，以后也不再为它们提示。", "确定不配对",
+      () => act(card, () => api(`/v1/sync/pairs/${enc(pair.pair_id)}/decision`, {
+        method: "POST", body: { revision: pair.revision, choice: "reject" },
+      }), { success: "已记录“不配对”。不会再为这一对会话提示。" })),
+  }));
+  update();
+  card.append(actions,
+    h("p", { class: "hint", text: "关闭页面或暂不选择，请求仍然保留；下次在原会话提交时会再次提示。" }),
+    metaLine([["配对", pair.pair_id], ["版本", pair.revision]]));
+  return card;
+}
+
+function batchCard(delivery) {
+  const pair = pairById(delivery.pair_id);
+  const target = endpointName(delivery.target.endpoint);
+  const peer = pair ? pair.members[delivery.side === "left" ? "right" : "left"] : null;
+  const other = peer ? endpointName(peer.identity.endpoint) : "另一端";
+  const [label, tone] = DELIVERY_STATUS[delivery.status] || [delivery.status, "plain"];
+  const card = h("article", { class: "card", id: `delivery-${delivery.delivery_id}` },
+    cardHead("接收批次", pair ? pair.title : `配对 ${shortId(delivery.pair_id)}`, badge(label, tone)),
+    h("p", { class: "lead", text: BATCH_LEAD[delivery.status] ? BATCH_LEAD[delivery.status](target) : `批次状态：${delivery.status}` }),
+    h("dl", { class: "facts" },
+      fact("接收会话", [endpointChip(delivery.target.endpoint), " ", idTag(delivery.target.session_id)]),
+      fact("正文", `${bytes(delivery.body.size)} · ${number(delivery.chunk_count)} 个分块`),
+      fact("已核验接收", `${bytes(receivedBytes(delivery.received))} / ${bytes(delivery.body.size)}`),
+      delivery.exclusion_count ? fact("不回流", `${number(delivery.exclusion_count)} 项（本工具的控制记录或已核验的读取副本）`) : null,
+      fact("剩余容量", delivery.capacity === "unknown" ? "无法可靠估计" : delivery.capacity)));
+  (delivery.warnings || []).forEach((code, index) => {
+    const title = codeTitle(code);
+    card.append(callout("warn", title === "已拦下" ? "提示" : title,
+      (delivery.warning_messages && delivery.warning_messages[index]) || codeText(code)));
+  });
+  card.append(callout("info", `${other} 端暂时也会被拦下`,
+    `本批次完成接收并核验之前，${other} 会话的新提交会因“对端批次未完成”被拦下。暂停本批次不会解除这项拦截；如需暂时不同步，请用离线暂停命令停用入口（见“服务”页）。`));
+  if (ACTIONABLE_BATCH.has(delivery.status)) {
+    const decide = (choice, success) => act(card, () => api(`/v1/sync/deliveries/${enc(delivery.delivery_id)}/decision`, {
+      method: "POST", body: { revision: delivery.revision, choice },
+    }), { success });
+    card.append(h("div", { class: "actions" },
+      button("使用引用，按需读取", {
+        tone: "primary",
+        onClick: () => decide("references", "已选择使用引用。下次在接收会话提交消息时，模型会按通知逐块读取；接收以原生读取证据核对。"),
+      }),
+      delivery.status === "blocked" ? null : button("暂停本批次", {
+        iconName: "pause",
+        onClick: () => decide("pause", "本批次已暂停。两端的新提交仍会被拦下，直到你改选“使用引用”。"),
+      })),
+    h("p", { class: "hint", text: "引用方式保留全文入口，由接收会话按需读取；不表示全文已进入当前窗口。结果未知时，重复读取可能产生重复输出。" }));
+  }
+  card.append(receiptsFold(delivery), metaLine([["批次", delivery.delivery_id], ["版本", delivery.revision]]));
+  return card;
+}
+
+function receiptsFold(delivery) {
+  const key = `receipts:${delivery.delivery_id}`;
+  const form = formFor(key, { open: false });
+  const body = h("div", { class: "fold-body" });
+  const fold = h("details", { class: "fold", open: form.open },
+    h("summary", { text: "原生读取证据" }), body);
+  const fill = () => {
+    const cached = state.receipts.get(delivery.delivery_id);
+    if (!cached) {
+      body.replaceChildren(h("p", { class: "muted", text: "正在读取…" }));
+      return;
+    }
+    if (cached.error) {
+      body.replaceChildren(h("p", { class: "muted", text: explain(cached.error) }));
+      return;
+    }
+    if (!cached.receipts.length) {
+      body.replaceChildren(h("p", { class: "muted", text: "还没有原生读取证据。只有目标会话自身日志中精确的原生读取才计为接收。" }));
+      return;
+    }
+    body.replaceChildren(h("div", { class: "table-wrap" }, h("table", null,
+      h("thead", null, h("tr", null, ["分块", "字节范围", "原生调用", "类型"].map((title) => h("th", { text: title })))),
+      h("tbody", null, cached.receipts.map((receipt) => h("tr", null,
+        h("td", { text: `#${receipt.chunk_index}` }),
+        h("td", { text: `${number(receipt.span.start)}–${number(receipt.span.end)}` }),
+        h("td", null, idTag(receipt.call_id)),
+        h("td", { text: receipt.kind })))))),
+    cached.total > cached.receipts.length ? h("p", { class: "hint", text: `共 ${number(cached.total)} 条，显示前 ${cached.receipts.length} 条。` }) : null);
+  };
+  const load = async () => {
+    try {
+      state.receipts.set(delivery.delivery_id, await api(`/v1/sync/deliveries/${enc(delivery.delivery_id)}/receipts?start=0&limit=50`));
+    } catch (error) {
+      state.receipts.set(delivery.delivery_id, { error });
+    }
+    if (fold.isConnected) fill();
+  };
+  // Only user toggles reload; a fold re-rendered open loads once below.
+  fold.addEventListener("toggle", () => {
+    if (fold.open === form.open) return;
+    form.open = fold.open;
+    if (fold.open) {
+      fill();
+      load();
+    }
+  });
+  if (form.open) {
+    fill();
+    load();
+  }
+  return fold;
+}
+
+function recoveryCard(pair) {
+  const plans = state.recoveries.get(pair.pair_id);
+  const now = Date.now() / 1000;
+  const live = (plans || []).filter((plan) => plan.state === "proposed" && plan.expires_at > now);
+  const card = h("article", { class: "card", id: `recovery-${pair.pair_id}` },
+    cardHead("日志实例迁移", pair.title, badge("同步已暂停", "danger"), scopeText(pair)),
+    h("p", { class: "lead", text: "Claude 桌面任务对应的日志实例已变化（例如客户端重启后改写到新日志）。同步已暂停；旧绑定、批次和回执都保留。是否改用新日志由你决定。" }));
+  if (plans === null) {
+    card.append(callout("warn", "迁移不可用", "当前服务没有启用日志实例迁移。配对保持暂停。"));
+    return card;
+  }
+  if (live.length) {
+    for (const plan of live) card.append(recoveryPlan(pair, plan));
+  } else {
+    card.append(h("p", { text: "还没有有效的迁移预览。生成预览会冻结旧日志、新日志和另一端的快照，5 分钟内有效，之后由你选择采用或取消。" }),
+      h("p", { class: "hint", text: "生成预览需要新日志的身份核验。若提示需要身份核验，请先在新的 Claude 会话中提交一次消息（会被拦下并保存原话），再回来生成。" }),
+      h("div", { class: "actions" }, button("生成迁移预览", {
+        tone: "primary",
+        onClick: () => act(card, () => api(`/v1/sync/pairs/${enc(pair.pair_id)}/recovery`, { method: "POST" }),
+          { success: "迁移预览已生成，请核对后选择。" }),
+      })));
+  }
+  const past = (plans || []).filter((plan) => !live.includes(plan));
+  if (past.length) card.append(recoveryHistory(past));
+  card.append(metaLine([["配对", pair.pair_id], ["版本", pair.revision]]));
+  return card;
+}
+
+function recoveryPlan(pair, plan) {
+  const key = `recovery:${plan.recovery_id}:${plan.revision}`;
+  const form = formFor(key, { history: null, order: null, acknowledged: false });
+  const L = endpointName(pair.members.left.identity.endpoint);
+  const R = endpointName(pair.members.right.identity.endpoint);
+  const wrap = h("section", { class: "subcard" },
+    h("div", { class: "subcard-head" }, h("h4", { text: "迁移预览" }),
+      h("span", { class: "badge warn", dataset: { expires: String(plan.expires_at) }, text: countdown(plan.expires_at) })),
+    h("dl", { class: "facts" },
+      fact("迁移的一端", endpointName(plan.old_target.endpoint)),
+      fact("原日志", idTag(plan.old_target.session_id)),
+      fact("新日志", idTag(plan.new_target.session_id)),
+      fact("已对应的记录", `${number(plan.mapped_origins)} 条`),
+      fact("旧的未决批次", plan.pending_deliveries.length
+        ? `${plan.pending_deliveries.length} 个（采用后标为已替代，正文与范围保留）` : "无"),
+      fact("可沿用的已确认历史", plan.eligible_history.length
+        ? `${number(plan.eligible_history.length)} 项 · ${bytes(plan.eligible_history_bytes)}` : "无"),
+      fact("继承差异", plan.difference_count ? `${number(plan.difference_count)} 处` : "无")));
+  if (plan.blocked_reason === "inheritance_unresolved") {
+    wrap.append(callout("danger", "仅预览差异，不能采用",
+      "新日志中有记录与旧日志的原生记录 ID 相同、内容却不同（已观察到的 Claude 重启后重录就是这种形态）。对应规则尚未商定，不能按时间或相似度跳过。差异和原文都已保留；可以取消迁移，配对保持暂停。"));
+  } else if (plan.blocked_reason === "stale_decision") {
+    wrap.append(callout("warn", "预览格式已过期", "这是旧格式的迁移预览，不能采用。请取消后重新生成预览。"));
+  } else if (plan.blocked_reason) {
+    wrap.append(callout("warn", "暂不能采用", codeText(plan.blocked_reason)));
+  }
+  if (plan.difference_count) wrap.append(differencesFold(plan));
+  const actions = h("div", { class: "actions" });
+  if (plan.can_adopt) {
+    const adopt = button("采用新日志", { tone: "primary", iconName: "check" });
+    const update = () => {
+      adopt.disabled = (plan.eligible_history.length > 0 && !form.history)
+        || (plan.order_required && !form.order)
+        || (plan.pending_deliveries.length > 0 && !form.acknowledged);
+    };
+    if (plan.eligible_history.length) {
+      wrap.append(choiceGroup("旧实例已确认的历史怎么处理", `${key}:history`, [
+        ["replay", "让新日志重新接收", "这些内容会重新发往新日志，需要新实例重新读取并核验。"],
+        ["carry_confirmed", "沿用旧实例的已确认范围", "不重新发送，也不生成新回执；只记为你选择沿用，不表示新实例已经读过。"],
+      ], form.history, (value) => {
+        form.history = value;
+        update();
+      }));
+    }
+    if (plan.order_required) {
+      wrap.append(choiceGroup("两端都有新增内容，选择先后顺序", `${key}:order`, [
+        ["left_first", `${L} 的新增在前`, ""],
+        ["right_first", `${R} 的新增在前`, ""],
+      ], form.order, (value) => {
+        form.order = value;
+        update();
+      }));
+    }
+    if (plan.pending_deliveries.length) {
+      wrap.append(checkLine("我了解：旧的未决批次会标为已替代；若它曾被读取一部分，新日志可能重复读取。", form.acknowledged, (value) => {
+        form.acknowledged = value;
+        update();
+      }));
+    }
+    adopt.addEventListener("click", () => act(wrap, () => api(`/v1/sync/recoveries/${enc(plan.recovery_id)}/decision`, {
+      method: "POST",
+      body: {
+        revision: plan.revision,
+        choice: "adopt_log",
+        acknowledge_unresolved: plan.pending_deliveries.length > 0 && form.acknowledged,
+        order: plan.order_required ? form.order : null,
+        history_choice: plan.eligible_history.length ? form.history : null,
+      },
+    }), { success: "已改用新日志。旧日志尾部和回执保留；回到原会话重新提交即可继续。" }));
+    update();
+    actions.append(adopt);
+  }
+  actions.append(button("取消迁移", {
+    onClick: () => act(wrap, () => api(`/v1/sync/recoveries/${enc(plan.recovery_id)}/decision`, {
+      method: "POST", body: { revision: plan.revision, choice: "cancel" },
+    }), { success: "已取消迁移，配对保持暂停。" }),
+  }));
+  wrap.append(actions,
+    h("p", { class: "hint", text: "关闭页面不作选择；预览过期后需要重新生成。" }),
+    metaLine([["迁移", plan.recovery_id], ["版本", plan.revision]]));
+  return wrap;
+}
+
+function differencesFold(plan) {
+  const key = `${plan.recovery_id}:${plan.revision}`;
+  const form = formFor(`diff:${key}`, { open: false });
+  if (!state.differences.has(key)) {
+    state.differences.set(key, { items: plan.difference_preview.slice(), next: plan.next_difference_start, loading: false });
+  }
+  const cache = state.differences.get(key);
+  const list = h("ol", { class: "diff-list" }, cache.items.map(differenceRow));
+  const body = h("div", { class: "fold-body" },
+    h("p", { class: "hint", text: "每一处都是旧、新日志中同一原生记录 ID 的不同内容。字段名来自原始记录；原文可按指针查看。" }),
+    list);
+  if (cache.next !== null && cache.next !== undefined) {
+    const more = button(`加载更多（已显示 ${cache.items.length} / ${number(plan.difference_count)}）`, { size: "small" });
+    more.addEventListener("click", async () => {
+      more.disabled = true;
+      try {
+        const page = await api(`/v1/sync/recoveries/${enc(plan.recovery_id)}/differences?start=${cache.next}&limit=50`);
+        if (page.revision !== plan.revision) throw new ApiError("stale_decision");
+        cache.items.push(...page.items);
+        cache.next = page.next_start;
+      } catch (error) {
+        reportError(error);
+      }
+      renderView();
+    });
+    body.append(h("div", { class: "load-more" }, more));
+  }
+  const fold = h("details", { class: "fold", open: form.open }, h("summary", { text: `继承差异（${number(plan.difference_count)} 处）` }), body);
+  fold.addEventListener("toggle", () => {
+    form.open = fold.open;
+  });
+  return fold;
+}
+
+function differenceRow(item) {
+  return h("li", { class: "diff" },
+    h("div", { class: "diff-head" },
+      h("span", { text: `旧记录 #${item.old.ordinal}` }), icon("arrow"), h("span", { text: `新记录 #${item.new.ordinal}` }),
+      item.ambiguous_identity ? badge("身份有歧义", "danger") : null,
+      h("span", { class: "diff-actions" },
+        button("旧原文", { size: "small", onClick: () => showRecord(item.old, "旧日志原文") }),
+        button("新原文", { size: "small", onClick: () => showRecord(item.new, "新日志原文") }))),
+    fieldChips("内容变动", item.changed_fields),
+    fieldChips("新增字段", item.added_fields),
+    fieldChips("删除字段", item.removed_fields));
+}
+
+function recoveryHistory(plans) {
+  const labels = { accepted: ["已采用", "ok"], cancelled: ["已取消", "plain"], proposed: ["已过期", "plain"] };
+  return h("details", { class: "fold" }, h("summary", { text: `迁移记录（${plans.length}）` }),
+    h("div", { class: "fold-body" }, h("ul", { class: "rows" }, plans.map((plan) => {
+      const [label, tone] = labels[plan.state] || [plan.state, "plain"];
+      return h("li", { class: "row" },
+        h("div", { class: "row-main" },
+          h("div", { class: "row-title" }, badge(label, tone), h("span", { text: `${endpointName(plan.old_target.endpoint)} 日志` })),
+          h("div", { class: "row-sub" }, "原 ", idTag(plan.old_target.session_id), " → 新 ", idTag(plan.new_target.session_id),
+            plan.history_choice ? ` · 历史：${plan.history_choice === "carry_confirmed" ? "沿用" : "重新接收"}` : "",
+            plan.difference_count ? ` · 差异 ${number(plan.difference_count)} 处` : "")),
+        plan.state === "proposed" ? h("span", { class: "hint", text: `已于 ${when(plan.expires_at)} 过期` }) : null);
+    }))));
+}
+
+function issueCard(pair) {
+  return h("article", { class: "card", id: `issue-${pair.pair_id}` },
+    cardHead("配对需要核对", pair.title, badge("已暂停", "danger"), scopeText(pair)),
+    callout("danger", codeTitle(pair.issue), pair.issue_message || codeText(pair.issue)),
+    h("p", { class: "hint", text: "面板不会自动改绑或放宽核对；请先在客户端核对两个会话，再回到原会话重新提交。" }),
+    metaLine([["配对", pair.pair_id], ["版本", pair.revision]]));
+}
+
+function orderCard(pairId) {
+  const pair = pairById(pairId);
+  if (!pair) return null;
+  const L = endpointName(pair.members.left.identity.endpoint);
+  const R = endpointName(pair.members.right.identity.endpoint);
+  const card = h("article", { class: "card", id: `order-${pairId}` });
+  if (ui.ordersDone.has(pairId)) {
+    card.append(cardHead("接续顺序", pair.title, badge("已选择", "ok")),
+      h("p", { text: "顺序已保存。回到原会话重新提交即可继续；面板不会替你提交消息。" }));
+    return card;
+  }
+  card.append(cardHead("接续顺序", pair.title, badge("待你决定", "warn"), scopeText(pair)),
+    h("p", { class: "lead", text: "两端在上次同步后都有新工作，需要决定两边新增内容进入共享时间线的先后顺序。这只决定顺序：不生成回执，也不替你提交消息。" }));
+  const preview = state.orders.get(pairId);
+  if (!preview) {
+    card.append(h("div", { class: "actions" }, button("读取两端新增", {
+      tone: "primary",
+      onClick: () => act(card, async () => {
+        state.orders.set(pairId, await api(`/v1/sync/pairs/${enc(pairId)}/order-preview`, { method: "POST" }));
+      }),
+    })), h("p", { class: "hint", text: "读取只冻结两端快照和新增记录指针，不改变接收区间。" }));
+    return card;
+  }
+  card.append(h("div", { class: "members" }, newWorkPanel(L, preview.left_new), newWorkPanel(R, preview.right_new)));
+  if (!preview.left_new.length || !preview.right_new.length) {
+    card.append(callout("info", "目前不需要选择顺序", "现在只有一端有新增内容（或两端都没有）。可以直接回到原会话继续。"));
+    return card;
+  }
+  const key = `order:${pairId}:${preview.revision}:${preview.left_snapshot}:${preview.right_snapshot}`;
+  const form = formFor(key, { choice: null });
+  const submit = button("确认顺序", { tone: "primary", iconName: "check", disabled: !form.choice });
+  card.append(choiceGroup("先接哪一端的新增", key, [
+    ["left_first", `${L} 的新增在前`, `${L} 的 ${preview.left_new.length} 条在前，随后是 ${R} 的 ${preview.right_new.length} 条。`],
+    ["right_first", `${R} 的新增在前`, `${R} 的 ${preview.right_new.length} 条在前，随后是 ${L} 的 ${preview.left_new.length} 条。`],
+  ], form.choice, (value) => {
+    form.choice = value;
+    submit.disabled = false;
+  }));
+  submit.addEventListener("click", () => act(card, async () => {
+    await api(`/v1/sync/pairs/${enc(pairId)}/order-decision`, {
+      method: "POST",
+      body: { revision: preview.revision, left_snapshot: preview.left_snapshot, right_snapshot: preview.right_snapshot, choice: form.choice },
+    });
+    state.orders.delete(pairId);
+    ui.ordersDone.add(pairId);
+  }, { success: "顺序已保存。回到原会话重新提交即可继续。" }));
+  card.append(h("div", { class: "actions" }, submit, button("重新读取", {
+    onClick: () => {
+      state.orders.delete(pairId);
+      renderView();
+    },
+  })), metaLine([["配对", pairId], ["版本", preview.revision]]));
+  return card;
+}
+
+function newWorkPanel(name, items) {
+  const kinds = {};
+  for (const item of items) kinds[item.kind] = (kinds[item.kind] || 0) + 1;
+  return h("section", { class: "member" },
+    h("div", { class: "member-head" }, h("strong", { text: `${name} 新增` }), badge(`${items.length} 条`, items.length ? "info" : "plain")),
+    items.length
+      ? h("div", { class: "fields" }, Object.entries(kinds).map(([kind, count]) => h("span", { class: "chip", text: `${KIND_LABEL[kind] || kind} ${count}` })))
+      : h("p", { class: "hint", text: "没有新增内容。" }));
+}
+
+function diagnosticCard(request) {
+  const card = h("article", { class: "card", id: `request-${request.request_id}` },
+    cardHead("诊断确认", request.title, badge("待你决定", "warn")),
+    h("p", { class: "detail", text: request.detail }));
+  const decide = (choice) => act(card, () => api(`/v1/requests/${enc(request.request_id)}/decision`, {
+    method: "POST", body: { revision: request.revision, choice },
+  }), { success: "选择已保存。这不会自动提交原客户端中的消息。" });
+  card.append(h("div", { class: "actions" },
+    button("确认", { tone: "primary", iconName: "check", onClick: () => decide("confirm") }),
+    button("不采用", { onClick: () => decide("dismiss") })),
+  h("p", { class: "hint", text: "这是本机服务的合成检查请求，不会建立真实配对。" }),
+  metaLine([["请求", request.request_id], ["版本", request.revision]]));
+  return card;
+}
+
+/* ---------- Pairs ---------- */
+
+function pairLabels(pair) {
+  if (pair.state === "proposed") return ["待确认", "warn"];
+  if (pair.state === "rejected") return ["不配对", "plain"];
+  if (pair.issue) return ["已暂停", "danger"];
+  if (pair.state === "active") return ["已生效", "ok"];
+  return [pair.state, "plain"];
+}
+
+function modeText(pair) {
+  const L = endpointName(pair.members.left.identity.endpoint);
+  const R = endpointName(pair.members.right.identity.endpoint);
+  return {
+    full_to_left: `${L} 补齐 ${R} 的历史`,
+    full_to_right: `${R} 补齐 ${L} 的历史`,
+    from_boundaries: "从确认时开始同步",
+    reject: "已选择不配对",
+  }[pair.mode] || null;
+}
+
+function viewPairs() {
+  const page = h("div", { class: "page" },
+    pageHead("配对", "已提出、已生效和已排除的配对。确认进度按逻辑片段计算，只认原生读取回执；迁移沿用的历史不计为新回执。", refreshButton()));
+  const banner = connectionBanner();
+  if (banner) page.append(banner);
+  if (!state.loaded) return page;
+  if (!state.status.sync_controls_available) {
+    page.append(emptyState("当前服务没有启用同步", "配对与同步功能不可用。"));
+    return page;
+  }
+  const rank = { proposed: 0, active: 1, rejected: 2 };
+  const pairs = [...state.pairs].sort((a, b) => (rank[a.state] ?? 3) - (rank[b.state] ?? 3)
+    || Number(!!b.issue) - Number(!!a.issue) || String(a.title).localeCompare(String(b.title), "zh-CN"));
+  if (!pairs.length) {
+    page.append(emptyState("还没有配对", "两端出现同项目（或都无项目）的同名会话并提交消息时，会自动提出配对请求；也可以在“来源”页读取同名候选后提出。"));
+  } else {
+    page.append(h("div", { class: "stack" }, pairs.map(pairOverview)));
+  }
+  return page;
+}
+
+function pairOverview(pair) {
+  const [label, tone] = pairLabels(pair);
+  const card = h("article", { class: "card", id: `pairs-${pair.pair_id}` },
+    cardHead(modeText(pair) || "配对", pair.title, badge(label, tone), scopeText(pair)));
+  if (pair.state === "proposed") {
+    card.append(callout("warn", "等待你决定", "这一对还没有生效。", h("div", { class: "actions" },
+      h("a", { class: "btn secondary small", href: "#/inbox" }, "到待处理中选择"))));
+  }
+  if (pair.issue) {
+    card.append(callout("danger", codeTitle(pair.issue), pair.issue_message || codeText(pair.issue),
+      pair.issue === "runtime_identity_changed"
+        ? h("div", { class: "actions" }, h("a", { class: "btn secondary small", href: "#/inbox" }, "到待处理中处理迁移")) : null));
+  }
+  card.append(membersGrid(pair, { ranges: pair.state === "active" }));
+  if (pair.state === "active") {
+    card.append(h("p", { class: "hint", text: `共享时间线共 ${number(pair.logical_parts)} 个逻辑片段。“已确认接收”只计目标会话日志中的原生读取回执；当前窗口内容未知。` }));
+  }
+  const open = (state.syncRequests.capacity || []).filter((d) => d.pair_id === pair.pair_id && d.status !== "confirmed" && d.status !== "superseded");
+  if (open.length) {
+    card.append(h("ul", { class: "rows" }, open.map((d) => {
+      const [statusLabel, statusTone] = DELIVERY_STATUS[d.status] || [d.status, "plain"];
+      return h("li", { class: "row" },
+        h("div", { class: "row-main" },
+          h("div", { class: "row-title" }, badge(statusLabel, statusTone), h("span", { text: `发往 ${endpointName(d.target.endpoint)} 的批次` })),
+          h("div", { class: "row-sub", text: `${bytes(d.body.size)} · ${number(d.chunk_count)} 个分块 · 已核验 ${bytes(receivedBytes(d.received))}` })),
+        h("a", { class: "btn secondary small", href: "#/inbox" }, ACTIONABLE_BATCH.has(d.status) ? "处理" : "查看"));
+    })));
+  }
+  if (pair.state === "active" && !pair.issue) card.append(orderCheck(pair));
+  if (pair.state === "active") card.append(pairHistoryFold(pair));
+  card.append(metaLine([["配对", pair.pair_id], ["版本", pair.revision],
+    pair.claude_desktop_id ? ["Claude 桌面任务", pair.claude_desktop_id] : null]));
+  return card;
+}
+
+function orderCheck(pair) {
+  const preview = state.orders.get(pair.pair_id);
+  const host = h("div", { class: "actions" });
+  host.append(button("检查两端新增", {
+    size: "small",
+    onClick: () => act(host, async () => {
+      const result = await api(`/v1/sync/pairs/${enc(pair.pair_id)}/order-preview`, { method: "POST" });
+      if (result.left_new.length && result.right_new.length) {
+        state.orders.set(pair.pair_id, result);
+        ui.ordersDone.delete(pair.pair_id);
+        toast("两端都有新增内容，请到待处理中选择顺序。", "info");
+      } else {
+        state.orders.delete(pair.pair_id);
+        toast(`两端没有同时出现新增（${endpointName(pair.members.left.identity.endpoint)} ${result.left_new.length} 条，${endpointName(pair.members.right.identity.endpoint)} ${result.right_new.length} 条），不需要选择顺序。`, "ok");
+      }
+    }),
+  }));
+  if (preview) host.append(h("a", { class: "btn primary small", href: "#/inbox" }, "选择顺序"));
+  return host;
+}
+
+function pairHistoryFold(pair) {
+  const form = formFor(`history:${pair.pair_id}`, { open: false });
+  const body = h("div", { class: "fold-body" });
+  const fold = h("details", { class: "fold", open: form.open }, h("summary", { text: "迁移记录" }), body);
+  const fill = () => {
+    const cached = state.pairHistory.get(pair.pair_id);
+    if (!cached) body.replaceChildren(h("p", { class: "muted", text: "正在读取…" }));
+    else if (cached.error) body.replaceChildren(h("p", { class: "muted", text: explain(cached.error) }));
+    else if (!cached.length) body.replaceChildren(h("p", { class: "muted", text: "没有迁移记录。" }));
+    else body.replaceChildren(recoveryHistory(cached).querySelector(".rows"));
+  };
+  const load = async () => {
+    try {
+      state.pairHistory.set(pair.pair_id, (await api(`/v1/sync/pairs/${enc(pair.pair_id)}/recoveries`)).recoveries);
+    } catch (error) {
+      state.pairHistory.set(pair.pair_id, { error });
+    }
+    if (fold.isConnected) fill();
+  };
+  fold.addEventListener("toggle", () => {
+    if (fold.open === form.open) return;
+    form.open = fold.open;
+    if (fold.open) {
+      fill();
+      load();
+    }
+  });
+  if (form.open) {
+    fill();
+    if (!state.pairHistory.has(pair.pair_id)) load();
+  }
+  return fold;
+}
+
+/* ---------- Sources ---------- */
+
+async function loadSelected(refreshSources = false) {
+  try {
+    const result = refreshSources
+      ? await api("/v1/archive/refresh", { method: "POST" })
+      : await api("/v1/archive/selected");
+    state.selected = result.selected;
+    state.selectedError = null;
+  } catch (error) {
+    if (error.code === "authentication" || error.code === "network") noteFailure(error);
+    state.selected = state.selected || [];
+    state.selectedError = error;
+  }
+  if (ui.route === "sources" || ui.route === "archive") renderView();
+}
+
+function viewSources() {
+  const page = h("div", { class: "page" },
+    pageHead("来源", "已选择归档的会话、同名候选与客户端清单。发现会话和核查清单只读本机元数据，不会自动归档或开启 hook。"));
+  const banner = connectionBanner();
+  if (banner) page.append(banner);
+  page.append(selectedSection(), candidatesSection(), discoverySection(), inventorySection());
+  return page;
+}
+
+function selectedSection() {
+  const section = h("section", { class: "section" },
+    sectionHead("已选来源", "服务存续期间会持续采集这些来源。", button("补采", {
+      size: "small", iconName: "refresh",
+      onClick: async (event) => {
+        event.currentTarget.disabled = true;
+        await loadSelected(true);
+        if (state.selectedError) toast(explain(state.selectedError), "error");
+        else toast("已补采已选来源；不会触发同步。", "ok");
+      },
+    })));
+  if (state.selected === null) {
+    section.append(h("p", { class: "muted", text: "正在读取…" }));
+    return section;
+  }
+  if (state.selectedError) section.append(callout("warn", "读取未完成", explain(state.selectedError)));
+  if (!state.selected.length) {
+    section.append(emptyState("还没有选择来源", "可以在下方“发现会话”中查找并归档；配对流程也会自动归档唯一的同名候选。"));
+    return section;
+  }
+  section.append(h("ul", { class: "rows" }, state.selected.map(selectedRow)));
+  return section;
+}
+
+function selectedRow(item) {
+  const source = item.source;
+  return h("li", { class: "row" },
+    h("div", { class: "row-main" },
+      h("div", { class: "row-title" }, endpointChip(source.identity.endpoint), h("strong", { text: source.title || "（未命名）" }),
+        item.last_error ? badge("采集出错", "danger") : null),
+      h("div", { class: "row-sub" }, "会话 ", idTag(source.identity.session_id), ` · ${source.source_format} · 上次检查 ${ago(item.last_checked)}`),
+      item.last_error ? h("div", { class: "row-sub warn-text", text: codeText(item.last_error) }) : null),
+    h("div", { class: "row-side" },
+      item.latest
+        ? h("a", { class: "btn secondary small", href: `#/archive/${enc(item.latest)}` }, icon("archive"), "查看原文")
+        : h("span", { class: "hint", text: "尚无快照" })));
+}
+
+function candidatesSection() {
+  const data = state.candidates;
+  const section = h("section", { class: "section" },
+    sectionHead("同名候选", "按客户端项目归属匹配的同名会话。读取会重新解析本机客户端元数据。", button(data ? "重新读取" : "读取候选与归属", {
+      size: "small", iconName: "refresh",
+      onClick: async (event) => {
+        event.currentTarget.disabled = true;
+        try {
+          state.candidates = await api("/v1/sync/candidates");
+        } catch (error) {
+          state.candidates = { error };
+        }
+        renderView();
+      },
+    })));
+  if (!data) return section;
+  if (data.error) {
+    section.append(callout("warn", "读取未完成", explain(data.error)));
+    return section;
+  }
+  const sourceByKey = new Map(data.sources.map((source) => [source.source_key, source]));
+  if (data.warnings.length) {
+    section.append(callout("warn", "有同名但归属未知的来源", h("ul", null, data.warnings.map((warning) => {
+      const source = sourceByKey.get(warning.source_key);
+      return h("li", null, source ? [endpointChip(source.identity.endpoint), " ", source.title || "（未命名）"] : warning.source_key.slice(0, 12));
+    })), h("p", { text: "这些来源尚不能排除，也不能计入配对。请核对客户端元数据后重新读取。" })));
+  }
+  if (data.candidates.length) {
+    section.append(h("ul", { class: "rows" }, data.candidates.map(candidateRow)));
+  } else {
+    section.append(h("p", { class: "muted", text: "已选来源中没有可配对的同名候选。已配对或已选择不配对的组合不会再列出。" }));
+  }
+  if (data.sources.length) {
+    const rows = data.sources.map((source) => {
+      const project = source.client_project;
+      const notes = [...source.blockers, ...source.warnings].map((code) => h("div", { class: "hint", text: codeText(code) }));
+      return h("tr", null,
+        h("td", { class: "wrap" }, endpointChip(source.identity.endpoint), " ", source.title || "（未命名）"),
+        h("td", { class: "wrap" }, membershipText(project),
+          project.kind === "unknown" && source.project_issue_message ? h("div", { class: "hint", text: source.project_issue_message }) : null),
+        h("td", { class: "wrap" }, h("span", { class: "path", text: displayDirectory(project) || "—" })),
+        h("td", { text: number(source.ordinary_parts) }),
+        h("td", { class: "wrap" }, notes));
+    });
+    const head = h("tr", null, ["会话", "项目归属", "目录（原样大小写）", "普通片段", "提示"].map((title) => h("th", { text: title })));
+    const table = h("div", { class: "table-wrap" }, h("table", null, h("thead", null, head), h("tbody", null, rows)));
+    section.append(h("details", { class: "fold" },
+      h("summary", { text: `全部已选来源的归属（${data.sources.length}）` }),
+      h("div", { class: "fold-body" }, table)));
+  }
+  return section;
+}
+
+function candidateRow(candidate) {
+  const left = candidate.left;
+  const right = candidate.right;
+  const row = h("li", { class: "row" },
+    h("div", { class: "row-main" },
+      h("div", { class: "row-title" }, h("strong", { text: left.title || "（未命名）" }), h("span", { class: "chip", text: membershipText(left.client_project) })),
+      h("div", { class: "row-sub" }, endpointChip(left.identity.endpoint), " ", idTag(left.identity.session_id), "  ",
+        endpointChip(right.identity.endpoint), " ", idTag(right.identity.session_id))));
+  row.append(h("div", { class: "row-side" }, button("提出配对请求", {
+    size: "small",
+    onClick: () => act(row, async () => {
+      const pair = await api("/v1/sync/link", {
+        method: "POST",
+        body: { left_snapshot: left.snapshot, right_snapshot: right.snapshot, left_branch: left.branch, right_branch: right.branch },
+      });
+      if (pair.state === "proposed") {
+        toast("已提出配对请求，请在待处理中确认范围。", "ok");
+        location.hash = "#/inbox";
+      } else {
+        toast(pair.state === "rejected" ? "这一对会话此前已选择不配对。" : "这一对会话已经配对。", "info");
+      }
+    }),
+  })));
+  return row;
+}
+
+function discoverySection() {
+  const form = formFor("discovery", { roots: "" });
+  const data = state.discovery;
+  const textarea = h("textarea", { id: "discovery-roots", rows: 3, placeholder: "每行一个目录，例如 Codex 或 Claude 的本机会话记录目录" });
+  textarea.value = form.roots;
+  textarea.addEventListener("input", () => {
+    form.roots = textarea.value;
+  });
+  const section = h("section", { class: "section" },
+    sectionHead("发现会话", "只读列出目录中的会话；选择归档后，服务存续期间会持续采集该来源。"),
+    h("div", { class: "field" }, h("label", { for: "discovery-roots", text: "来源目录" }), textarea),
+    h("div", { class: "actions" }, button("查找会话", {
+      size: "small", iconName: "search",
+      onClick: async (event) => {
+        const roots = form.roots.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+        if (!roots.length) {
+          toast("请先填写至少一个目录。", "error");
+          return;
+        }
+        event.currentTarget.disabled = true;
+        try {
+          const query = roots.map((root) => `roots=${enc(root)}`).join("&");
+          state.discovery = await api(`/v1/archive/sessions?${query}`);
+        } catch (error) {
+          state.discovery = { error };
+        }
+        renderView();
+      },
+    })));
+  if (!data) return section;
+  if (data.error) {
+    section.append(callout("warn", "查找未完成", explain(data.error)));
+    return section;
+  }
+  if (data.issues.length) {
+    const counts = {};
+    for (const issue of data.issues) counts[issue.code] = (counts[issue.code] || 0) + 1;
+    section.append(callout("warn", `有 ${data.issues.length} 个文件未能识别`, h("ul", null,
+      Object.entries(counts).map(([code, count]) => h("li", { text: `${codeText(code)}（${count}）` })))));
+  }
+  if (!data.sessions.length) {
+    section.append(h("p", { class: "muted", text: "没有找到可识别的会话。" }));
+    return section;
+  }
+  section.append(h("p", { class: "hint", text: "查找结果 5 分钟内可用于归档；过期后请重新查找。" }),
+    h("ul", { class: "rows" }, data.sessions.map((session) => {
+      const row = h("li", { class: "row" },
+        h("div", { class: "row-main" },
+          h("div", { class: "row-title" }, endpointChip(session.identity.endpoint), h("strong", { text: session.title || "（未命名）" })),
+          h("div", { class: "row-sub" }, "会话 ", idTag(session.identity.session_id), ` · ${session.source_format}`)));
+      row.append(h("div", { class: "row-side" }, button("归档此来源", {
+        size: "small",
+        onClick: () => act(row, async () => {
+          await api("/v1/archive/select-key", { method: "POST", body: { source_key: session.source_key } });
+          await loadSelected();
+        }, { success: "已归档。服务存续期间会持续采集该来源。" }),
+      })));
+      return row;
+    })));
+  return section;
+}
+
+function inventorySection() {
+  const data = state.inventory;
+  const section = h("section", { class: "section" },
+    sectionHead("客户端清单", "核查两端本机会话元数据是否完整。清单不完整时，不能把遗漏的会话推断为无关。", button("核查清单", {
+      size: "small", iconName: "refresh",
+      onClick: async (event) => {
+        event.currentTarget.disabled = true;
+        try {
+          state.inventory = { ...(await api("/v1/inventory/refresh", { method: "POST" })), checked_at: Date.now() / 1000 };
+        } catch (error) {
+          state.inventory = { error };
+        }
+        renderView();
+      },
+    })));
+  if (!data) return section;
+  if (data.error) {
+    section.append(callout("warn", "核查未完成", explain(data.error)));
+    return section;
+  }
+  const unknownProject = data.members.filter((member) => member.project.kind === "unknown");
+  const unknownTitle = data.members.filter((member) => member.title_state === "unknown");
+  const perEndpoint = {};
+  for (const member of data.members) perEndpoint[member.identity.endpoint] = (perEndpoint[member.identity.endpoint] || 0) + 1;
+  section.append(data.complete && !data.issues.length
+    ? callout("ok", "清单完整", `在 ${Math.round(data.expires_in_seconds)} 秒内可用于判断“没有同名候选”；服务心跳不会延长，重启后须重新核查。`)
+    : callout("warn", "清单不完整", "启用范围内的新会话会被拦下，直到清单完整。缺字段、重复身份、未读完、测试名单、未知归属或标题都算不完整。",
+      data.issues.length ? h("ul", null, data.issues.map((code) => h("li", { text: codeText(code) }))) : null));
+  section.append(h("dl", { class: "facts" },
+    Object.entries(perEndpoint).map(([endpoint, count]) => fact(endpointName(endpoint), `${number(count)} 个会话`)),
+    fact("归属未知", `${number(unknownProject.length)} 个`),
+    fact("名称未知", `${number(unknownTitle.length)} 个`),
+    fact("核查时间", when(data.checked_at))));
+  const problems = data.members.filter((member) => member.project.kind === "unknown" || member.title_state === "unknown");
+  if (problems.length) {
+    const rows = problems.map((member) => h("li", { class: "row" }, h("div", { class: "row-main" },
+      h("div", { class: "row-title" }, endpointChip(member.identity.endpoint), h("strong", { text: member.title || "（名称未知）" })),
+      h("div", { class: "row-sub" }, "会话 ", idTag(member.identity.session_id), ` · 归属：${membershipText(member.project)}`,
+        member.project.issue ? ` · ${codeText(member.project.issue)}` : ""))));
+    section.append(h("details", { class: "fold" },
+      h("summary", { text: `需要核对的会话（${problems.length}）` }),
+      h("div", { class: "fold-body" }, h("ul", { class: "rows" }, rows))));
+  }
+  return section;
+}
+
+/* ---------- Archive ---------- */
+
+function freshArchive(snapshot) {
+  return {
+    snapshot,
+    overview: null,
+    error: null,
+    tab: "records",
+    records: [],
+    cursor: null,
+    total: null,
+    done: false,
+    loading: false,
+    search: { query: "", hits: [], cursor: null, ran: false, loading: false, scanned: 0, totalRecords: 0, complete: true },
+    pages: {},
+    verify: null,
+  };
+}
+
+async function openSnapshot(snapshot) {
+  if (state.archive && state.archive.snapshot === snapshot && (state.archive.overview || state.archive.error)) return;
+  state.archive = freshArchive(snapshot);
+  renderView();
+  try {
+    state.archive.overview = await api(`/v1/archive/snapshots/${enc(snapshot)}`);
+  } catch (error) {
+    state.archive.error = error;
+  }
+  if (ui.route === "archive") renderView();
+  if (!state.archive.error) await loadRecords();
+}
+
+async function loadRecords() {
+  const archive = state.archive;
+  if (!archive || archive.loading || archive.done) return;
+  archive.loading = true;
+  if (ui.route === "archive") renderView();
+  try {
+    const body = { snapshot_id: archive.snapshot, branch: "all", limit: 20 };
+    if (archive.cursor) Object.assign(body, { next_index: archive.cursor.next_index, byte_offset: archive.cursor.byte_offset });
+    const page = await api("/v1/archive/browse", { method: "POST", body });
+    archive.records.push(...page.records);
+    archive.cursor = page.next_cursor;
+    archive.total = page.total;
+    archive.done = !page.next_cursor;
+  } catch (error) {
+    reportError(error);
+  }
+  archive.loading = false;
+  if (ui.route === "archive") renderView();
+}
+
+function viewArchive() {
+  if (!ui.param) return archiveIndex();
+  const archive = state.archive && state.archive.snapshot === ui.param ? state.archive : null;
+  const overview = archive && archive.overview;
+  const source = overview && overview.source;
+  const page = h("div", { class: "page" },
+    pageHead(source ? source.title || "（未命名）" : "原文", "固定快照中的原始记录。按页读取，一页不代表完整历史。",
+      h("a", { class: "btn secondary", href: "#/archive" }, "返回列表")));
+  const banner = connectionBanner();
+  if (banner) page.append(banner);
+  if (!archive || (!overview && !archive.error)) {
+    page.append(h("p", { class: "muted", text: "正在读取快照…" }));
+    return page;
+  }
+  if (archive.error) {
+    page.append(callout("warn", "快照不可读", explain(archive.error)));
+    return page;
+  }
+  page.append(h("section", { class: "card" }, h("dl", { class: "facts" },
+    fact("会话", [endpointChip(source.identity.endpoint), " ", idTag(source.identity.session_id)]),
+    fact("快照", idTag(overview.snapshot_id)),
+    fact("采集时间", when(overview.captured_at)),
+    fact("记录", `${number(overview.record_count)} 条 · 外置依赖 ${number(overview.dependency_count)} 个`),
+    fact("缺口", overview.gap_total ? gapSummaryText(overview.gap_summary) : "无"))));
+  const tabs = [["records", "记录"], ["search", "检索"], ["gaps", "缺口"], ["branches", "分支"], ["dependencies", "外置依赖"], ["verify", "校验"]];
+  page.append(h("div", { class: "tabs", role: "tablist" }, tabs.map(([id, label]) => h("button", {
+    type: "button", role: "tab", "aria-selected": archive.tab === id ? "true" : "false",
+    onclick: () => {
+      archive.tab = id;
+      renderView();
+      if (["gaps", "branches", "dependencies"].includes(id) && !archive.pages[id]) loadMetadata(id, 0);
+    },
+  }, label))));
+  const body = {
+    records: archiveRecords,
+    search: archiveSearch,
+    gaps: () => metadataTable("gaps"),
+    branches: () => metadataTable("branches"),
+    dependencies: () => metadataTable("dependencies"),
+    verify: archiveVerify,
+  }[archive.tab]();
+  page.append(body);
+  return page;
+}
+
+function archiveIndex() {
+  const page = h("div", { class: "page" }, pageHead("原文", "选择一个已归档来源的最新快照查看原始记录、检索原文或核对缺口。"));
+  const banner = connectionBanner();
+  if (banner) page.append(banner);
+  if (state.selected === null) {
+    page.append(h("p", { class: "muted", text: "正在读取…" }));
+    return page;
+  }
+  if (state.selectedError) page.append(callout("warn", "读取未完成", explain(state.selectedError)));
+  const ready = state.selected.filter((item) => item.latest);
+  if (!ready.length) {
+    page.append(emptyState("还没有可查看的快照", "在“来源”页选择归档后，这里会列出它们的最新快照。"));
+    return page;
+  }
+  page.append(h("ul", { class: "rows" }, ready.map(selectedRow)));
+  return page;
+}
+
+function resolvePointer(document, pointer) {
+  if (pointer === "") return document;
+  if (typeof pointer !== "string" || !pointer.startsWith("/")) return undefined;
+  let current = document;
+  for (const raw of pointer.slice(1).split("/")) {
+    const key = raw.replace(/~1/g, "/").replace(/~0/g, "~");
+    if (current === null || typeof current !== "object" || !Object.prototype.hasOwnProperty.call(current, key)) return undefined;
+    current = current[key];
+  }
+  return current;
+}
+
+function textBlock(value, code) {
+  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  const pre = h("pre", { class: `text-block${code || typeof value !== "string" ? " code" : ""}` });
+  if (text.length <= TEXT_LIMIT) {
+    pre.textContent = text;
+    return pre;
+  }
+  pre.textContent = text.slice(0, TEXT_LIMIT);
+  const more = button(`显示全部（共 ${number(text.length)} 字）`, { tone: "ghost", size: "small" });
+  more.addEventListener("click", () => {
+    pre.textContent = text;
+    more.remove();
+  });
+  return h("div", null, pre, more);
+}
+
+function partView(part, value) {
+  const label = KIND_LABEL[part.kind] || part.kind;
+  let shown = value;
+  // Tool arguments are often a JSON string; indent it for reading. The raw record stays below.
+  if (part.kind === "tool_call" && typeof value === "string" && /^\s*[[{]/.test(value)) {
+    try {
+      shown = JSON.parse(value);
+    } catch (_) {
+      shown = value;
+    }
+  }
+  const content = value === undefined
+    ? h("p", { class: "hint", text: "未能按指针取出内容，请查看原始记录。" })
+    : textBlock(shown, part.kind === "tool_call" || part.kind === "tool_result");
+  if (FOLDED_KINDS.has(part.kind)) {
+    return h("details", { class: "part" }, h("summary", { class: "part-label", text: `${label}（已折叠）` }), content);
+  }
+  return h("div", { class: "part" },
+    h("div", { class: "part-label", text: part.call_id ? `${label} · 调用 ${shortId(part.call_id, 14)}` : label }), content);
+}
+
+function recordView(record) {
+  let parsed;
+  if (record.utf8 !== null && record.complete && record.offset === 0) {
+    try {
+      parsed = JSON.parse(record.utf8);
+    } catch (_) {
+      parsed = undefined;
+    }
+  }
+  const kinds = [...new Set((record.parts || []).map((part) => part.kind))];
+  const node = h("article", { class: "record" },
+    h("header", { class: "record-head" },
+      h("span", { class: "ordinal", text: `#${record.ordinal}` }),
+      kinds.map((kind) => h("span", { class: `chip kind-${kind}`, text: KIND_LABEL[kind] || kind })),
+      record.timestamp ? h("time", { text: isoTime(record.timestamp) }) : null,
+      record.sidechain ? badge("旁支", "plain") : null,
+      record.issues && record.issues.length ? badge(`问题 ${record.issues.length}`, "warn") : null,
+      !record.complete ? badge("本页只含部分字节", "warn") : null));
+  const pointer = { snapshot_id: state.archive.snapshot, ordinal: record.ordinal, sha256: record.sha256 };
+  if (parsed !== undefined && record.parts && record.parts.length) {
+    for (const part of record.parts) node.append(partView(part, resolvePointer(parsed, part.pointer)));
+  } else if (!record.complete || record.offset) {
+    node.append(h("div", { class: "part" },
+      h("p", { class: "hint", text: record.offset
+        ? `这一页续接同一条记录（自偏移 ${number(record.offset)} 字节）。`
+        : "这一页只含这条记录的开头部分，无法按指针解析。" }),
+      h("div", { class: "actions" }, button("查看整条记录", { size: "small", onClick: () => showRecord(pointer, "完整记录") }))));
+  } else if (!record.parts || !record.parts.length) {
+    node.append(h("p", { class: "part hint", text: "没有可识别的普通内容（可能是元数据或尚未支持的结构）。原始记录保留在下方。" }));
+  } else {
+    node.append(h("p", { class: "part hint", text: "这条记录无法按 JSON 解析，请查看原始记录。" }));
+  }
+  if (record.issues && record.issues.length) {
+    node.append(h("p", { class: "part hint", text: `解析提示：${record.issues.join("，")}` }));
+  }
+  node.append(h("details", { class: "raw" },
+    h("summary", { text: `原始记录（${bytes(record.byte_length)}${record.offset ? `，自偏移 ${number(record.offset)}` : ""}）` }),
+    h("pre", { text: record.utf8 !== null ? record.utf8 : "这一页结束在多字节字符中间，无法按 UTF-8 显示；原始字节以 Base64 保留。" }),
+    h("div", { class: "actions" }, h("span", { class: "hint", text: record.pointer }), copyButton(record.pointer, "复制原文指针"))));
+  return node;
+}
+
+function archiveRecords() {
+  const archive = state.archive;
+  const wrap = h("div", { class: "stack" });
+  if (!archive.records.length && archive.loading) {
+    wrap.append(h("p", { class: "muted", text: "正在读取记录…" }));
+    return wrap;
+  }
+  wrap.append(h("p", { class: "hint", text: `已显示 ${number(archive.records.length)} 个条目，快照共 ${number(archive.total)} 条记录。大记录可能拆成多页返回。` }));
+  wrap.append(...archive.records.map(recordView));
+  if (!archive.done) {
+    wrap.append(h("div", { class: "load-more" }, button(archive.loading ? "正在读取…" : "加载下一页", {
+      disabled: archive.loading, onClick: () => loadRecords(),
+    })));
+  } else if (archive.records.length) {
+    wrap.append(h("p", { class: "hint", text: "已到达快照末尾。" }));
+  }
+  return wrap;
+}
+
+function highlighted(hit) {
+  const start = Math.max(0, hit.character_start - hit.excerpt_start);
+  const end = Math.min(hit.excerpt.length, Math.max(start, hit.character_end - hit.excerpt_start));
+  return h("p", null, hit.excerpt.slice(0, start), h("mark", { text: hit.excerpt.slice(start, end) }), hit.excerpt.slice(end));
+}
+
+async function runSearch(more) {
+  const archive = state.archive;
+  const search = archive.search;
+  if (!search.query.trim()) {
+    toast("请输入要检索的原文字串。", "error");
+    return;
+  }
+  search.loading = true;
+  renderView();
+  try {
+    const body = { snapshot_id: archive.snapshot, query: search.query, branch: "all", limit: 20 };
+    if (more && search.cursor) body.cursor = search.cursor;
+    const page = await api("/v1/search", { method: "POST", body });
+    search.hits = more ? [...search.hits, ...page.hits] : page.hits;
+    search.cursor = page.next_cursor;
+    search.scanned = (more ? search.scanned : 0) + page.scanned_records;
+    search.totalRecords = page.total_records;
+    search.complete = page.complete;
+    search.ran = true;
+  } catch (error) {
+    reportError(error);
+  }
+  search.loading = false;
+  renderView();
+}
+
+function archiveSearch() {
+  const search = state.archive.search;
+  const input = h("input", { type: "search", maxlength: 512, placeholder: "区分大小写的原文字串", "aria-label": "检索原文" });
+  input.value = search.query;
+  input.addEventListener("input", () => {
+    search.query = input.value;
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") runSearch(false);
+  });
+  const wrap = h("div", { class: "stack" },
+    h("div", { class: "inline-form" }, input, button(search.loading ? "检索中…" : "检索", {
+      tone: "primary", iconName: "search", disabled: search.loading, onClick: () => runSearch(false),
+    })),
+    h("p", { class: "hint", text: "匹配普通用户、助手和工具记录中解码后的字符串，不含思考或配置内容。游标锁定这个快照和查询，源文件之后增长不影响结果。" }));
+  if (!search.ran) return wrap;
+  wrap.append(h("p", { class: "hint", text: `已扫描 ${number(search.scanned)} / ${number(search.totalRecords)} 条记录，命中 ${number(search.hits.length)} 处。` }));
+  for (const hit of search.hits) {
+    wrap.append(h("div", { class: "hit" },
+      h("div", { class: "hit-head" }, h("span", { class: "ordinal", text: `#${hit.evidence.ordinal}` }), h("code", { text: hit.field }),
+        button("查看记录", { size: "small", onClick: () => showRecord(hit.evidence, "检索命中") })),
+      highlighted(hit)));
+  }
+  if (search.cursor) {
+    wrap.append(callout("info", search.hits.length ? "还有未扫描的部分" : "目前没有命中，但还没扫描完",
+      "本页扫描预算用完，不能据此认定全文没有结果。请继续检索。",
+      h("div", { class: "actions" }, button("继续检索", { size: "small", disabled: search.loading, onClick: () => runSearch(true) }))));
+  } else if (!search.hits.length) {
+    wrap.append(emptyState("全文没有命中", "已经扫描完这个快照的全部普通记录。"));
+  }
+  return wrap;
+}
+
+async function loadMetadata(kind, start) {
+  const archive = state.archive;
+  try {
+    const page = await api(`/v1/archive/snapshots/${enc(archive.snapshot)}/${kind}?start=${start}&limit=50`);
+    const previous = archive.pages[kind];
+    archive.pages[kind] = start && previous ? { ...page, items: [...previous.items, ...page.items] } : page;
+  } catch (error) {
+    archive.pages[kind] = { error };
+  }
+  if (ui.route === "archive" && archive.tab === kind) renderView();
+}
+
+function metadataTable(kind) {
+  const page = state.archive.pages[kind];
+  if (!page) return h("p", { class: "muted", text: "正在读取…" });
+  if (page.error) return callout("warn", "读取未完成", explain(page.error));
+  if (!page.items.length) {
+    return emptyState({ gaps: "没有缺口", branches: "没有分支", dependencies: "没有外置依赖" }[kind], null);
+  }
+  const columns = {
+    gaps: [["类型", (gap) => gapLabel(gap.code)], ["记录", (gap) => (gap.record ? `#${gap.record}` : "—")],
+      ["字节范围", (gap) => (gap.start !== null && gap.start !== undefined ? `${number(gap.start)}–${number(gap.end)}` : "—")],
+      ["阻断", (gap) => (gap.blocking ? "是" : "否")]],
+    branches: [["分支", (branch) => branch.branch_id], ["记录数", (branch) => number(branch.record_count)], ["状态", (branch) => branch.status]],
+    dependencies: [["序号", (dep) => `#${dep.index}`], ["所在记录", (dep) => `#${dep.source.record}`],
+      ["状态", (dep) => dep.status], ["大小", (dep) => bytes(dep.size)], ["SHA-256", (dep) => (dep.sha256 ? shortId(dep.sha256, 16) : "—")]],
+  }[kind];
+  const wrap = h("div", { class: "stack" },
+    h("div", { class: "table-wrap" }, h("table", null,
+      h("thead", null, h("tr", null, columns.map(([title]) => h("th", { text: title })))),
+      h("tbody", null, page.items.map((item) => h("tr", null, columns.map(([, value]) => h("td", { class: "wrap", text: value(item) }))))))),
+    h("p", { class: "hint", text: `显示 ${number(page.items.length)} / ${number(page.total)} 项。${kind === "dependencies" ? "依赖的本机路径不在列表中显示。" : ""}` }));
+  if (page.next_start !== null && page.next_start !== undefined) {
+    wrap.append(h("div", { class: "load-more" }, button("加载更多", { size: "small", onClick: () => loadMetadata(kind, page.next_start) })));
+  }
+  return wrap;
+}
+
+function archiveVerify() {
+  const archive = state.archive;
+  const run = async (checkSource) => {
+    archive.verify = { loading: true };
+    renderView();
+    try {
+      archive.verify = { result: await api(`/v1/archive/snapshots/${enc(archive.snapshot)}/verify?check_source=${checkSource}`), checkSource };
+    } catch (error) {
+      archive.verify = { error };
+    }
+    renderView();
+  };
+  const wrap = h("div", { class: "stack" },
+    h("p", { class: "hint", text: "校验只说明归档完整性，与对方是否收到、模型是否理解无关；不推进同步位置。" }),
+    h("div", { class: "actions" },
+      button("校验归档", { tone: "primary", onClick: () => run(false) }),
+      button("同时核对源文件", { onClick: () => run(true) })));
+  const verify = archive.verify;
+  if (!verify) return wrap;
+  if (verify.loading) wrap.append(h("p", { class: "muted", text: "正在校验…" }));
+  else if (verify.error) wrap.append(callout("danger", "校验未通过或无法完成", explain(verify.error)));
+  else {
+    const show = (key, value) => {
+      if (typeof value === "boolean") return value ? "是" : "否";
+      if (key === "gap_summary" && Array.isArray(value)) return value.length ? gapSummaryText(value) : "无";
+      return typeof value === "object" && value !== null ? JSON.stringify(value) : String(value);
+    };
+    wrap.append(h("p", { class: "hint", text: verify.checkSource ? "已同时核对源文件。" : "未核对源文件。" }),
+      h("div", { class: "table-wrap" }, h("table", null, h("tbody", null,
+        Object.entries(verify.result).map(([key, value]) => h("tr", null,
+          h("th", { text: VERIFY_LABEL[key] || key }),
+          h("td", { class: "wrap", text: show(key, value) })))))));
+  }
+  return wrap;
+}
+
+async function showRecord(pointer, label) {
+  const dialog = byId("dialog");
+  const body = byId("dialog-body");
+  byId("dialog-title").textContent = `${label} · 记录 #${pointer.ordinal}`;
+  body.replaceChildren(h("p", { class: "muted", text: "正在读取…" }));
+  if (!dialog.open) dialog.showModal();
+  // Decode the authoritative Base64 bytes as one stream; invalid UTF-8 is reported, never replaced.
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let text = "";
+  let invalid = false;
+  const pre = h("pre");
+  const status = h("p", { class: "hint" });
+  const read = async (offset) => {
+    const page = await api(`/v1/archive/snapshots/${enc(pointer.snapshot_id)}/records/${pointer.ordinal}?sha256=${enc(pointer.sha256)}&offset=${offset}`);
+    const raw = Uint8Array.from(atob(page.data_base64), (c) => c.charCodeAt(0));
+    const more = page.next_offset !== null && page.next_offset !== undefined;
+    if (!invalid) {
+      try {
+        text += decoder.decode(raw, { stream: more });
+      } catch (_) {
+        invalid = true;
+      }
+    }
+    pre.textContent = invalid ? "这条记录含有非 UTF-8 字节，不能按文本显示；原始字节以 Base64 保留，可用 CLI 的 read 命令取得。" : text;
+    status.replaceChildren("快照 ", idTag(pointer.snapshot_id),
+      ` · 已读取 ${bytes(more ? page.next_offset : page.total_bytes)} / ${bytes(page.total_bytes)}`);
+    return page;
+  };
+  try {
+    const first = await read(0);
+    const actions = h("div", { class: "actions" });
+    // Offer an indented view once the whole record is here; the default stays byte-exact text.
+    const offerFormat = () => {
+      if (invalid) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch (_) {
+        return;
+      }
+      let formatted = false;
+      const toggle = button("格式化显示", { size: "small" });
+      toggle.addEventListener("click", () => {
+        formatted = !formatted;
+        pre.textContent = formatted ? JSON.stringify(parsed, null, 2) : text;
+        toggle.textContent = formatted ? "显示原样" : "格式化显示";
+      });
+      actions.append(toggle);
+    };
+    let next = first.next_offset;
+    if (next !== null && next !== undefined) {
+      const more = button("继续读取", { size: "small" });
+      more.addEventListener("click", async () => {
+        more.disabled = true;
+        try {
+          next = (await read(next)).next_offset;
+        } catch (error) {
+          reportError(error);
+        }
+        if (next === null || next === undefined) {
+          more.remove();
+          offerFormat();
+        } else {
+          more.disabled = false;
+        }
+      });
+      actions.append(more);
+    } else {
+      offerFormat();
+    }
+    body.replaceChildren(status, pre, actions);
+  } catch (error) {
+    body.replaceChildren(callout("warn", "读取未完成", explain(error)));
+  }
+}
+
+/* ---------- Service ---------- */
+
+function viewService() {
+  const status = state.status;
+  const page = h("div", { class: "page" },
+    pageHead("服务", "本机服务、实际数据目录、功能开关和各入口的最近判定。", refreshButton()));
+  const banner = connectionBanner();
+  if (banner) page.append(banner);
+  if (!status) return page;
+  const store = status.store_directory;
+  page.append(h("section", { class: "section" }, sectionHead("本机服务"),
+    h("div", { class: "card" }, h("dl", { class: "facts" },
+      fact("连接", ui.connection === "online" ? "已连接（只监听本机）" : "未连接"),
+      fact("数据目录", store ? h("span", { class: "id" }, h("span", { class: "path", text: store }), copyButton(store, "复制数据目录")) : "未提供"),
+      fact("存储 ID", idTag(status.store_id)),
+      fact("状态版本", String(status.generation))))));
+  const capabilities = status.capabilities || {};
+  const capabilityRows = [
+    ["explicit_sync", "显式同步", "配对、批次、回执核对与恢复用例。"],
+    ["native_hooks", "原生入口", "服务配置了原生入口；不代表客户端已加载插件或完成验收。"],
+    ["native_identity", "原生身份采集", "用 hook 观察当前会话身份，有效期 5 分钟。"],
+    ["search_pack", "检索与上下文包", "固定快照的原文检索与目录。"],
+  ];
+  page.append(h("section", { class: "section" }, sectionHead("功能"),
+    h("ul", { class: "rows" }, capabilityRows.map(([key, title, detail]) => h("li", { class: "row" },
+      h("div", { class: "row-main" }, h("div", { class: "row-title" }, h("strong", { text: title })), h("div", { class: "row-sub", text: detail })),
+      capabilities[key] ? badge("已启用", "ok") : badge("未启用", "plain"))))));
+  page.append(nativeSection(), offlineSection(store), diagnosticsHistory());
+  return page;
+}
+
+function nativeSection() {
+  const rows = nativeResults();
+  const section = h("section", { class: "section" },
+    sectionHead("入口最近判定", "只记录本次服务运行期间各入口的最后一次判定，不代表正文回执。"));
+  if (!rows.length) {
+    section.append(h("p", { class: "muted", text: "本次运行中还没有入口触发。" }));
+    return section;
+  }
+  section.append(h("div", { class: "table-wrap" }, h("table", null,
+    h("thead", null, h("tr", null, ["入口", "判定", "原因", "关联"].map((title) => h("th", { text: title })))),
+    h("tbody", null, rows.map(([scope, result]) => {
+      const [title, detail] = reasonInfo(result.reason);
+      return h("tr", null,
+        h("td", { class: "wrap" }, h("code", { text: scope })),
+        h("td", null, result.allowed ? badge("放行", "ok") : badge("拦截", "warn")),
+        h("td", { class: "wrap" }, h("strong", { text: title }), h("div", { class: "hint", text: detail })),
+        h("td", { class: "wrap" },
+          result.pair_id ? h("div", null, "配对 ", idTag(result.pair_id)) : null,
+          result.delivery_id ? h("div", null, "批次 ", idTag(result.delivery_id)) : null,
+          result.open_panel ? h("div", { class: "hint", text: "已请求打开面板" }) : null));
+    })))));
+  return section;
+}
+
+function commandLine(text) {
+  return h("div", { class: "command-line" }, h("pre", { class: "command", text }), copyButton(text, "复制命令"));
+}
+
+function offlineSection(store) {
+  const quoted = store ? `"${store}"` : "<数据目录>";
+  const scopes = nativeResults().map(([scope]) => scope);
+  const scope = scopes.length === 1 ? scopes[0] : "<入口 ID>";
+  return h("section", { class: "section" },
+    sectionHead("离线解除与草稿", "服务不在线或需要暂时停用本工具时使用。只影响本工具，不表示已同步，也不改变接收水位。"),
+    h("div", { class: "card" },
+      h("p", { text: "停用一条原生入口（服务离线时也有效）；处理完毕后恢复：" }),
+      commandLine(`agent-context-hub --store ${quoted} pause --scope ${scope}`),
+      commandLine(`agent-context-hub --store ${quoted} resume --scope ${scope}`),
+      h("p", { text: "取回被拦下的原话（不会自动重发）：" }),
+      commandLine(`agent-context-hub --store ${quoted} drafts`),
+      commandLine(`agent-context-hub --store ${quoted} draft <草稿 ID>`),
+      scopes.length > 1 ? h("p", { class: "hint", text: `本次运行中出现过的入口：${scopes.join("、")}` }) : null,
+      h("p", { class: "hint", text: "源码运行时把 agent-context-hub 换成 python -X utf8 scripts/run_hub.py。显式指定 --store 时，这些命令不解析客户端配置；恢复暂停不会修复配置，也不会提交原话。" })));
+}
+
+function diagnosticsHistory() {
+  const decided = (state.requests || []).filter((request) => request.state !== "pending");
+  const section = h("section", { class: "section" }, sectionHead("诊断请求记录", "doctor --request-confirmation 生成的合成请求。"));
+  if (!decided.length) {
+    section.append(h("p", { class: "muted", text: "尚无已记录的选择。" }));
+    return section;
+  }
+  section.append(h("ul", { class: "rows" }, decided.map((request) => h("li", { class: "row" },
+    h("div", { class: "row-main" }, h("div", { class: "row-title" }, h("strong", { text: request.title })),
+      h("div", { class: "row-sub", text: `${when(request.decided_at)} · 版本 ${request.revision}` })),
+    request.choice === "confirm" ? badge("已确认", "ok") : badge("不采用", "plain")))));
+  return section;
+}
+
+/* ---------- Startup ---------- */
+
+function parseRoute() {
+  const parts = location.hash.replace(/^#\/?/, "").split("/");
+  ui.route = ROUTES.includes(parts[0]) ? parts[0] : "inbox";
+  let param = null;
+  if (parts.length > 1 && parts[1]) {
+    try {
+      param = decodeURIComponent(parts.slice(1).join("/"));
+    } catch (_) {
+      param = null;
+    }
+  }
+  ui.param = param;
+}
+
+async function onRoute() {
+  renderChrome();
+  renderView();
+  byId("view").focus({ preventScroll: true });
+  window.scrollTo(0, 0);
+  if (ui.connection !== "online") return;
+  if ((ui.route === "sources" || ui.route === "archive") && state.selected === null) await loadSelected();
+  if (ui.route === "archive" && ui.param) await openSnapshot(ui.param);
+}
+
+async function start() {
+  byId("dialog-close").addEventListener("click", () => byId("dialog").close());
+  byId("view").addEventListener("focusout", () => {
+    setTimeout(() => {
+      if (ui.deferredRender && !editing()) renderView();
+    }, 0);
+  });
+  const token = new URLSearchParams(location.hash.slice(1)).get("session");
+  if (token) history.replaceState(null, "", "/#/inbox");
+  parseRoute();
+  window.addEventListener("hashchange", () => {
+    parseRoute();
+    onRoute();
+  });
+  renderChrome();
+  renderView();
+  try {
+    const session = token
+      ? await api("/v1/session", { method: "POST", body: { token } })
+      : await api("/v1/session");
+    ui.csrf = session.csrf;
+  } catch (error) {
+    ui.lastError = error;
+    ui.connection = error.code === "network" ? "offline" : "expired";
+    renderChrome();
+    renderView();
+    return;
+  }
+  await refresh({ force: true });
+  if (ui.route === "sources" || ui.route === "archive") await onRoute();
+  setInterval(() => {
+    if (!document.hidden && !ui.busy && ui.connection !== "expired") refresh();
+  }, POLL_MS);
+  setInterval(updateCountdowns, 1000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !ui.busy && ui.connection !== "expired") refresh();
+  });
+}
+
+start();

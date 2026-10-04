@@ -3,26 +3,59 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Agent Context Hub</title>
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <header><span class="brand">ACH</span><div><h1>Agent Context Hub</h1><p>本机上下文管理</p></div></header>
-  <main>
-    <section class="intro"><div><span class="eyebrow">确认中心</span><h2>每个选择，都由你决定。</h2>
-      <p>关闭页面不会替你做选择。你的确认会保存在本机。</p></div>
-      <button id="refresh" class="secondary" type="button">刷新</button></section>
-    <p id="message" role="status" aria-live="polite">正在连接本机服务…</p>
-    <section class="summary" aria-label="服务状态"><span id="connection">等待连接</span>
-      <span>会话接续尚未启用</span><span id="generation"></span></section>
-    <section aria-labelledby="pending-heading"><h2 id="pending-heading" class="section-heading">待确认</h2>
-      <div id="pending"></div></section>
-    <section id="sync-section" aria-labelledby="sync-heading" hidden><h2 id="sync-heading" class="section-heading">配对与接收范围</h2>
-      <div id="sync-pending"></div></section>
-    <section aria-labelledby="decided-heading"><h2 id="decided-heading" class="section-heading">已记录的选择</h2>
-      <div id="decided"></div></section>
-    <footer>数据留在本机 · 确认结果与原生会话同步状态分别记录</footer>
-  </main>
+  <svg class="sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M3 13h5l1.5 3h5l1.5-3h5"/><path d="M5.5 5h13L21 13v6H3v-6z"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
+    <symbol id="i-sources" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24"><path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/><path d="M9 12h6M9 16h6"/></symbol>
+    <symbol id="i-service" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3.5 2.5 20h19z"/><path d="M12 10v4.5M12 17.2h.01"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.8h.01"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></symbol>
+    <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/></symbol>
+  </svg>
+  <a class="skip" href="#view">跳到主要内容</a>
+  <div class="shell">
+    <aside class="side">
+      <div class="brand">
+        <span class="mark" aria-hidden="true">ACH</span>
+        <div class="brand-text"><strong>Agent Context Hub</strong><small>本机上下文接续</small></div>
+      </div>
+      <nav aria-label="主导航">
+        <a href="#/inbox" data-route="inbox" title="待处理"><svg class="icon" aria-hidden="true"><use href="#i-inbox"/></svg><span>待处理</span><b class="count" id="count-inbox"></b></a>
+        <a href="#/pairs" data-route="pairs" title="配对"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg><span>配对</span></a>
+        <a href="#/sources" data-route="sources" title="来源"><svg class="icon" aria-hidden="true"><use href="#i-sources"/></svg><span>来源</span></a>
+        <a href="#/archive" data-route="archive" title="原文"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg><span>原文</span></a>
+        <a href="#/service" data-route="service" title="服务"><svg class="icon" aria-hidden="true"><use href="#i-service"/></svg><span>服务</span></a>
+      </nav>
+      <div class="side-foot" id="side-foot">
+        <span class="dot" id="connection-dot"></span>
+        <span id="connection-text">正在连接本机服务…</span>
+      </div>
+    </aside>
+    <main id="view" tabindex="-1">
+      <p class="loading">正在连接本机服务…</p>
+    </main>
+  </div>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <div class="dialog-head">
+      <h2 id="dialog-title"></h2>
+      <button class="btn ghost icon-only" id="dialog-close" type="button" aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="dialog-body" id="dialog-body"></div>
+  </dialog>
 </body>
 </html>

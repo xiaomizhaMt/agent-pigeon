@@ -1,7 +1,7 @@
 from typing import Protocol
 
 from agent_context_hub.domain.archive import RecordInfo, SnapshotManifest
-from agent_context_hub.domain.controls import ControlCandidate, ControlTicket
+from agent_context_hub.domain.controls import READ_OPERATIONS, ControlCandidate, ControlTicket
 
 from .service import HubService
 
@@ -17,6 +17,9 @@ class ControlCodec(Protocol):
         self, manifest: SnapshotManifest, records: tuple[tuple[RecordInfo, bytes], ...]
     ) -> tuple[ControlCandidate, ...]: ...
     def matches(self, candidate: ControlCandidate, ticket: ControlTicket) -> bool: ...
+    def read_results(
+        self, manifest: SnapshotManifest, records: tuple[tuple[RecordInfo, bytes], ...]
+    ) -> frozenset[str]: ...
 
 
 class ControlService:
@@ -51,6 +54,10 @@ class ControlService:
         result: set[str] = set()
         for candidate in self.codec.candidates(manifest, records):
             ticket = await self.catalog.get(candidate.control_id)
-            if ticket is not None and self.codec.matches(candidate, ticket):
+            if (
+                ticket is not None
+                and ticket.operation not in READ_OPERATIONS
+                and self.codec.matches(candidate, ticket)
+            ):
                 result.update((candidate.call_origin, candidate.result_origin))
         return frozenset(result)
