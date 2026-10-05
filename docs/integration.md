@@ -3,7 +3,7 @@
 当前支持显式同步、标准输入输出 MCP，以及默认关闭的原生 hook 和日志实例迁移后端。
 `GET /v1/status` 的 `capabilities.native_hooks` 表示本次服务是否配置了原生入口，
 不代表客户端已加载插件或完成验收。真实 Claude hook 已验证两个身份变量可被继承；
-完整自动接续和最终面板仍待客户端复查与验收。
+最终面板已用合成数据通过浏览器复查。完整自动接续，以及面板在真实客户端下的使用，仍待验收。
 云端任务不在范围。历史正文始终作为数据，经目标工具读取；不会拼到 hook 的高优先级通知中。
 
 ## 本机 MCP 与插件包
@@ -174,7 +174,26 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 
 ## 面板对接
 
-静态资源仍随包分发，由 FastAPI 提供，最终界面由独立前端工作接入以下接口：
+面板静态资源（index.html、app.css、app.js）随包分发，由 FastAPI 提供；纯 HTML／CSS／JavaScript，
+没有构建链和外部资源，遵守服务端的 CSP。界面为横版桌面布局，窗口变窄时左侧导航收成图标栏；
+分为待处理、配对、来源、原文、服务五页。页面可见时每 5 秒刷新状态、确认请求、配对和未决批次；
+同名候选、客户端清单和会话发现只在点击时读取。每项选择都提交页面所示的版本，版本过期时提示并重新读取；
+关闭页面不写任何选择。最终界面已用合成数据通过浏览器复查，真实客户端下的使用尚未验收。
+
+界面把归档快照称为“本机已保存”：它是本工具在本机保存的日志快照，不表示对方已收到，
+也不移动或改动原客户端里的对话。配对页的“已具备”对应 confirmed_through，包含该端原有内容和
+经原生回执核验送达的内容，不是本次收到的段数；迁移沿用的进度单独列出。
+
+首次配对的建议用 `GET /v1/sync/pairs/<id>/recommendation?revision=<所示配对版本>` 只读获取，返回
+`suggested_choice`、`reason`、两端的 `snapshot / ordinary_parts / last_record_at / blockers`，以及
+`requires_confirmation=true`、`timestamp_is_sync_boundary=false`。规则只看提案冻结的快照：
+两端都没有普通内容时建议 `from_boundaries`；一端为空时建议补齐到该端；两端都有普通内容时不给建议
+（`both_histories_present`）；归属不可用或历史有阻断时也不给建议。`last_record_at` 统一为 UTC，
+只供显示，不参与建议，也不作同步边界。配对已决或版本变化时返回 `stale_decision`。
+读取建议不建立配对、批次或回执。面板直接确认时，按建议提交明确的 choice 和原版本；手选覆盖建议；
+同名项目目录不同时仍须勾选核对。
+
+最终界面接入以下接口：
 
 | 需求 | 接口与字段 |
 | --- | --- |
@@ -184,6 +203,7 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 | 门控清单完整性 | `POST /v1/inventory/refresh`；complete 为 false 时不得将遗漏项推断为无关 |
 | 原文目录、页与缺口 | 现有 archive browse/read/gaps/branches/dependencies/verify |
 | 同名候选与未知来源 | `GET /v1/sync/candidates`：candidates、sources、warnings |
+| 首次配对建议 | `GET /v1/sync/pairs/<id>/recommendation?revision=...`（见上文） |
 | 归属与路径展示 | client_project.directory 用于规范比较；display_directory 用于显示原样大小写 |
 | 配对、容量和接收区间 | 现有 sync pairs/requests/delivery；选择仍校验显示版本 |
 | 用户沿用的历史 | 配对成员的 continuation_through（含沿用决定的逻辑进度，不是原生接收量）、carried_history_parts、carried_history_recovery、carried_history_is_new_receipt=false；confirmed_through 不含沿用 |
@@ -191,10 +211,14 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 | 独立工作恢复 | order-preview、order-decision；关闭／取消不作选择 |
 | 日志实例迁移 | recovery、recoveries、recovery decision（含 history_choice）、differences 分页；列出旧未决批次、可沿用范围、继承差异与 blocked_reason |
 | 新提示码 | history_confirmation、inheritance_unresolved、peer_delivery_pending、unverified_read_copy_retained |
-| 原生触发诊断 | status.native_last_results：本次服务内各范围最后的判定，不代表正文回执 |
-| 检索与提炼浏览 | search、pack、pack/verify |
+| 原生触发诊断 | status.native_last_results：本次服务内各范围最后的判定，不代表正文回执；被拦判定附 subject_revision（产生该判定时所用的批次或配对版本），只供界面判断是否已处理，不是授权或回执 |
+| 原文检索 | search |
 
-沿用当前 session cookie、Origin 和 CSRF 要求。服务端只返回安全错误码与固定提示，
+`pack`、`pack/verify` 供 CLI／MCP 使用，尚未接入面板。
+
+凭 session cookie 发出的所有非 GET／HEAD／OPTIONS 请求，都要求同源 Origin 与 `X-ACH-CSRF`，
+包括只读形式的 POST；CLI／MCP 使用 `X-ACH-Token`，不受影响；用户确认端点仍只接受面板会话。
+服务端只返回安全错误码与固定提示，
 不将异常对象、未定性客户端字段或原文拼入错误消息。动态历史与名称必须按文本呈现。
 P2 元数据响应省略工作目录和来源文件路径；显式 `read` 的原始字节保持完整，不做打码改写。
 No folder 的账号／组织临时路径不进入常规列表。

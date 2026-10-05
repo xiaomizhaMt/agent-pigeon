@@ -64,7 +64,8 @@ Claude 日志的最新观察 ID、文件内 ID 链和每条记录所属 ID 分�
 
 服务只绑定 127.0.0.1。每次启动生成新的本机访问凭据和实例标识；
 CLI 与面板先核对当前实例，不自动启动服务或重放旧消息。
-面板使用 Host／Origin 检查、HttpOnly SameSite cookie 和 CSRF 校验。
+面板使用 Host／Origin 检查、HttpOnly SameSite cookie 和 CSRF 校验：
+凭 cookie 发出的所有非 GET／HEAD／OPTIONS 请求都要求同源 Origin 与 CSRF。
 确认端点不接受仅有 CLI bearer 标记的请求。与用户共用系统账户的程序仍可能刻意模拟浏览器，
 这些措施不能作为“机械证明用户本人点击”的保证。
 
