@@ -100,3 +100,6 @@ class HookReply:
     delivery_id: str | None = None
     target_session: str | None = None
     body_receipt: bool = False
+    # Version used for this blocked decision: delivery when present, otherwise pair.
+    # This is observational UI metadata, never authority to approve or receive.
+    subject_revision: int | None = None

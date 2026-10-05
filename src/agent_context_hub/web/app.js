@@ -20,6 +20,7 @@ const state = {
   pairs: [],
   recoveries: new Map(),
   orders: new Map(),
+  recommendations: new Map(),
   differences: new Map(),
   receipts: new Map(),
   pairHistory: new Map(),
@@ -40,7 +41,8 @@ const ui = {
   busy: 0,
   fingerprint: "",
   forms: new Map(),
-  ordersDone: new Set(),
+  // pair_id -> { subject }: the hook block whose order this page saved.
+  ordersDone: new Map(),
   deferredRender: false,
 };
 
@@ -459,7 +461,9 @@ function toast(text, tone = "info", timeout = 6000) {
     h("span", { text }),
     h("button", { type: "button", "aria-label": "关闭提示", onclick: () => node.remove() }, icon("x")));
   byId("toasts").append(node);
-  if (timeout) setTimeout(() => node.remove(), tone === "error" ? timeout * 2 : timeout);
+  // Success notes clear quickly so they do not sit over the next control for long.
+  const life = tone === "error" ? timeout * 2 : tone === "ok" ? Math.min(timeout, 4000) : timeout;
+  if (timeout) setTimeout(() => node.remove(), life);
 }
 
 function locate(id) {
@@ -594,10 +598,43 @@ function reportError(error) {
 const pairById = (id) => state.pairs.find((pair) => pair.pair_id === id) || null;
 const nativeResults = () => Object.entries((state.status && state.status.native_last_results) || {});
 
-/* The order saved last and nothing changed since: the hook result predates that decision. */
-function orderResolved(pair) {
-  return !!pair.last_order && pair.revision === pair.last_order.displayed_revision + 1;
+/* The newest blocked hook result asking for an order on this pair, if any. */
+function orderBlock(pairId) {
+  let found = null;
+  for (const [, result] of nativeResults()) {
+    if (!result || result.reason !== "independent_work_on_both_sides" || result.pair_id !== pairId) continue;
+    if (!found || (result.subject_revision ?? -1) > (found.subject_revision ?? -1)) found = result;
+  }
+  return found;
 }
+
+/*
+ * A block is handled when this page saved an order for that same block, or when the pair's
+ * saved order was chosen at the block's version or later: that decision already placed the
+ * work the block was raised for. A block raised after the decision carries a newer version
+ * and stays open. Without subject_revision nothing is inferred from the server state.
+ */
+function orderHandledFor(block) {
+  if (!block || !block.pair_id) return false;
+  const subject = block.subject_revision ?? null;
+  const done = ui.ordersDone.get(block.pair_id);
+  if (done && done.subject === subject) return true;
+  const pair = pairById(block.pair_id);
+  return subject !== null && !!pair && !!pair.last_order && pair.last_order.displayed_revision >= subject;
+}
+
+const orderHandled = (pairId) => orderHandledFor(orderBlock(pairId));
+
+/* A preview read at the pair's current version that shows new work on both sides. */
+function freshOrderPreview(pairId) {
+  const pair = pairById(pairId);
+  const preview = state.orders.get(pairId);
+  return pair && preview && preview.revision === pair.revision
+    && preview.left_new.length && preview.right_new.length ? preview : null;
+}
+
+/* A current two-sided preview always needs a choice, whatever an older hook block said. */
+const orderPending = (pairId) => !!freshOrderPreview(pairId) || !orderHandled(pairId);
 
 function orderPairIds() {
   const ids = new Set();
@@ -609,8 +646,7 @@ function orderPairIds() {
   }
   return [...ids].filter((id) => {
     const pair = pairById(id);
-    return pair && pair.state === "active" && !pair.issue
-      && (ui.ordersDone.has(id) || state.orders.has(id) || !orderResolved(pair));
+    return pair && pair.state === "active" && !pair.issue;
   });
 }
 
@@ -624,7 +660,7 @@ function inboxModel() {
   const count = pairing.length
     + batches.filter((d) => ACTIONABLE_BATCH.has(d.status)).length
     + paused.length + issues.length
-    + orders.filter((id) => !ui.ordersDone.has(id)).length
+    + orders.filter(orderPending).length
     + diagnostics.length;
   return { pairing, batches, paused, issues, orders, diagnostics, count };
 }
@@ -677,15 +713,20 @@ const VIEWS = {
 function renderView() {
   ui.deferredRender = false;
   byId("view").replaceChildren((VIEWS[ui.route] || viewInbox)());
-  updateCountdowns();
+  updateCountdowns(false);
 }
 
-function updateCountdowns() {
+/* Ticks every second. A preview that just expired re-renders, so its old choices disappear. */
+function updateCountdowns(rerender = true) {
+  let expired = false;
   for (const node of document.querySelectorAll("[data-expires]")) {
     const expires = Number(node.dataset.expires);
+    const over = expires <= Date.now() / 1000;
     node.textContent = countdown(expires);
-    node.classList.toggle("danger", expires <= Date.now() / 1000);
+    node.classList.toggle("danger", over);
+    expired = expired || over;
   }
+  if (rerender && expired && CORE_VIEWS.has(ui.route) && !ui.busy && !editing()) renderView();
 }
 
 /* ---------- Inbox ---------- */
@@ -734,7 +775,7 @@ function handledNote(result) {
     ? (state.syncRequests.capacity || []).find((d) => d.delivery_id === result.delivery_id) : null;
   if (result.reason === "pairing_pending" && pair && pair.state !== "proposed") return "已处理，回到原会话重新提交即可。";
   if (result.reason === "runtime_identity_changed" && pair && !pair.issue) return "已处理，回到原会话重新提交即可。";
-  if (result.reason === "independent_work_on_both_sides" && (ui.ordersDone.has(result.pair_id) || (pair && orderResolved(pair)))) {
+  if (result.reason === "independent_work_on_both_sides" && orderHandledFor(result)) {
     return "已选择顺序，回到原会话重新提交即可。";
   }
   if (delivery && (delivery.status === "confirmed" || delivery.status === "superseded")) {
@@ -774,29 +815,44 @@ function displayDirectory(project) {
   return project ? project.display_directory || project.directory : null;
 }
 
-function memberPanel(pair, side, { ranges = false } = {}) {
+/*
+ * Names come first; native IDs and capture details sit in a fold. "本机已保存" is the Hub's
+ * own snapshot of the log, never the peer's reception or a client-side archive.
+ */
+function memberPanel(pair, side, { ranges = false, hint = null } = {}) {
   const member = pair.members[side];
   const project = member.client_project;
   const directory = project && project.kind === "project" ? displayDirectory(project) : null;
+  const saved = `${number(member.baseline_parts)} 个普通片段`
+    + (hint && hint.last_record_at ? ` · 最后一条 ${isoTime(hint.last_record_at)}` : "");
   return h("section", { class: "member", "aria-label": `${endpointName(member.identity.endpoint)} 会话` },
     h("div", { class: "member-head" }, endpointChip(member.identity.endpoint), h("span", { class: "muted small", text: side === "left" ? "左侧" : "右侧" })),
     h("dl", { class: "facts compact" },
-      fact("会话", idTag(member.identity.session_id)),
+      fact("名称", `「${pair.title}」`),
       fact("项目", membershipText(project)),
       directory ? fact("目录", h("span", { class: "path", text: directory })) : null,
-      fact("已归档", `${number(member.baseline_parts)} 个普通片段（截至 ${bytes(member.baseline_end)}）`),
-      member.branch && member.branch !== "main" ? fact("分支", member.branch) : null,
-      ranges ? fact("已确认接收", `${number(member.confirmed_through)} / ${number(pair.logical_parts)} 个逻辑片段`) : null,
+      fact("本机已保存", saved),
+      ranges ? fact("已具备", `${number(member.confirmed_through)} / ${number(pair.logical_parts)} 个逻辑片段`) : null,
       ranges && member.carried_history_parts
         ? fact("迁移沿用", `${number(member.carried_history_parts)} 项；逻辑进度至 ${number(member.continuation_through)}（不是新回执）`)
         : null),
     project && project.kind === "project" && /^claude-folder\//.test(project.evidence || "")
       ? h("p", { class: "hint", text: "Claude 的项目名取自所选文件夹名。" }) : null,
-    project && project.kind === "unknown" && project.issue ? h("p", { class: "hint", text: codeText(project.issue) }) : null);
+    project && project.kind === "unknown" && project.issue ? h("p", { class: "hint", text: codeText(project.issue) }) : null,
+    h("details", { class: "member-more" }, h("summary", { text: "详情" }),
+      h("dl", { class: "facts compact" },
+        fact("会话 ID", idTag(member.identity.session_id)),
+        member.branch && member.branch !== "main" ? fact("分支", member.branch) : null,
+        fact("采集边界", bytes(member.baseline_end))),
+      h("p", { class: "hint", text: "“本机已保存”是本工具在本机保存的日志快照，用于浏览和同步；不表示对方已收到，也不会移动或改动原客户端里的对话。" }),
+      ranges ? h("p", { class: "hint", text: "“已具备”包含这一端原有的内容和经原生读取回执核验送达的内容，不是本次收到了几段；具体回执见各批次。" }) : null));
 }
 
-function membersGrid(pair, options) {
-  return h("div", { class: "members" }, memberPanel(pair, "left", options), memberPanel(pair, "right", options));
+function membersGrid(pair, options = {}) {
+  const hints = options.hints || {};
+  return h("div", { class: "members" },
+    memberPanel(pair, "left", { ...options, hint: hints.left }),
+    memberPanel(pair, "right", { ...options, hint: hints.right }));
 }
 
 function scopeText(pair) {
@@ -807,22 +863,95 @@ function scopeText(pair) {
   return null;
 }
 
+/*
+ * First-pair suggestion, cached per pair+revision so polling never re-parses the archive.
+ * It only fills the default choice; the decision still posts an explicit choice.
+ */
+function recommendationFor(pair) {
+  const key = `${pair.pair_id}:${pair.revision}`;
+  let entry = state.recommendations.get(key);
+  if (!entry) {
+    entry = { status: "loading" };
+    state.recommendations.set(key, entry);
+    api(`/v1/sync/pairs/${enc(pair.pair_id)}/recommendation?revision=${pair.revision}`)
+      .then((data) => {
+        entry.status = "ready";
+        entry.data = data;
+      })
+      .catch((error) => {
+        entry.status = "error";
+        entry.error = error;
+      })
+      .finally(() => {
+        if (ui.route !== "inbox") return;
+        if (ui.busy || editing()) ui.deferredRender = true;
+        else renderView();
+      });
+  }
+  return entry;
+}
+
+const ADVICE_REASON = {
+  // User decision (2026-10-05): with history on both sides nothing is preselected.
+  both_histories_present: "两端都已有对话内容，系统不替你预选。可以参考两端最后一条记录的时间，自己选择补齐方向，或从现在开始。",
+  history_unresolved: "有一端的历史含有尚未解析的部分，暂不给出建议。",
+  project_unavailable: "项目归属未知或不匹配，暂不给出建议。",
+};
+
+function choiceTitle(choice, L, R) {
+  return { full_to_left: `补齐到 ${L}`, full_to_right: `补齐到 ${R}`, from_boundaries: "从现在开始" }[choice] || choice;
+}
+
+function adviceText(data, L, R) {
+  return {
+    left_history_empty: `${L} 会话还没有普通内容，建议把 ${R} 的历史补齐到 ${L}。`,
+    right_history_empty: `${R} 会话还没有普通内容，建议把 ${L} 的历史补齐到 ${R}。`,
+    both_histories_empty: "两端都还没有普通内容，建议从现在开始同步。",
+  }[data.reason] || "";
+}
+
+function adviceBox(advice, L, R) {
+  if (advice.status === "loading") return h("p", { class: "hint", text: "正在读取系统建议…" });
+  if (advice.status === "error") {
+    return callout("warn", "读不到系统建议", `${explain(advice.error)} 可以在下方自己选择同步范围。`);
+  }
+  const data = advice.data;
+  if (!data.suggested_choice) {
+    if (data.reason === "both_histories_present") {
+      return callout("info", "两端都有内容，请自己选择", ADVICE_REASON.both_histories_present);
+    }
+    return callout("info", "系统没有给出建议", `${ADVICE_REASON[data.reason] || codeText(data.reason)} 请在下方选择同步范围。`);
+  }
+  return h("div", { class: "advice" },
+    h("div", { class: "advice-head" }, h("span", { class: "kind", text: "系统建议" }),
+      h("strong", { text: choiceTitle(data.suggested_choice, L, R) })),
+    h("p", { text: adviceText(data, L, R) }),
+    h("p", { class: "hint", text: "直接确认即按此建议，也可以在下方改选。两端最后一条记录的时间仅供参考，不参与建议，也不作同步边界。" }));
+}
+
 function pairingCard(pair) {
   const key = `pair:${pair.pair_id}:${pair.revision}`;
-  const form = formFor(key, { choice: null, acknowledged: false });
+  const form = formFor(key, { choice: null, acknowledged: false, manualOpen: null });
   const left = pair.members.left;
   const right = pair.members.right;
   const L = endpointName(left.identity.endpoint);
   const R = endpointName(right.identity.endpoint);
   const differ = pair.warnings.includes("project_directories_differ");
   const available = pair.project_confirmation_available;
+  const advice = available ? recommendationFor(pair) : null;
+  const suggested = advice && advice.status === "ready" ? advice.data.suggested_choice : null;
+  const hints = advice && advice.status === "ready" ? { left: advice.data.left, right: advice.data.right } : {};
   const card = h("article", { class: "card", id: `pair-${pair.pair_id}` },
     cardHead("配对请求", pair.title, badge("待你决定", "warn"), scopeText(pair)),
     h("p", { class: "lead", text: `${L} 和 ${R} 中有同名会话。确认后按所选范围同步；明确选择“不配对”后，不再为这一对会话提示。` }),
-    membersGrid(pair));
+    membersGrid(pair, { hints }));
   const submit = button("确认配对", { tone: "primary", iconName: "check" });
+  const effective = () => form.choice || suggested;
+  const summary = h("p", { class: "hint" });
   const update = () => {
-    submit.disabled = !available || !form.choice || (differ && !form.acknowledged);
+    const choice = effective();
+    submit.disabled = !available || !choice || (differ && !form.acknowledged);
+    summary.textContent = available && choice ? `确认后按「${choiceTitle(choice, L, R)}」建立配对。` : "";
   };
   if (pair.issue) card.append(callout("danger", codeTitle(pair.issue), pair.issue_message || codeText(pair.issue)));
   if (!available) {
@@ -845,17 +974,28 @@ function pairingCard(pair) {
       update();
     })));
   }
-  card.append(choiceGroup("选择同步范围", key, [
-    ["full_to_left", `补齐到 ${L}`, `${L} 会话接收 ${R} 会话的完整历史（已归档 ${number(right.baseline_parts)} 个普通片段）。${L} 已有的内容保留。`],
-    ["full_to_right", `补齐到 ${R}`, `${R} 会话接收 ${L} 会话的完整历史（已归档 ${number(left.baseline_parts)} 个普通片段）。${R} 已有的内容保留。`],
-    ["from_boundaries", "从现在开始", "两端都只同步此后的新内容。已有历史各自保留，不会标记为对方已收到。"],
-  ], form.choice, (value) => {
+  if (advice) card.append(adviceBox(advice, L, R));
+  const tag = (choice) => (choice === suggested ? "（系统建议）" : "");
+  const choices = choiceGroup("选择同步范围", key, [
+    ["full_to_left", `补齐到 ${L}${tag("full_to_left")}`, `${L} 会话接收 ${R} 会话的完整历史（本机已保存 ${number(right.baseline_parts)} 个普通片段）。${L} 已有的内容保留。`],
+    ["full_to_right", `补齐到 ${R}${tag("full_to_right")}`, `${R} 会话接收 ${L} 会话的完整历史（本机已保存 ${number(left.baseline_parts)} 个普通片段）。${R} 已有的内容保留。`],
+    ["from_boundaries", `从现在开始${tag("from_boundaries")}`, "两端都只同步此后的新内容。已有历史各自保留，不会标记为对方已收到。"],
+  ], effective(), (value) => {
     form.choice = value;
     update();
-  }, !available));
+  }, !available);
+  // Open by itself when there is nothing to follow; a suggestion keeps manual choice one click away.
+  const settled = advice && advice.status !== "loading";
+  const open = form.manualOpen ?? (available && settled && !suggested);
+  const fold = h("details", { class: "fold", open },
+    h("summary", { text: "修改同步范围（首次配对可以自己选择）" }), h("div", { class: "fold-body" }, choices));
+  fold.addEventListener("toggle", () => {
+    form.manualOpen = fold.open;
+  });
+  card.append(fold);
   submit.addEventListener("click", () => act(card, () => api(`/v1/sync/pairs/${enc(pair.pair_id)}/decision`, {
     method: "POST",
-    body: { revision: pair.revision, choice: form.choice, directory_difference_acknowledged: differ && form.acknowledged },
+    body: { revision: pair.revision, choice: effective(), directory_difference_acknowledged: differ && form.acknowledged },
   }), { success: "配对已确认。回到原会话重新提交即可继续；面板不会替你提交消息。" }));
   const actions = h("div", { class: "actions" }, submit);
   actions.append(button("不配对", {
@@ -865,7 +1005,7 @@ function pairingCard(pair) {
       }), { success: "已记录“不配对”。不会再为这一对会话提示。" })),
   }));
   update();
-  card.append(actions,
+  card.append(actions, summary,
     h("p", { class: "hint", text: "关闭页面或暂不选择，请求仍然保留；下次在原会话提交时会再次提示。" }),
     metaLine([["配对", pair.pair_id], ["版本", pair.revision]]));
   return card;
@@ -884,7 +1024,7 @@ function batchCard(delivery) {
       fact("接收会话", [endpointChip(delivery.target.endpoint), " ", idTag(delivery.target.session_id)]),
       fact("正文", `${bytes(delivery.body.size)} · ${number(delivery.chunk_count)} 个分块`),
       fact("已核验接收", `${bytes(receivedBytes(delivery.received))} / ${bytes(delivery.body.size)}`),
-      delivery.exclusion_count ? fact("不回流", `${number(delivery.exclusion_count)} 项（本工具的控制记录或已核验的读取副本）`) : null,
+      delivery.exclusion_count ? fact("未随批次发送", `${number(delivery.exclusion_count)} 项（例如本工具的控制记录、已核验的读取副本、配置或思考内容、确认范围以外的记录）`) : null,
       fact("剩余容量", delivery.capacity === "unknown" ? "无法可靠估计" : delivery.capacity)));
   (delivery.warnings || []).forEach((code, index) => {
     const title = codeTitle(code);
@@ -1152,14 +1292,20 @@ function orderCard(pairId) {
   const L = endpointName(pair.members.left.identity.endpoint);
   const R = endpointName(pair.members.right.identity.endpoint);
   const card = h("article", { class: "card", id: `order-${pairId}` });
-  if (ui.ordersDone.has(pairId)) {
+  const block = orderBlock(pairId);
+  if (!orderPending(pairId)) {
     card.append(cardHead("接续顺序", pair.title, badge("已选择", "ok")),
       h("p", { text: "顺序已保存。回到原会话重新提交即可继续；面板不会替你提交消息。" }));
     return card;
   }
   card.append(cardHead("接续顺序", pair.title, badge("待你决定", "warn"), scopeText(pair)),
     h("p", { class: "lead", text: "两端在上次同步后都有新工作，需要决定两边新增内容进入共享时间线的先后顺序。这只决定顺序：不生成回执，也不替你提交消息。" }));
-  const preview = state.orders.get(pairId);
+  let preview = state.orders.get(pairId);
+  // A preview frozen at an older pair version can no longer be decided; read it again.
+  if (preview && preview.revision !== pair.revision) {
+    state.orders.delete(pairId);
+    preview = undefined;
+  }
   if (!preview) {
     card.append(h("div", { class: "actions" }, button("读取两端新增", {
       tone: "primary",
@@ -1190,7 +1336,7 @@ function orderCard(pairId) {
       body: { revision: preview.revision, left_snapshot: preview.left_snapshot, right_snapshot: preview.right_snapshot, choice: form.choice },
     });
     state.orders.delete(pairId);
-    ui.ordersDone.add(pairId);
+    ui.ordersDone.set(pairId, { subject: block ? (block.subject_revision ?? null) : null });
   }, { success: "顺序已保存。回到原会话重新提交即可继续。" }));
   card.append(h("div", { class: "actions" }, submit, button("重新读取", {
     onClick: () => {
@@ -1283,7 +1429,7 @@ function pairOverview(pair) {
   }
   card.append(membersGrid(pair, { ranges: pair.state === "active" }));
   if (pair.state === "active") {
-    card.append(h("p", { class: "hint", text: `共享时间线共 ${number(pair.logical_parts)} 个逻辑片段。“已确认接收”只计目标会话日志中的原生读取回执；当前窗口内容未知。` }));
+    card.append(h("p", { class: "hint", text: `共享时间线共 ${number(pair.logical_parts)} 个逻辑片段。“已具备”包含该端原有的内容和经原生读取回执核验送达的内容，不是本次收到了几段；回执见各批次。当前窗口内容未知。` }));
   }
   const open = (state.syncRequests.capacity || []).filter((d) => d.pair_id === pair.pair_id && d.status !== "confirmed" && d.status !== "superseded");
   if (open.length) {
@@ -1304,7 +1450,7 @@ function pairOverview(pair) {
 }
 
 function orderCheck(pair) {
-  const preview = state.orders.get(pair.pair_id);
+  const preview = freshOrderPreview(pair.pair_id);
   const host = h("div", { class: "actions" });
   host.append(button("检查两端新增", {
     size: "small",
@@ -1312,7 +1458,6 @@ function orderCheck(pair) {
       const result = await api(`/v1/sync/pairs/${enc(pair.pair_id)}/order-preview`, { method: "POST" });
       if (result.left_new.length && result.right_new.length) {
         state.orders.set(pair.pair_id, result);
-        ui.ordersDone.delete(pair.pair_id);
         toast("两端都有新增内容，请到待处理中选择顺序。", "info");
       } else {
         state.orders.delete(pair.pair_id);
@@ -1556,7 +1701,7 @@ function discoverySection() {
         onClick: () => act(row, async () => {
           await api("/v1/archive/select-key", { method: "POST", body: { source_key: session.source_key } });
           await loadSelected();
-        }, { success: "已归档。服务存续期间会持续采集该来源。" }),
+        }, { success: "已保存到本机。服务运行期间会持续采集这个来源；原客户端里的对话不受影响。" }),
       })));
       return row;
     })));
@@ -1707,7 +1852,7 @@ function viewArchive() {
 }
 
 function archiveIndex() {
-  const page = h("div", { class: "page" }, pageHead("原文", "选择一个已归档来源的最新快照查看原始记录、检索原文或核对缺口。"));
+  const page = h("div", { class: "page" }, pageHead("原文", "选择一个本机已保存来源的最新快照，查看原始记录、检索原文或核对缺口。"));
   const banner = connectionBanner();
   if (banner) page.append(banner);
   if (state.selected === null) {
@@ -1835,9 +1980,12 @@ function archiveRecords() {
 }
 
 function highlighted(hit) {
-  const start = Math.max(0, hit.character_start - hit.excerpt_start);
-  const end = Math.min(hit.excerpt.length, Math.max(start, hit.character_end - hit.excerpt_start));
-  return h("p", null, hit.excerpt.slice(0, start), h("mark", { text: hit.excerpt.slice(start, end) }), hit.excerpt.slice(end));
+  // The service counts Unicode code points; JavaScript strings index UTF-16 units.
+  const chars = Array.from(hit.excerpt);
+  const start = Math.min(chars.length, Math.max(0, hit.character_start - hit.excerpt_start));
+  const end = Math.min(chars.length, Math.max(start, hit.character_end - hit.excerpt_start));
+  return h("p", null, chars.slice(0, start).join(""),
+    h("mark", { text: chars.slice(start, end).join("") }), chars.slice(end).join(""));
 }
 
 async function runSearch(more) {

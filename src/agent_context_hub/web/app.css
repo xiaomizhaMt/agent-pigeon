@@ -220,6 +220,11 @@ main:focus { outline: none; }
 .members { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .member { display: grid; gap: 8px; align-content: start; min-width: 0; padding: 12px 14px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--border); }
 .member-head { display: flex; align-items: center; gap: 8px; }
+.member-more summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+.member-more[open] { display: grid; gap: 6px; }
+.advice { display: grid; gap: 4px; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--accent); background: var(--accent-weak); }
+.advice-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.advice-head strong { color: var(--accent); font-size: 15px; font-weight: 650; }
 
 /* Callouts */
 .callout {

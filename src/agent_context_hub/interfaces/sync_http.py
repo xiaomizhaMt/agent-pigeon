@@ -6,7 +6,9 @@ from uuid import UUID
 from fastapi import FastAPI, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent_context_hub.adapters.timestamps import utc_timestamp
 from agent_context_hub.application.controls import ControlService
+from agent_context_hub.application.pairing import recommend_pair
 from agent_context_hub.application.sync import SyncService
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.projects import matching_projects
@@ -191,6 +193,13 @@ def sync_routes(
     panel: Callable[[Request], None],
     controls: ControlService | None = None,
 ) -> None:
+    @app.get("/v1/sync/pairs/{pair_id}/recommendation")
+    async def recommendation(pair_id: UUID, revision: int, request: Request) -> dict[str, object]:
+        authorize(request)
+        return asdict(
+            await recommend_pair(sync, str(pair_id), revision, normalize_timestamp=utc_timestamp)
+        )
+
     @app.post("/v1/sync/pairs/{pair_id}/order-preview")
     async def order_preview(pair_id: UUID, request: Request) -> dict[str, object]:
         authorize(request)

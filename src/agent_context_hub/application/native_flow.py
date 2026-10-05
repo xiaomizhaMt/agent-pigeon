@@ -59,7 +59,14 @@ class NativeFlow:
             self._opened[key] = self._event_id
         if opened:
             self._panel_opened_at = now
-        return HookReply(False, reason, opened, pair_id, delivery_id)
+        return HookReply(
+            False,
+            reason,
+            opened,
+            pair_id,
+            delivery_id,
+            subject_revision=revision if subject and revision > 0 else None,
+        )
 
     async def _members(self) -> tuple[InventoryMember, ...]:
         if any(not scope.identities for scope in self.native.scopes):

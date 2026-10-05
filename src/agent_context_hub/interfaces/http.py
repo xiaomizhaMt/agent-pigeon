@@ -178,6 +178,11 @@ def create_app(
             media_type="text/css",
         )
 
+    @app.get("/favicon.ico")
+    async def favicon() -> Response:
+        # Browsers request this even when the static panel has no external icon.
+        return Response(status_code=204)
+
     @app.get("/health")
     async def health() -> dict[str, object]:
         return {"status": "ready", "instance_id": instance_id}
