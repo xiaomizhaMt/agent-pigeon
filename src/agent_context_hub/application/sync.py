@@ -1,6 +1,7 @@
 """Explicit pairing, immutable delivery, native evidence reconciliation and recovery."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, replace
 
 from agent_context_hub.domain.archive import RecordInfo, SnapshotManifest
@@ -75,6 +76,7 @@ class SyncService:
         self.recoveries = recoveries
         self.read_copies = read_copies
         self._lock = asyncio.Lock()
+        self.binding_check: Callable[[Pair], Awaitable[None]] | None = None
 
     async def _authorize(
         self, pair: Pair, purpose: str, side: str | None = None
@@ -382,6 +384,15 @@ class SyncService:
     ) -> Pair:
         async with self._lock:
             pair = await self.catalog.pair(pair_id)
+            if (
+                self.binding_check is not None
+                and pair.state == "proposed"
+                and pair.revision == revision
+                and choice in ("full_to_left", "full_to_right", "from_boundaries")
+            ):
+                # This read also publishes a conservative inventory index. Keep it
+                # under the sync lock but outside hub.change's publication lock.
+                await self.binding_check(pair)
 
             async def write() -> Pair:
                 if pair.state != "proposed":

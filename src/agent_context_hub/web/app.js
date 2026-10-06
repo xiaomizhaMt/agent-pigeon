@@ -29,6 +29,7 @@ const state = {
   candidates: null,
   discovery: null,
   inventory: null,
+  diagnoses: null,
   archive: null,
 };
 
@@ -69,6 +70,12 @@ function add(node, children) {
     node.append(child instanceof Node ? child : document.createTextNode(String(child)));
   }
   return node;
+}
+
+/* replaceChildren with the same filtering as h(): native DOM calls turn null into "null". */
+function setChildren(node, ...children) {
+  node.replaceChildren();
+  return add(node, children);
 }
 
 function icon(name) {
@@ -150,7 +157,23 @@ const CODE_TEXT = {
   insufficient_evidence: "证据不足，无法完成核对。",
   storage_corrupt: "本地存储校验失败。请停止操作并检查备份。",
   storage_unavailable: "本地存储暂时不可用。",
-  index_unavailable: "客户端清单不完整或已过期，无法证明无关。可以在“来源”页核查清单。",
+  index_unavailable: "清单或门控索引暂不可用，无法证明无关。稍后在原会话再提交即可重新核查。",
+  candidate_unverified: "可能相关的同名候选或本端歧义项尚不能核验；请查看本次清单诊断。",
+  codex_inventory_unavailable: "所需的 Codex 会话范围没有完整读出，暂不能排除同名候选。",
+  claude_inventory_unavailable: "所需的 Claude 会话范围没有完整读出，暂不能排除同名候选。",
+  inventory_timeout: "本次清单读取已超出时间预算，结果保持未知；请稍后重新核查。",
+  title_unknown: "当前会话名称无法核验；读取失败不等于未命名。",
+  index_scope_changed: "门控索引对应的启用范围已变化，需要本次服务重新核验。",
+  inventory_record_unavailable: "这条会话记录读不出。",
+  inventory_identity_unknown: "有会话的身份读不出，或身份元数据互相矛盾。",
+  inventory_record_missing: "配置的会话身份在清单里找不到记录。",
+  inventory_membership_unknown: "有会话的项目归属读不出。",
+  inventory_title_unknown: "有会话的名称读不出。",
+  inventory_changed_during_read: "读取期间文件有变化。",
+  inventory_incomplete: "清单没有读全。",
+  inventory_not_configured: "没有配置客户端元数据，不能读取清单。",
+  identity_metadata_conflict: "身份元数据互相矛盾。",
+  inventory_record_changed: "读取期间这条记录发生了变化。",
   source_unstable: "来源文件正在变化，请稍后重试。",
   ambiguous_branch: "分支不唯一，无法自动选择。",
   path_unavailable: "路径不可用。",
@@ -192,8 +215,13 @@ const REASONS = {
   peer_delivery_pending: ["对端批次未完成", "另一端有未完成的接收批次，需要先在那一端完成读取和核验；暂停批次不会解除这项拦截。"],
   runtime_identity_changed: ["日志实例已变化", "同步已暂停，需要在面板处理迁移。"],
   independent_work_on_both_sides: ["两端都有新工作", "需要选择两端新增内容的先后顺序。"],
-  title_unknown: ["读不到会话名称", "无法判断是否有同名候选，因此先拦下。名称写入后再提交即可。"],
-  index_unavailable: ["客户端清单不完整", "无法证明这个会话与现有配对无关。可在“来源”页核查清单。"],
+  title_unknown: ["读不到会话名称", "读取失败不等于未命名，无法判断是否有同名候选，因此先拦下。"],
+  index_unavailable: ["清单结果不可用", "本次清单或门控索引不可用，暂不能证明无关；稍后在原会话再提交即可重新核查。"],
+  candidate_unverified: ["同名候选无法核验", "有可能与这个会话同名的会话读不出名称、项目或身份，暂不能排除。查看诊断可知是哪几个会话。"],
+  codex_inventory_unavailable: ["Codex 会话没有读全", "所需的 Codex 会话范围没有完整读出，暂不能排除同名候选。"],
+  claude_inventory_unavailable: ["Claude 会话没有读全", "所需的 Claude 会话范围没有完整读出，暂不能排除同名候选。"],
+  inventory_timeout: ["清单读取超时", "本次读取超出时间预算，结果保持未知；稍后在原会话再提交即可重新核查。"],
+  index_scope_changed: ["启用范围已变化", "离线索引对应的启用范围与当前配置不同，需要服务重新核验。"],
 };
 
 const DELIVERY_STATUS = {
@@ -801,7 +829,12 @@ function blockedSummary() {
         h("div", { class: "reason-line" }, h("strong", { text: title }), h("span", { class: "chip", text: `入口 ${scope}` }),
           handled ? badge("已处理", "ok") : null),
         h("span", { class: "muted", text: handled || detail }),
-        target && !handled ? button("定位", { size: "small", iconName: "target", onClick: () => locate(target) }) : null);
+        (target && !handled) || result.inventory_check_id
+          ? h("div", { class: "reason-actions" },
+            target && !handled ? button("定位", { size: "small", iconName: "target", onClick: () => locate(target) }) : null,
+            result.inventory_check_id
+              ? button("查看诊断", { size: "small", onClick: () => showDiagnosis(result.inventory_check_id) }) : null)
+          : null);
     })));
 }
 
@@ -1072,7 +1105,7 @@ function receiptsFold(delivery) {
       body.replaceChildren(h("p", { class: "muted", text: "还没有原生读取证据。只有目标会话自身日志中精确的原生读取才计为接收。" }));
       return;
     }
-    body.replaceChildren(h("div", { class: "table-wrap" }, h("table", null,
+    setChildren(body, h("div", { class: "table-wrap" }, h("table", null,
       h("thead", null, h("tr", null, ["分块", "字节范围", "原生调用", "类型"].map((title) => h("th", { text: title })))),
       h("tbody", null, cached.receipts.map((receipt) => h("tr", null,
         h("td", { text: `#${receipt.chunk_index}` }),
@@ -1708,10 +1741,156 @@ function discoverySection() {
   return section;
 }
 
+const OUTCOME = {
+  unrelated: ["无关，已放行", "ok"],
+  unique: ["唯一同名候选", "info"],
+  ambiguous: ["同名候选有歧义", "warn"],
+  unverified: ["无法核验", "danger"],
+  unavailable: ["清单不可用", "danger"],
+};
+
+const PROBLEM_CODE = {
+  candidate_fields_unknown: "可能同名，但名称、项目或身份读不出",
+  duplicate_inventory_identity: "身份重复，无法判断是哪一条",
+  multiple_same_title_members: "同名同项目的会话不止一个",
+  current_identity_unknown: "当前会话的身份读不出",
+  current_project_unknown: "当前会话的项目读不出",
+  current_title_unknown: "当前会话的名称读不出",
+  current_missing_from_inventory: "清单里找不到当前会话",
+  current_inventory_conflict: "清单与当前会话的读取结果不一致",
+  codex_inventory_unavailable: "Codex 会话没有读全",
+  claude_inventory_unavailable: "Claude 会话没有读全",
+  inventory_timeout: "读取超时",
+};
+
+const FIELD_LABEL = { identity: "身份", title: "名称", project: "项目" };
+
+function titleLabel(title, titleState) {
+  if (titleState === "unnamed") return "（未命名）";
+  if (titleState === "unknown" || !title) return "（名称读不出）";
+  return `「${title}」`;
+}
+
+function projectLabel(kind, name) {
+  if (kind === "projectless") return "明确未归入项目";
+  if (kind === "project") return name || "未命名项目";
+  return "读不出";
+}
+
+function problemsTable(items) {
+  const head = h("tr", null, ["端", "名称", "项目", "标识", "读不出的字段", "原因"].map((title) => h("th", { text: title })));
+  const rows = items.map((item) => h("tr", null,
+    h("td", null, endpointChip(item.endpoint)),
+    h("td", { class: "wrap", text: titleLabel(item.title, item.title_state) }),
+    h("td", { class: "wrap", text: projectLabel(item.project_kind, item.project_name) }),
+    h("td", null, idTag((item.identity && item.identity.session_id) || item.actor_id)),
+    h("td", { text: (item.fields || []).map((field) => FIELD_LABEL[field] || field).join("、") || "—" }),
+    h("td", { class: "wrap", text: PROBLEM_CODE[item.code] || codeText(item.code) })));
+  return h("div", { class: "table-wrap" }, h("table", null, h("thead", null, head), h("tbody", null, rows)));
+}
+
+function diagnosisView(data) {
+  const [label, tone] = OUTCOME[data.outcome] || [data.outcome, "plain"];
+  const current = data.current;
+  const nodes = [
+    h("div", { class: "actions" }, badge(label, tone), h("span", { class: "hint", text: reasonInfo(data.reason)[1] })),
+    h("dl", { class: "facts" },
+      fact("当前会话", [endpointChip(current.endpoint), " ", titleLabel(current.title, current.title_state)]),
+      fact("项目", projectLabel(current.project_kind, current.project_name)),
+      fact("相关会话", data.relevant_complete ? "都能核验" : "有读不出的项"),
+      fact("整份清单", data.complete ? "完整" : "有读不出的项（不一定影响这个会话）"),
+      fact("读取时间", when(data.observed_at)),
+      data.pair_id ? fact("配对", idTag(data.pair_id)) : null),
+  ];
+  if (data.items && data.items.length) nodes.push(problemsTable(data.items));
+  if (data.problems_truncated) {
+    nodes.push(h("p", { class: "hint", text: `共 ${number(data.problem_count)} 项，只保留并列出前 ${number(data.retained_problem_count)} 项。` }));
+  }
+  nodes.push(h("p", { class: "hint", text: "诊断只在本次服务运行期间保留最近的有限记录，服务重启后清空；不含工作目录、来源路径、正文或原始错误。" }));
+  return nodes;
+}
+
+async function showDiagnosis(diagnosisId) {
+  const dialog = byId("dialog");
+  const body = byId("dialog-body");
+  byId("dialog-title").textContent = "清单诊断";
+  body.replaceChildren(h("p", { class: "muted", text: "正在读取…" }));
+  if (!dialog.open) dialog.showModal();
+  try {
+    body.replaceChildren(...diagnosisView(await api(`/v1/inventory/diagnostics/${enc(diagnosisId)}?start=0&limit=100`)));
+  } catch (error) {
+    body.replaceChildren(callout("warn", "读取未完成", error.code === "not_found"
+      ? "这份诊断已不在保留范围内：服务只保留最近的有限诊断，重启后清空。重新在原会话提交一次即可生成新的诊断。"
+      : explain(error)));
+  }
+}
+
+function coverageText(item) {
+  if (item.complete && !(item.issues || []).length) {
+    return item.identities && item.identities.length ? `已读取配置的 ${item.identities.length} 个身份（不代表整个客户端）` : "已读全";
+  }
+  return `没有读全：${(item.issues || []).map((code) => PROBLEM_CODE[code] || codeText(code)).join("；") || "原因未知"}`;
+}
+
+function diagnosesFold() {
+  const form = formFor("diagnoses", { open: false });
+  const body = h("div", { class: "fold-body" });
+  const fold = h("details", { class: "fold", open: form.open }, h("summary", { text: "最近的入口诊断" }), body);
+  const fill = () => {
+    const cached = state.diagnoses;
+    if (!cached) {
+      body.replaceChildren(h("p", { class: "muted", text: "正在读取…" }));
+      return;
+    }
+    if (cached.error) {
+      body.replaceChildren(h("p", { class: "muted", text: explain(cached.error) }));
+      return;
+    }
+    if (!cached.items.length) {
+      body.replaceChildren(h("p", { class: "muted", text: "本次服务运行期间还没有入口诊断。" }));
+      return;
+    }
+    const head = h("tr", null, ["时间", "入口", "当前会话", "判定", "问题项", ""].map((title) => h("th", { text: title })));
+    const rows = cached.items.map((item) => {
+      const [label, tone] = OUTCOME[item.outcome] || [item.outcome, "plain"];
+      return h("tr", null,
+        h("td", { text: when(item.observed_at) }),
+        h("td", { class: "wrap" }, h("code", { text: item.scope_id })),
+        h("td", { class: "wrap" }, endpointChip(item.current.endpoint), " ", titleLabel(item.current.title, item.current.title_state)),
+        h("td", null, badge(label, tone)),
+        h("td", { text: number(item.problem_count) }),
+        h("td", null, button("查看", { size: "small", onClick: () => showDiagnosis(item.diagnosis_id) })));
+    });
+    setChildren(body, h("div", { class: "table-wrap" }, h("table", null, h("thead", null, head), h("tbody", null, rows))),
+      cached.total > cached.items.length ? h("p", { class: "hint", text: `共 ${number(cached.total)} 份，显示最新的 ${cached.items.length} 份。` }) : null);
+  };
+  const load = async () => {
+    try {
+      state.diagnoses = await api("/v1/inventory/diagnostics?start=0&limit=20");
+    } catch (error) {
+      state.diagnoses = { error };
+    }
+    if (fold.isConnected) fill();
+  };
+  fold.addEventListener("toggle", () => {
+    if (fold.open === form.open) return;
+    form.open = fold.open;
+    if (fold.open) {
+      fill();
+      load();
+    }
+  });
+  if (form.open) {
+    fill();
+    load();
+  }
+  return fold;
+}
+
 function inventorySection() {
   const data = state.inventory;
   const section = h("section", { class: "section" },
-    sectionHead("客户端清单", "核查两端本机会话元数据是否完整。清单不完整时，不能把遗漏的会话推断为无关。", button("核查清单", {
+    sectionHead("客户端清单", "只读两端本机会话元数据。已证明无关的会话不影响提交；当前或相关会话无法核验、所需范围没有读全，或同名候选有歧义时，才会拦下，具体原因见那次的诊断。", button("核查清单", {
       size: "small", iconName: "refresh",
       onClick: async (event) => {
         event.currentTarget.disabled = true;
@@ -1723,34 +1902,41 @@ function inventorySection() {
         renderView();
       },
     })));
-  if (!data) return section;
-  if (data.error) {
-    section.append(callout("warn", "核查未完成", explain(data.error)));
-    return section;
+  if (data && data.error) section.append(callout("warn", "核查未完成", explain(data.error)));
+  if (data && !data.error) {
+    // Rows with an unverified native mapping arrive separately and carry no invented identity.
+    const all = [...(data.members || []), ...(data.unverified_members || [])];
+    const endpointOf = (member) => (member.identity ? member.identity.endpoint : member.endpoint_hint || "unknown");
+    const unreadable = (member) => !member.identity || member.identity_issue || member.fields_trusted === false
+      || member.title_state === "unknown" || member.project.kind === "unknown";
+    const perEndpoint = {};
+    for (const member of all) perEndpoint[endpointOf(member)] = (perEndpoint[endpointOf(member)] || 0) + 1;
+    section.append(data.complete
+      ? callout("ok", "清单完整", `本次读取的会话都能核验，约 ${Math.round(data.expires_in_seconds)} 秒内有效；服务心跳不会延长，重启后须重新读取。`)
+      : callout("warn", "清单不完整", "这不一定影响提交：只有与某个会话相关的会话无法核验、所需范围没有读全或存在歧义时，那个会话才会被拦下。被拦时可在“待处理”里查看那次的诊断。",
+        data.issues && data.issues.length ? h("ul", null, data.issues.map((code) => h("li", { text: PROBLEM_CODE[code] || codeText(code) }))) : null));
+    section.append(h("dl", { class: "facts" },
+      (data.coverage || []).map((item) => fact(`${endpointName(item.endpoint)} 读取范围`, coverageText(item))),
+      Object.entries(perEndpoint).map(([endpoint, count]) => fact(endpointName(endpoint), `${number(count)} 个会话`)),
+      fact("名称读不出", `${number(all.filter((m) => m.title_state === "unknown").length)} 个`),
+      fact("项目读不出", `${number(all.filter((m) => m.project.kind === "unknown").length)} 个`),
+      fact("读取时间", when(data.observed_at || data.checked_at))));
+    const problems = all.filter(unreadable);
+    if (problems.length) {
+      const rows = problems.map((member) => h("li", { class: "row" }, h("div", { class: "row-main" },
+        h("div", { class: "row-title" }, endpointChip(endpointOf(member)), h("strong", { text: titleLabel(member.title, member.title_state) })),
+        h("div", { class: "row-sub" }, "标识 ", idTag((member.identity && member.identity.session_id) || member.actor_id),
+          ` · 项目：${projectLabel(member.project.kind, member.project.name)}`,
+          member.identity_issue ? ` · ${codeText(member.identity_issue)}` : "",
+          member.project.issue ? ` · ${codeText(member.project.issue)}` : ""))));
+      section.append(h("details", { class: "fold" },
+        h("summary", { text: `读不出的会话（${problems.length}）` }),
+        h("div", { class: "fold-body" },
+          h("p", { class: "hint", text: "只有与某个会话可能同名的条目才会影响那个会话的提交；其余仅供核对。" }),
+          h("ul", { class: "rows" }, rows))));
+    }
   }
-  const unknownProject = data.members.filter((member) => member.project.kind === "unknown");
-  const unknownTitle = data.members.filter((member) => member.title_state === "unknown");
-  const perEndpoint = {};
-  for (const member of data.members) perEndpoint[member.identity.endpoint] = (perEndpoint[member.identity.endpoint] || 0) + 1;
-  section.append(data.complete && !data.issues.length
-    ? callout("ok", "清单完整", `在 ${Math.round(data.expires_in_seconds)} 秒内可用于判断“没有同名候选”；服务心跳不会延长，重启后须重新核查。`)
-    : callout("warn", "清单不完整", "启用范围内的新会话会被拦下，直到清单完整。缺字段、重复身份、未读完、测试名单、未知归属或标题都算不完整。",
-      data.issues.length ? h("ul", null, data.issues.map((code) => h("li", { text: codeText(code) }))) : null));
-  section.append(h("dl", { class: "facts" },
-    Object.entries(perEndpoint).map(([endpoint, count]) => fact(endpointName(endpoint), `${number(count)} 个会话`)),
-    fact("归属未知", `${number(unknownProject.length)} 个`),
-    fact("名称未知", `${number(unknownTitle.length)} 个`),
-    fact("核查时间", when(data.checked_at))));
-  const problems = data.members.filter((member) => member.project.kind === "unknown" || member.title_state === "unknown");
-  if (problems.length) {
-    const rows = problems.map((member) => h("li", { class: "row" }, h("div", { class: "row-main" },
-      h("div", { class: "row-title" }, endpointChip(member.identity.endpoint), h("strong", { text: member.title || "（名称未知）" })),
-      h("div", { class: "row-sub" }, "会话 ", idTag(member.identity.session_id), ` · 归属：${membershipText(member.project)}`,
-        member.project.issue ? ` · ${codeText(member.project.issue)}` : ""))));
-    section.append(h("details", { class: "fold" },
-      h("summary", { text: `需要核对的会话（${problems.length}）` }),
-      h("div", { class: "fold-body" }, h("ul", { class: "rows" }, rows))));
-  }
+  section.append(diagnosesFold());
   return section;
 }
 
@@ -2247,7 +2433,9 @@ function nativeSection() {
         h("td", { class: "wrap" },
           result.pair_id ? h("div", null, "配对 ", idTag(result.pair_id)) : null,
           result.delivery_id ? h("div", null, "批次 ", idTag(result.delivery_id)) : null,
-          result.open_panel ? h("div", { class: "hint", text: "已请求打开面板" }) : null));
+          result.open_panel ? h("div", { class: "hint", text: "已请求打开面板" }) : null,
+          result.inventory_check_id
+            ? button("查看诊断", { size: "small", onClick: () => showDiagnosis(result.inventory_check_id) }) : null));
     })))));
   return section;
 }

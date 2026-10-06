@@ -1,6 +1,12 @@
 """Safe, actionable explanations; never interpolate native record or exception text."""
 
 MESSAGES = {
+    "candidate_unverified": "可能相关的同名候选或本端歧义项尚不能核验；请查看本次清单诊断。",
+    "codex_inventory_unavailable": "所需的 Codex 会话范围没有完整读出，暂不能排除同名候选。",
+    "claude_inventory_unavailable": "所需的 Claude 会话范围没有完整读出，暂不能排除同名候选。",
+    "inventory_timeout": "本次清单读取已超出时间预算，结果保持未知；请稍后重新核查。",
+    "title_unknown": "当前会话名称无法核验；读取失败不等于未命名。",
+    "index_scope_changed": "门控索引对应的启用范围已变化，需要本次服务重新核验。",
     "unsupported_format": "客户端记录格式尚未识别。原文已保留；请查看缺口并等待适配。",
     "client_project_unknown": "项目归属证据不足或结构已变化。请重新核对客户端元数据，不接受手填。",
     "client_project_ambiguous": "有多个同名且同项目的会话，无法唯一选择；请在客户端区分名称。",

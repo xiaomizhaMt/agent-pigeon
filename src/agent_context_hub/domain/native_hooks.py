@@ -4,26 +4,9 @@ from dataclasses import dataclass
 
 from .errors import ErrorCode, HubError
 from .gating import TitleState
-from .models import NativeIdentity, ProjectKey, SourceSession
+from .inventory_types import HookScope as HookScope
+from .models import NativeIdentity, SourceSession
 from .projects import ClientProject
-
-
-@dataclass(frozen=True)
-class HookScope:
-    scope_id: str
-    endpoint: str
-    project: ProjectKey
-    identities: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        if (
-            not self.scope_id
-            or len(self.scope_id) > 128
-            or self.endpoint not in ("codex", "claude")
-            or not self.project
-            or any(not value or len(value) > 512 for value in self.identities)
-        ):
-            raise HubError(ErrorCode.INVALID_INPUT)
 
 
 @dataclass(frozen=True)
@@ -103,3 +86,4 @@ class HookReply:
     # Version used for this blocked decision: delivery when present, otherwise pair.
     # This is observational UI metadata, never authority to approve or receive.
     subject_revision: int | None = None
+    inventory_check_id: str | None = None

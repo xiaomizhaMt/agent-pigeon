@@ -138,6 +138,11 @@ def create_app(
             ErrorCode.PROJECT_CHANGED: 409,
             ErrorCode.PROJECT_DIRECTORY_CONFIRMATION: 409,
             ErrorCode.HISTORY_CONFIRMATION: 409,
+            ErrorCode.CANDIDATE_UNVERIFIED: 409,
+            ErrorCode.CODEX_INVENTORY_UNAVAILABLE: 409,
+            ErrorCode.CLAUDE_INVENTORY_UNAVAILABLE: 409,
+            ErrorCode.INVENTORY_TIMEOUT: 409,
+            ErrorCode.TITLE_UNKNOWN: 409,
             ErrorCode.INHERITANCE_UNRESOLVED: 409,
         }
         return JSONResponse(

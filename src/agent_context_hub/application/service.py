@@ -11,6 +11,7 @@ from agent_context_hub.domain.gating import (
     review_projects,
 )
 from agent_context_hub.domain.inventory import InventoryRead, inventory_projects, merge_inventory
+from agent_context_hub.domain.inventory_types import HookScope
 from agent_context_hub.domain.models import (
     NativeIdentity,
     ProjectKey,
@@ -48,6 +49,7 @@ class HubService:
         self._closing = False
         self._inventory: InventoryRead | None = None
         self._inventory_at = 0.0
+        self.native_scopes: tuple[HookScope, ...] = ()
 
     def _log(self, event: str, **identifiers: str | int) -> None:
         try:
@@ -59,6 +61,7 @@ class HubService:
     def _snapshot(self, view: StateView, pending: tuple[ProjectKey, ...] = ()) -> GateSnapshot:
         projects = review_projects(view.projects, view.requests)
         expires = self.clock.now() + self.index_ttl
+        fresh = False
         if self._inventory is not None:
             fresh = 0 <= self.clock.now() - self._inventory_at < self.index_ttl
             projects = merge_inventory(projects, inventory_projects(self._inventory), fresh)
@@ -70,14 +73,18 @@ class HubService:
             expires,
             projects,
             pending,
-            format_version=2,
+            format_version=3 if self.native_scopes else 2,
             published_at=self.clock.now(),
+            inventory=self._inventory if self._inventory is not None and fresh else None,
+            native_scopes=self.native_scopes,
         )
 
-    async def set_inventory(self, value: InventoryRead) -> None:
+    async def set_inventory(
+        self, value: InventoryRead, *, observed_at: float | None = None
+    ) -> None:
         async with self._lock:
             self._inventory = value
-            self._inventory_at = self.clock.now()
+            self._inventory_at = self.clock.now() if observed_at is None else observed_at
             await self._publish(await self.state.view())
         self._log("inventory_observed", complete=int(value.complete), members=len(value.members))
 

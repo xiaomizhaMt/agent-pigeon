@@ -1,5 +1,6 @@
 """Read client metadata without modifying clients or retaining unrelated field values."""
 
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -50,8 +51,15 @@ class LocalClientProjects:
         home = Path.home()
         roots = [home / "AppData/Roaming/Claude"]
         packages = home / "AppData/Local/Packages"
-        if packages.is_dir():
-            roots.extend(p / "LocalCache/Roaming/Claude" for p in packages.glob("Claude_*"))
+        try:
+            mode = packages.stat().st_mode
+        except FileNotFoundError:
+            return tuple(roots)
+        if not stat.S_ISDIR(mode):
+            raise ValueError("metadata_inventory_unavailable")
+        for path in packages.iterdir():
+            if path.name.startswith("Claude_") and stat.S_ISDIR(path.stat().st_mode):
+                roots.append(path / "LocalCache/Roaming/Claude")
         return tuple(roots)
 
     @staticmethod

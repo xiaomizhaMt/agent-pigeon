@@ -18,7 +18,7 @@ from agent_context_hub.adapters.sync_context import ContextCodec
 from agent_context_hub.application.archives import ArchiveService
 from agent_context_hub.application.browsing import BrowseService
 from agent_context_hub.application.controls import ControlService
-from agent_context_hub.application.inventory import InventoryService
+from agent_context_hub.application.inventory import ExplicitInventory, InventoryService
 from agent_context_hub.application.native_flow import NativeFlow
 from agent_context_hub.application.native_identity import NativeIdentityService
 from agent_context_hub.application.native_ports import CurrentClients
@@ -116,6 +116,7 @@ async def assembled(
         service = HubService(
             state, FileGateIndex(layout), SystemClock(), RandomIds(), FileDiagnostics(layout)
         )
+        service.native_scopes = settings.native_scopes
         objects = FileObjects(layout)
         local_sources = LocalSources(settings.source_roots, forbidden=layout.root)
         archives = ArchiveService(
@@ -194,13 +195,15 @@ async def assembled(
         )
         inventory = InventoryService(
             service,
-            LocalInventory(client_projects)
+            LocalInventory(client_projects, settings.native_scopes)
             if isinstance(client_projects, LocalClientProjects)
+            else ExplicitInventory(current_clients, settings.native_scopes)
+            if current_clients is not None and settings.native_scopes
             else UnavailableInventory(),
         )
         native_flow = NativeFlow(native_identity, sync, inventory) if native_identity else None
         if native_identity is not None and native_flow is not None:
-            native_identity.binding_check = native_flow.check_binding
+            sync.binding_check = native_flow.check_binding
         recovery = (
             RecoveryService(sync, native_identity, recovery_catalog, NativeInheritance())
             if native_identity
@@ -282,6 +285,7 @@ async def assembled(
                 collector.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await collector
+            await inventory.close()
             await archives.close()
             await service.close()
             # Hold the OS lock until descriptor removal and database closure finish.

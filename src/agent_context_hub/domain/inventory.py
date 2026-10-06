@@ -1,33 +1,19 @@
 """A bounded client inventory is separate from the set of selected archives."""
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 from .gating import GateProject, PeerTitles, TitleState
-from .models import NativeIdentity, ProjectKey
-from .projects import ClientProject, matching_projects
-
-
-@dataclass(frozen=True)
-class InventoryMember:
-    identity: NativeIdentity
-    title: str | None
-    title_state: TitleState
-    project: ClientProject
-
-
-@dataclass(frozen=True)
-class InventoryRead:
-    members: tuple[InventoryMember, ...]
-    complete: bool
-    issues: tuple[str, ...] = ()
-
-
-def inventory_scope(project: ClientProject) -> ProjectKey | None:
-    if project.kind == "project" and project.directory is not None:
-        return ProjectKey("client-folder:" + project.directory)
-    if project.kind == "projectless":
-        return ProjectKey("client-projectless")
-    return None
+from .inventory_types import (
+    InventoryMember as InventoryMember,
+)
+from .inventory_types import (
+    InventoryRead as InventoryRead,
+)
+from .inventory_types import (
+    inventory_scope as inventory_scope,
+)
+from .models import ProjectKey
+from .projects import matching_projects
 
 
 def inventory_projects(value: InventoryRead) -> tuple[GateProject, ...]:
@@ -35,7 +21,9 @@ def inventory_projects(value: InventoryRead) -> tuple[GateProject, ...]:
         value.complete
         and not value.issues
         and all(
-            m.project.kind != "unknown" and m.title_state != TitleState.UNKNOWN
+            m.identity is not None
+            and m.project.kind != "unknown"
+            and m.title_state != TitleState.UNKNOWN
             for m in value.members
         )
     )
@@ -45,7 +33,7 @@ def inventory_projects(value: InventoryRead) -> tuple[GateProject, ...]:
         if scope is None:
             continue
         peers = tuple(
-            PeerTitles(m.identity.endpoint, (m.title,), m.identity)
+            PeerTitles(m.endpoint, (m.title,), m.identity)
             for m in value.members
             if m.title is not None
             and m.title_state == TitleState.KNOWN

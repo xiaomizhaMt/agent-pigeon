@@ -1,5 +1,7 @@
 """Whitelist-only current-client identity lookup for a configured native hook."""
 
+import stat
+from collections.abc import Iterator
 from pathlib import Path
 from uuid import UUID
 
@@ -9,7 +11,7 @@ from agent_context_hub.domain.gating import TitleState
 from agent_context_hub.domain.models import NativeIdentity, ProjectKey, SourceSession
 from agent_context_hub.domain.native_hooks import CurrentClient, HookEvent
 
-from .client_inventory import title_value
+from .client_inventory import LocalInventory, title_value
 from .client_projects import MAX_METADATA_BYTES, LocalClientProjects
 from .runtime.files import finish_io
 from .runtime.json_fields import JsonFields
@@ -19,6 +21,31 @@ from .sources import LocalSources
 class LocalCurrentClients:
     def __init__(self, projects: LocalClientProjects, sources: LocalSources) -> None:
         self.projects, self.sources = projects, sources
+
+    @staticmethod
+    def _matching(sessions: Path, desktop_id: str) -> Iterator[Path]:
+        # Glob/is_dir can suppress access errors. A hidden matching record must
+        # not make the current desktop mapping look uniquely verified.
+        try:
+            mode = sessions.stat().st_mode
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(mode):
+            raise HubError(ErrorCode.RUNTIME_IDENTITY_UNVERIFIED)
+        for account in sessions.iterdir():
+            if not LocalInventory._directory(account):
+                continue
+            for organization in account.iterdir():
+                if not LocalInventory._directory(organization):
+                    continue
+                path = organization / (desktop_id + ".json")
+                try:
+                    mode = path.stat().st_mode
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(mode):
+                    raise HubError(ErrorCode.RUNTIME_IDENTITY_UNVERIFIED)
+                yield path
 
     def _claude(self, desktop_id: str) -> CurrentClient:
         try:
@@ -37,9 +64,7 @@ class LocalCurrentClients:
         seen: set[Path] = set()
         for root in roots:
             sessions = root / "claude-code-sessions"
-            if not sessions.is_dir():
-                continue
-            for path in sessions.glob("*/*/" + desktop_id + ".json"):
+            for path in self._matching(sessions, desktop_id):
                 resolved = path.resolve()
                 if resolved in seen:
                     continue

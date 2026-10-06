@@ -15,9 +15,21 @@ verify_pack / sync / offer_page / read_delivery / ack`。没有代替面板确�
 
 `inventory` CLI／`POST /v1/inventory/refresh` 是单独的显式元数据核查：读取 Codex 本机
 项目清单及名称索引、Claude Code 本机会话元数据，生成短期门控清单，不归档聊天或开启 hook。
-缺字段、重复身份、未读完、限定测试名单、未知归属或标题、读取期间变化均不算完整。
-未找到资料不等于没有项目。只有完整清单才允许判断“没有同名候选”；清单的有效期不能由
-服务心跳延长，重启后必须重读。它不替代当前会话的身份／名称／所选目录核验。
+
+清单内容：
+- 按端记录读取范围（`coverage`）：读全该端，或只读配置的身份。
+- 逐条记录名称、项目和身份能否核验。
+- 无法核验原生映射的记录单列在 `unverified_members`，不伪造原生 ID。
+
+读取规则：读取期间文件有变化时只补读一次，与首次读取共用约 1 秒的扫描预算；超时则保持未知。
+
+`complete` 只是整份清单的诊断，不再一票否决：
+- 已证明无关的会话不受影响，包括：名称已知且不同、明确未命名、项目已知且不匹配、不在启用范围、
+  用户已明确拒绝的具体组合。
+- 只有当前或相关会话无法核验、所需范围没有读全，或同名候选有歧义时，才阻断。
+
+另外：未找到资料不等于没有项目，读不出的名称也不等于未命名。清单的有效期不能由服务心跳延长，
+服务重启后必须重读。清单不替代当前会话的身份／名称／所选目录核验。
 
 开发配置使用选定 Python 的绝对路径；源码运行另指定 `scripts/run_hub.py`。
 安装包配置使用核心 EXE 的绝对路径；这里仅生成配置，不构建或安装 EXE。
@@ -52,12 +64,18 @@ verify_pack / sync / offer_page / read_delivery / ack`。没有代替面板确�
 `endpoint` 为 codex 或 claude；`project` 为 `client-projectless`，或
 `client-folder:` 加所选目录的绝对路径，读取时统一成 Windows 比较格式。
 `identities` 非空时只启用列出的身份：Codex 使用本机任务 ID，Claude 使用桌面任务 ID。
-空数组表示整个指定项目范围，必须先完整核查客户端元数据清单。
+空数组表示整个指定项目范围，需要读全该端的客户端元数据（见上文清单说明）。
 它不表示没有会话，也不会只凭同目录推断客户端归属。
 
 同时配置已审阅的 `source_roots` 和 `client_metadata`。元数据只用于目录、标题和身份；
 无关会话不会因此归档。只有唯一同名候选、已有配对或明确选择来源才进入归档流程。
-完整性不明、未知归属、多个同名对象或身份冲突都阻断，交给面板说明。
+以下情况阻断：
+- 与当前会话相关的会话无法核验：`candidate_unverified`；
+- 所需范围没有读全：`codex_inventory_unavailable`／`claude_inventory_unavailable`、`inventory_timeout`；
+- 多个同名对象：`client_project_ambiguous`；
+- 身份冲突。
+
+面板可查看该次诊断。首次配对确认在同一位置重新核验，不论身份证明来自 hook 还是显式采集。
 项目配置与真正加载位置需要核对；现有会话不一定会采用后来选择的文件夹。
 `client_metadata.claude_desktop_ids` 是只读取部分 Claude 桌面任务的测试名单。配置它时，
 不能再配置 `identities` 为空的原生范围（任一端），Claude 范围列出的桌面 ID 也必须都在名单内，
@@ -178,7 +196,12 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 没有构建链和外部资源，遵守服务端的 CSP。界面为横版桌面布局，窗口变窄时左侧导航收成图标栏；
 分为待处理、配对、来源、原文、服务五页。页面可见时每 5 秒刷新状态、确认请求、配对和未决批次；
 同名候选、客户端清单和会话发现只在点击时读取。每项选择都提交页面所示的版本，版本过期时提示并重新读取；
-关闭页面不写任何选择。最终界面已用合成数据通过浏览器复查，真实客户端下的使用尚未验收。
+关闭页面不写任何选择。因清单被拦的提交，可以从以下位置打开该次清单诊断：
+- “被拦下的提交”；
+- 服务页的入口判定；
+- 来源页的“最近的入口诊断”。
+
+诊断列出读不出的会话及其读不出的字段。最终界面已用合成数据通过浏览器复查，真实客户端下的使用尚未验收。
 
 界面把归档快照称为“本机已保存”：它是本工具在本机保存的日志快照，不表示对方已收到，
 也不移动或改动原客户端里的对话。配对页的“已具备”对应 confirmed_through，包含该端原有内容和
@@ -200,7 +223,8 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 | 当前服务与实际 store | `GET /v1/status`：store_id、store_directory、generation、capabilities |
 | 已选来源／补采 | `GET /v1/archive/selected`、`POST /v1/archive/refresh` |
 | 发现并选择来源 | `GET /v1/archive/sessions?roots=...`；最近一次结果的 source_key 可调用 `POST /v1/archive/select-key`，有效期最多 5 分钟 |
-| 门控清单完整性 | `POST /v1/inventory/refresh`；complete 为 false 时不得将遗漏项推断为无关 |
+| 客户端清单 | `POST /v1/inventory/refresh`：coverage、unverified_members、inventory_version、observed_at／expires_at；complete 为 false 不等于当前会话被拦 |
+| 清单诊断 | `GET /v1/inventory/diagnostics`、`GET /v1/inventory/diagnostics/<id>`：本次服务内最近的有限诊断（最多 64 份，每份最多 100 个问题项，超出时注明截断）；不含工作目录、来源路径、正文或原始错误 |
 | 原文目录、页与缺口 | 现有 archive browse/read/gaps/branches/dependencies/verify |
 | 同名候选与未知来源 | `GET /v1/sync/candidates`：candidates、sources、warnings |
 | 首次配对建议 | `GET /v1/sync/pairs/<id>/recommendation?revision=...`（见上文） |
@@ -210,8 +234,8 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 | 批次提示 | 批次摘要的 warnings 与固定 warning_messages |
 | 独立工作恢复 | order-preview、order-decision；关闭／取消不作选择 |
 | 日志实例迁移 | recovery、recoveries、recovery decision（含 history_choice）、differences 分页；列出旧未决批次、可沿用范围、继承差异与 blocked_reason |
-| 新提示码 | history_confirmation、inheritance_unresolved、peer_delivery_pending、unverified_read_copy_retained |
-| 原生触发诊断 | status.native_last_results：本次服务内各范围最后的判定，不代表正文回执；被拦判定附 subject_revision（产生该判定时所用的批次或配对版本），只供界面判断是否已处理，不是授权或回执 |
+| 新提示码 | history_confirmation、inheritance_unresolved、peer_delivery_pending、unverified_read_copy_retained；清单相关：candidate_unverified、codex_inventory_unavailable、claude_inventory_unavailable、inventory_timeout、index_scope_changed、title_unknown |
+| 原生触发诊断 | status.native_last_results：本次服务内各范围最后的判定，不代表正文回执；被拦判定附 subject_revision（产生该判定时所用的批次或配对版本），只供界面判断是否已处理，不是授权或回执；因清单被拦时附 inventory_check_id，可打开该次诊断 |
 | 原文检索 | search |
 
 `pack`、`pack/verify` 供 CLI／MCP 使用，尚未接入面板。
@@ -225,6 +249,7 @@ No folder 的账号／组织临时路径不进入常规列表。
 
 普通新配对格式为 5，经迁移的配对为格式 7（格式 6 为此前的迁移版本）；新批次格式为 4，
 被迁移替代的批次至少为格式 3；迁移预览格式为 3，旧预览须重新生成后才能采用。
-数据库版本为 7（新增读取副本表，先备份再事务迁移），门控索引格式为 2。
+数据库版本为 7（新增读取副本表，先备份再事务迁移）。门控索引在启用原生范围时为格式 3：
+携带分层清单事实，并绑定启用范围配置，配置变化后不沿用；未启用原生范围时为格式 2。
 旧格式仍可读，缺少新证据时保守阻断。归档解析策略仍为 5，原生正文回执规则不变；
 控制分类与读取副本都不提供接收信用。

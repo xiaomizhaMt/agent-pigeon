@@ -5,7 +5,6 @@ the desktop identity, while current metadata must still map it to the bound log.
 Body confirmation continues to require independent native tool-call/result evidence.
 """
 
-from collections.abc import Awaitable, Callable
 from dataclasses import replace
 
 from agent_context_hub.domain.errors import ErrorCode, HubError
@@ -40,7 +39,6 @@ class NativeIdentityService:
         self.hub, self.archives, self.pairs = hub, archives, pairs
         self.catalog, self.clients, self.scopes = catalog, clients, scopes
         self.instance_id = instance_id
-        self.binding_check: Callable[[Pair], Awaitable[None]] | None = None
 
     def scope(self, scope_id: str) -> HookScope:
         value = next((s for s in self.scopes if s.scope_id == scope_id), None)
@@ -283,8 +281,6 @@ class NativeIdentityService:
         ):
             raise HubError(ErrorCode.RUNTIME_IDENTITY_CHANGED)
         desktop, native = await self._desktop(pair)
-        if purpose == "bind" and self.binding_check is not None:
-            await self.binding_check(pair)
         now = self.hub.clock.now()
         proof = HookAuthorization(
             self.hub.ids.new(),

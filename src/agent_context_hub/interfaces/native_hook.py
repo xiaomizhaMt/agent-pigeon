@@ -11,6 +11,7 @@ from pathlib import Path
 from agent_context_hub.adapters.runtime_identity import collect_claude_identity
 from agent_context_hub.domain.gating import GateContext, evaluate_gate, unbound_outside_scope
 from agent_context_hub.domain.inventory import inventory_scope
+from agent_context_hub.domain.inventory_types import same_scopes
 from agent_context_hub.domain.native_hooks import HookEvent, HookScope
 from agent_context_hub.infrastructure.client_projects import LocalClientProjects
 from agent_context_hub.infrastructure.native_clients import LocalCurrentClients
@@ -88,11 +89,15 @@ def _offline_unrelated(
     )
     actor = event.desktop_id if event.endpoint == "claude" else event.session_id
     snapshot = FileGateIndex(layout).read()
+    if snapshot.format_version == 3 and not same_scopes(
+        settings.native_scopes, snapshot.native_scopes
+    ):
+        return False
     identity = json.loads(layout.child("identity.json").read_text(encoding="utf-8"))
     if actor is None:
         if (
             event.log_id not in (None, event.session_id)
-            or snapshot.format_version != 2
+            or snapshot.format_version not in (2, 3)
             or snapshot.store_id != identity["store_id"]
             or snapshot.reconciling
             or not snapshot.published_at <= time.time() < snapshot.expires_at
@@ -125,6 +130,8 @@ def _offline_unrelated(
         current.title_state,
         current.title,
         desktop_id=event.desktop_id,
+        client_project=current.project,
+        native_scopes=settings.native_scopes,
     )
     if project != scope.project:
         return unbound_outside_scope(
