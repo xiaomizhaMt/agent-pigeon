@@ -13,6 +13,7 @@ from agent_context_hub.domain.archive import (
     SnapshotManifest,
 )
 from agent_context_hub.domain.gating import GateProject, GateSnapshot
+from agent_context_hub.domain.legacy import LegacyBinding
 from agent_context_hub.domain.models import (
     ByteRange,
     NativeIdentity,
@@ -112,6 +113,7 @@ class StateView:
     generation: int
     requests: tuple[ReviewRequest, ...]
     projects: tuple[GateProject, ...]
+    legacy_bindings: tuple[LegacyBinding, ...] = ()
 
 
 class StatePort(Protocol):

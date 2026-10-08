@@ -50,6 +50,7 @@ class HubService:
         self._inventory: InventoryRead | None = None
         self._inventory_at = 0.0
         self.native_scopes: tuple[HookScope, ...] = ()
+        self.legacy_configuration = ""
 
     def _log(self, event: str, **identifiers: str | int) -> None:
         try:
@@ -73,10 +74,12 @@ class HubService:
             expires,
             projects,
             pending,
-            format_version=3 if self.native_scopes else 2,
+            format_version=4 if self.native_scopes else 2,
             published_at=self.clock.now(),
             inventory=self._inventory if self._inventory is not None and fresh else None,
             native_scopes=self.native_scopes,
+            legacy_bindings=view.legacy_bindings,
+            legacy_configuration=self.legacy_configuration,
         )
 
     async def set_inventory(

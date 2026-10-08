@@ -2,6 +2,10 @@ from enum import StrEnum
 
 
 class ErrorCode(StrEnum):
+    DRAFT_NOT_FOUND = "draft_not_found"
+    LEGACY_PAIR_UNRESOLVED = "legacy_pair_unresolved"
+    LEGACY_PAIR_RETIRED = "legacy_pair_retired"
+    LEGACY_COPY_UNRESOLVED = "legacy_copy_unresolved"
     INVALID_INPUT = "invalid_input"
     CONFIGURATION = "configuration"
     PATH_UNAVAILABLE = "path_unavailable"

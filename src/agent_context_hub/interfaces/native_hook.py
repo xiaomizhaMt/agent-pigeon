@@ -9,16 +9,20 @@ import uuid
 from pathlib import Path
 
 from agent_context_hub.adapters.runtime_identity import collect_claude_identity
+from agent_context_hub.domain.errors import HubError
 from agent_context_hub.domain.gating import GateContext, evaluate_gate, unbound_outside_scope
 from agent_context_hub.domain.inventory import inventory_scope
 from agent_context_hub.domain.inventory_types import same_scopes
+from agent_context_hub.domain.legacy import binding_desktop, blocking_pairs
+from agent_context_hub.domain.models import NativeIdentity
 from agent_context_hub.domain.native_hooks import HookEvent, HookScope
 from agent_context_hub.infrastructure.client_projects import LocalClientProjects
 from agent_context_hub.infrastructure.native_clients import LocalCurrentClients
 from agent_context_hub.infrastructure.runtime.client import call, connection
 from agent_context_hub.infrastructure.runtime.codec import mapping, string
-from agent_context_hub.infrastructure.runtime.config import Settings
-from agent_context_hub.infrastructure.runtime.files import atomic_write, json_bytes
+from agent_context_hub.infrastructure.runtime.config import Settings, legacy_configuration
+from agent_context_hub.infrastructure.runtime.drafts import save as save_draft
+from agent_context_hub.infrastructure.runtime.files import json_bytes
 from agent_context_hub.infrastructure.runtime.json_fields import JsonFields
 from agent_context_hub.infrastructure.runtime.offline import is_paused, is_scope_paused
 from agent_context_hub.infrastructure.runtime.paths import StoreLayout
@@ -53,27 +57,15 @@ def save_blocked(
 ) -> dict[str, object]:
     saved = "原文未保存，请保留客户端中的输入。"
     if isinstance(prompt, str):
-        identifier = uuid.uuid4().hex
         try:
-            layout.child("drafts").mkdir(exist_ok=True)
-            layout.child("tmp").mkdir(exist_ok=True)
-            atomic_write(
-                layout,
-                layout.child("drafts", identifier + ".json"),
-                json_bytes(
-                    {
-                        "format_version": 1,
-                        "draft_id": identifier,
-                        "project": scope.project,
-                        "prompt": prompt,
-                        "raw_event_utf8": raw.decode("utf-8"),
-                        "saved_at": time.time(),
-                        "reason": reason,
-                    }
-                ),
+            identifier, expiry = save_draft(
+                layout, prompt, reason, endpoint=scope.endpoint, scope_id=scope.scope_id
             )
-            saved = f"原文已保存，草稿编号 {identifier}；可用 draft 命令取回，不会自动重发。"
-        except OSError, ValueError:
+            policy = "保留 30 天" if expiry is not None else "保留策略暂不可核验"
+            saved = (
+                f"原文已保存，草稿编号 {identifier}；{policy}，可用 draft 命令取回，不会自动重发。"
+            )
+        except OSError, ValueError, HubError:
             pass
     return {"decision": "block", "reason": f"上下文状态需要核对（{reason}）。{saved}"}
 
@@ -89,15 +81,18 @@ def _offline_unrelated(
     )
     actor = event.desktop_id if event.endpoint == "claude" else event.session_id
     snapshot = FileGateIndex(layout).read()
-    if snapshot.format_version == 3 and not same_scopes(
+    if snapshot.format_version >= 3 and not same_scopes(
         settings.native_scopes, snapshot.native_scopes
     ):
+        return False
+    configuration = legacy_configuration(settings)
+    if snapshot.format_version == 4 and snapshot.legacy_configuration != configuration:
         return False
     identity = json.loads(layout.child("identity.json").read_text(encoding="utf-8"))
     if actor is None:
         if (
             event.log_id not in (None, event.session_id)
-            or snapshot.format_version not in (2, 3)
+            or snapshot.format_version not in (2, 3, 4)
             or snapshot.store_id != identity["store_id"]
             or snapshot.reconciling
             or not snapshot.published_at <= time.time() < snapshot.expires_at
@@ -106,11 +101,31 @@ def _offline_unrelated(
         desktops: set[str] = set()
         for indexed in snapshot.projects:
             members = tuple(i for i in indexed.related if i.endpoint == "claude")
-            if len(indexed.related_desktops) < len(members) or any(
-                i.session_id == event.session_id for i in members
+            if (
+                snapshot.format_version < 4
+                and len(indexed.related_desktops) < len(members)
+                or any(i.session_id == event.session_id for i in members)
             ):
                 return False
             desktops.update(indexed.related_desktops)
+        if snapshot.format_version == 4:
+            for item in snapshot.legacy_bindings:
+                actor_id = binding_desktop(item, configuration)
+                if actor_id is not None:
+                    desktops.add(actor_id)
+            unbound = tuple(
+                d
+                for d in desktops
+                if reader.identify_metadata("claude", d).identity.session_id != event.session_id
+            )
+            if blocking_pairs(
+                snapshot.legacy_bindings,
+                NativeIdentity("claude", event.session_id),
+                None,
+                configuration,
+                unbound,
+            ):
+                return False
         # A missing variable cannot hide a rotation of an already paired desktop.
         return all(
             reader.identify_metadata("claude", desktop).identity.session_id != event.session_id
@@ -132,6 +147,7 @@ def _offline_unrelated(
         desktop_id=event.desktop_id,
         client_project=current.project,
         native_scopes=settings.native_scopes,
+        legacy_configuration=configuration,
     )
     if project != scope.project:
         return unbound_outside_scope(
@@ -157,6 +173,30 @@ def offline_unrelated(
     worker.start()
     worker.join(0.5)
     return answer == [True]
+
+
+def offline_legacy(settings: Settings, layout: StoreLayout, event: HookEvent) -> tuple[str, ...]:
+    try:
+        snapshot = FileGateIndex(layout).read()
+        identity = json.loads(layout.child("identity.json").read_text(encoding="utf-8"))
+        configuration = legacy_configuration(settings)
+        if (
+            snapshot.format_version != 4
+            or snapshot.legacy_configuration != configuration
+            or snapshot.store_id != identity["store_id"]
+            or snapshot.reconciling
+            or not same_scopes(settings.native_scopes, snapshot.native_scopes)
+            or not snapshot.published_at <= time.time() < snapshot.expires_at
+        ):
+            return ()
+        return blocking_pairs(
+            snapshot.legacy_bindings,
+            NativeIdentity(event.endpoint, event.session_id),
+            event.desktop_id,
+            configuration,
+        )
+    except Exception:
+        return ()
 
 
 def run(settings: Settings, layout: StoreLayout, scope_id: str) -> int:
@@ -212,7 +252,15 @@ def run(settings: Settings, layout: StoreLayout, scope_id: str) -> int:
                     return 0
             except Exception:
                 pass
-            reply = {"allowed": False, "reason": "service_unavailable_or_preparing"}
+            blocked_ids = offline_legacy(settings, layout, event)
+            reply = {
+                "allowed": False,
+                "reason": "legacy_pair_unresolved"
+                if blocked_ids
+                else "service_unavailable_or_preparing",
+                "legacy_pair_ids": blocked_ids[:16],
+                "legacy_total": len(blocked_ids),
+            }
         if reply.get("allowed") is True:
             reason = reply.get("reason")
             if reason in ("ready", "unrelated", "outside_scope"):
@@ -236,6 +284,18 @@ def run(settings: Settings, layout: StoreLayout, scope_id: str) -> int:
                 reason = "state_unknown"
             prompt = fields.get("prompt")
             result = save_blocked(layout, scope, raw, prompt, reason)
+            if reason == "legacy_pair_unresolved":
+                safe_ids = []
+                values = reply.get("legacy_pair_ids", ())
+                for identifier in values if isinstance(values, (list, tuple)) else ():
+                    try:
+                        safe_ids.append(str(uuid.UUID(str(identifier))))
+                    except ValueError, TypeError, AttributeError:
+                        pass
+                if safe_ids:
+                    result["reason"] = (
+                        str(result["reason"]) + " 阻断配对：" + "、".join(safe_ids[:16])
+                    )
             if reply.get("open_panel") is True:
                 try:
                     import webbrowser

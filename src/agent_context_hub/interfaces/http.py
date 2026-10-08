@@ -14,6 +14,7 @@ from agent_context_hub.application.archives import ArchiveService
 from agent_context_hub.application.browsing import BrowseService
 from agent_context_hub.application.controls import ControlService
 from agent_context_hub.application.inventory import InventoryService
+from agent_context_hub.application.legacy import LegacyService
 from agent_context_hub.application.native_flow import NativeFlow
 from agent_context_hub.application.native_identity import NativeIdentityService
 from agent_context_hub.application.recovery import RecoveryService
@@ -65,6 +66,7 @@ def create_app(
     native_flow: NativeFlow | None = None,
     controls: ControlService | None = None,
     recovery: RecoveryService | None = None,
+    legacy: LegacyService | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     cookie = f"ach_{instance_id.replace('-', '')}"
@@ -278,6 +280,11 @@ def create_app(
         from .inventory_http import inventory_routes
 
         inventory_routes(app, inventory, authorize)
+
+    if legacy is not None:
+        from .legacy_http import legacy_routes
+
+        legacy_routes(app, legacy, authorize, panel_authorize)
 
     if native_identity is not None:
         from .native_http import native_routes

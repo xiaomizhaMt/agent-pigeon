@@ -86,9 +86,18 @@ class SqliteRecovery:
                 ):
                     raise HubError(ErrorCode.STORAGE_CORRUPT)
             db.execute(
-                "INSERT INTO native_recoveries VALUES(?,?,?,?) ON CONFLICT(recovery_id) "
-                "DO UPDATE SET revision=excluded.revision,payload=excluded.payload",
-                (plan.recovery_id, plan.pair_id, plan.revision, payload(plan)),
+                "INSERT INTO native_recoveries VALUES(?,?,?,?,?,?,?) ON CONFLICT(recovery_id) "
+                "DO UPDATE SET revision=excluded.revision,payload=excluded.payload,"
+                "observation_id=excluded.observation_id,expires_at=excluded.expires_at,state=excluded.state",
+                (
+                    plan.recovery_id,
+                    plan.pair_id,
+                    plan.revision,
+                    payload(plan),
+                    plan.observation_id,
+                    plan.expires_at,
+                    plan.state,
+                ),
             )
 
         await self.state._run(lambda: self.state._transaction(self.state._view().generation, write))
@@ -158,7 +167,7 @@ class SqliteRecovery:
                 "SELECT payload FROM sync_pairs WHERE pair_id<>?", (pair.pair_id,)
             ):
                 other = decode(PAIR, record[0])
-                if other.state != "rejected" and any(
+                if other.state not in ("rejected", "retired") and any(
                     m.identity == plan.proposed.identity for m in (other.left, other.right)
                 ):
                     raise HubError(ErrorCode.STALE_DECISION)
@@ -207,8 +216,8 @@ class SqliteRecovery:
                 (pair.revision, encode(pair), pair.pair_id),
             )
             db.execute(
-                "UPDATE native_recoveries SET revision=?,payload=? WHERE recovery_id=?",
-                (plan.revision, payload(plan), plan.recovery_id),
+                "UPDATE native_recoveries SET revision=?,payload=?,state=? WHERE recovery_id=?",
+                (plan.revision, payload(plan), plan.state, plan.recovery_id),
             )
             db.execute(
                 "INSERT INTO sync_decisions VALUES(?,?,?,?,?,?,?)",

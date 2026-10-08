@@ -6,6 +6,7 @@ from dataclasses import asdict, replace
 
 from agent_context_hub.domain.archive import RecordInfo, SnapshotManifest
 from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.domain.legacy import same_sources
 from agent_context_hub.domain.projects import ClientProject, matching_projects
 from agent_context_hub.domain.runtime_identity import RuntimeAuthorization
 from agent_context_hub.domain.sync import (
@@ -17,6 +18,7 @@ from agent_context_hub.domain.sync import (
     Pair,
     ProjectScope,
     SourceView,
+    SuccessorIssue,
     SyncDecision,
     apply_receipts,
     assess_capacity,
@@ -115,6 +117,8 @@ class SyncService:
         bound: BoundSource | None = None,
         copies: frozenset[str] = frozenset(),
         pair_id: str | None = None,
+        pair_context: Pair | None = None,
+        preview: bool = False,
     ) -> SourceView:
         manifest, projection, records = await self.archives.evidence(snapshot)
         if bound:
@@ -173,24 +177,41 @@ class SyncService:
         )
         read_copies: frozenset[str] = frozenset()
         unverified: frozenset[str] = frozenset()
-        if self.read_copies is not None and pair_id is not None:
+        legacy_issues: frozenset[str] = frozenset()
+        context = pair_context or (await self.catalog.pair(pair_id) if pair_id else None)
+        if self.read_copies is not None and context is not None:
             selected = set(next(b for b in projection.branches if b.branch_id == branch).records)
+            selected_records = tuple((r, raw) for r, raw in records if r.ordinal in selected)
             read_copies, unverified = await self.read_copies.recognize(
-                await self.catalog.pair(pair_id),
+                context,
                 manifest,
-                tuple((r, raw) for r, raw in records if r.ordinal in selected),
+                selected_records,
+                persist=not (preview or context.state == "proposed" and bool(context.predecessors)),
             )
-            read_copies |= await self.read_copies.catalog.origins(pair_id)
+            read_copies |= await self.read_copies.catalog.origins(context.pair_id)
             read_copies |= frozenset(
                 raw for raw, canonical in aliases.items() if canonical in read_copies
             )
             copies |= read_copies
             unverified -= read_copies
+            legacy_issues = await self.read_copies.successor_issues(
+                context, manifest, selected_records, read_copies | copies
+            )
         value, bodies = self.codec.render(
             manifest, projection, records, branch, copies, controls, bridge_controls, read_copies
         )
+        if context is not None:
+            origins = {item.origin for item in value.items}
+            for historical in await self.catalog.pairs():
+                if historical.state == "retired" and any(
+                    a.identity == b.identity or a.source_key == b.source_key
+                    for a in (historical.left, historical.right)
+                    for b in (context.left, context.right)
+                ):
+                    legacy_issues |= origins & await self._direct_copies(historical.pair_id)
         value = replace(
             value,
+            legacy_copy_issues=tuple(sorted(legacy_issues)),
             warnings=("unverified_read_copy_retained",) if unverified else (),
             items=tuple(
                 replace(item, origin=aliases.get(item.origin, item.origin)) for item in value.items
@@ -240,7 +261,11 @@ class SyncService:
         self, views: tuple[SourceView, ...] | None = None
     ) -> tuple[tuple[SourceView, SourceView], ...]:
         pairs = await self.catalog.pairs()
-        already_considered = {frozenset((p.left.source_key, p.right.source_key)) for p in pairs}
+        already_considered = {
+            frozenset((p.left.source_key, p.right.source_key))
+            for p in pairs
+            if p.state != "retired"
+        }
         rejected = {
             frozenset((p.left.source_key, p.right.source_key))
             for p in pairs
@@ -350,8 +375,59 @@ class SyncService:
                 left_project=left.client_project,
                 right_project=right.client_project,
             )
+            predecessors = tuple(
+                p.pair_id
+                for p in await self.catalog.pairs()
+                if p.state == "retired" and same_sources(p, pair)
+            )
+            provisional = replace(
+                pair,
+                predecessors=predecessors,
+                format_version=8 if predecessors else pair.format_version,
+            )
+            copies: frozenset[str] = frozenset()
+            for identifier in predecessors:
+                copies |= await self._direct_copies(identifier)
+            related = any(
+                p.state == "retired"
+                and any(
+                    a.identity == b.identity or a.source_key == b.source_key
+                    for a in (p.left, p.right)
+                    for b in (pair.left, pair.right)
+                )
+                for p in await self.catalog.pairs()
+            )
+            if related:
+                left = await self.view(
+                    left.snapshot,
+                    left.branch,
+                    copies=copies,
+                    pair_context=provisional,
+                    preview=True,
+                )
+                right = await self.view(
+                    right.snapshot,
+                    right.branch,
+                    copies=copies,
+                    pair_context=provisional,
+                    preview=True,
+                )
+            issues = tuple(
+                SuccessorIssue(v.identity.endpoint, v.source_key, v.snapshot, origin)
+                for v in (left, right)
+                for origin in v.legacy_copy_issues
+            )
+            pair = replace(
+                provisional,
+                left=bind(left),
+                right=bind(right),
+                successor_issues=issues,
+                format_version=8 if predecessors or issues else provisional.format_version,
+            )
             expected = None
             for old in await self.catalog.pairs():
+                if old.state == "retired":
+                    continue
                 if (old.left.source_key, old.right.source_key) == (
                     left.source_key,
                     right.source_key,
@@ -384,6 +460,8 @@ class SyncService:
     ) -> Pair:
         async with self._lock:
             pair = await self.catalog.pair(pair_id)
+            if choice != "reject" and pair.successor_issues:
+                raise HubError(ErrorCode.LEGACY_COPY_UNRESOLVED)
             if (
                 self.binding_check is not None
                 and pair.state == "proposed"
@@ -396,6 +474,8 @@ class SyncService:
 
             async def write() -> Pair:
                 if pair.state != "proposed":
+                    if pair.state == "retired":
+                        raise HubError(ErrorCode.LEGACY_PAIR_RETIRED)
                     if (
                         pair.decided_revision == revision
                         and pair.decision == choice
@@ -438,8 +518,11 @@ class SyncService:
                 ):
                     raise HubError(ErrorCode.STALE_DECISION)
                 authorization = await self._authorize(pair, "bind")
-                left = await self._refresh(pair.left, frozenset())
-                right = await self._refresh(pair.right, frozenset())
+                copies = await self._copies(pair.pair_id)
+                left = await self._refresh(pair.left, copies, pair.pair_id)
+                right = await self._refresh(pair.right, copies, pair.pair_id)
+                if left.legacy_copy_issues or right.legacy_copy_issues:
+                    raise HubError(ErrorCode.LEGACY_COPY_UNRESOLVED)
                 await self._check_projects(pair, left, right)
                 await self._unique_scope(left, right)
                 claude = left if left.identity.endpoint == "claude" else right
@@ -450,14 +533,26 @@ class SyncService:
                 check_titles(left, right)
                 if left.title is None or left.title.strip() != pair.title:
                     raise HubError(ErrorCode.STALE_DECISION)
-                left = await self.view(pair.left.snapshot, pair.left.branch)
-                right = await self.view(pair.right.snapshot, pair.right.branch)
+                left = await self.view(
+                    pair.left.snapshot,
+                    pair.left.branch,
+                    copies=copies,
+                    pair_context=pair,
+                    preview=True,
+                )
+                right = await self.view(
+                    pair.right.snapshot,
+                    pair.right.branch,
+                    copies=copies,
+                    pair_context=pair,
+                    preview=True,
+                )
                 await self._check_projects(pair, left, right)
                 updated = confirm_pair(pair, choice, revision, left, right, scope)
                 updated = replace(
                     updated,
                     claude_desktop_id=authorization.desktop_id,
-                    format_version=5,
+                    format_version=max(5, pair.format_version),
                     scope_evidence="automatic_client_metadata/1",
                 )
                 await self.catalog.save(
@@ -478,6 +573,13 @@ class SyncService:
             return await self.hub.change((pair.left.lock_key, pair.right.lock_key), write)
 
     async def _copies(self, pair_id: str) -> frozenset[str]:
+        result = await self._direct_copies(pair_id)
+        if self.read_copies is not None:
+            for old in await self.read_copies.predecessors(await self.catalog.pair(pair_id)):
+                result |= await self._direct_copies(old.pair_id)
+        return result
+
+    async def _direct_copies(self, pair_id: str) -> frozenset[str]:
         receipts = frozenset(
             key
             for r in await self.catalog.receipts(pair_id)
@@ -554,6 +656,8 @@ class SyncService:
             return await self.hub.change((pair.left.lock_key, pair.right.lock_key), write)
 
     async def _eligible_target(self, pair: Pair, delivery: Delivery, purpose: str) -> SourceView:
+        if pair.state == "retired" or delivery.status == "cancelled":
+            raise HubError(ErrorCode.LEGACY_PAIR_RETIRED)
         member = pair.member(delivery.side)
         if (
             delivery.status == "superseded"
@@ -571,6 +675,8 @@ class SyncService:
         copies = await self._copies(pair.pair_id)
         left = await self._refresh(pair.left, copies, pair.pair_id)
         right = await self._refresh(pair.right, copies, pair.pair_id)
+        if left.legacy_copy_issues or right.legacy_copy_issues:
+            raise HubError(ErrorCode.LEGACY_COPY_UNRESOLVED)
         await self._check_projects(pair, left, right)
         if (
             not left.title

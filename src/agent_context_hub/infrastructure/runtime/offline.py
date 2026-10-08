@@ -8,7 +8,6 @@ from pathlib import Path
 from agent_context_hub.domain.errors import ErrorCode, HubError
 
 from .files import atomic_write, json_bytes
-from .json_fields import JsonFields
 from .paths import StoreLayout, normalized_project
 
 _ID = re.compile(r"^[0-9a-f]{32}$")
@@ -73,39 +72,12 @@ def set_paused(layout: StoreLayout, project: Path, paused: bool) -> dict[str, ob
 
 
 def drafts(layout: StoreLayout) -> list[dict[str, object]]:
-    result: list[dict[str, object]] = []
-    for path in sorted(layout.child("drafts").glob("*.json")):
-        if not _ID.fullmatch(path.stem):
-            continue
-        try:
-            fields = JsonFields(path.read_text(encoding="utf-8")).root
-            if fields.get("format_version") != 1 or fields.get("draft_id") != path.stem:
-                raise ValueError("draft")
-            result.append(
-                {
-                    "draft_id": path.stem,
-                    "saved_at": fields.get("saved_at"),
-                    "reason": fields.get("reason"),
-                    "status": "saved",
-                }
-            )
-        except OSError, ValueError, TypeError, HubError:
-            result.append({"draft_id": path.stem, "status": "unavailable"})
-    return result
+    from .drafts import listing
+
+    return listing(layout)
 
 
 def draft(layout: StoreLayout, identifier: str) -> dict[str, object]:
-    if not _ID.fullmatch(identifier):
-        raise HubError(ErrorCode.INVALID_INPUT)
-    try:
-        fields = JsonFields(
-            layout.child("drafts", identifier + ".json").read_text(encoding="utf-8")
-        ).root
-        if fields.get("format_version") != 1 or fields.get("draft_id") != identifier:
-            raise ValueError("draft")
-        prompt = fields.get("prompt")
-        if not isinstance(prompt, str):
-            raise ValueError("prompt")
-        return {"draft_id": identifier, "prompt": prompt, "input_submitted": False}
-    except (OSError, ValueError, TypeError, HubError) as exc:
-        raise HubError(ErrorCode.STORAGE_UNAVAILABLE) from exc
+    from .drafts import read
+
+    return read(layout, identifier)

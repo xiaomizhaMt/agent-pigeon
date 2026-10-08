@@ -12,6 +12,7 @@ from .inventory_types import (
 from .inventory_types import (
     TitleState as TitleState,
 )
+from .legacy_types import LegacyBinding, binding_desktop, blocking_pairs
 from .models import NativeIdentity, ProjectKey, ReviewRequest
 from .projects import ClientProject
 from .relevance import classify_inventory
@@ -28,6 +29,8 @@ class GateContext:
     desktop_id: str | None = None
     client_project: ClientProject | None = None
     native_scopes: tuple[HookScope, ...] = ()
+    legacy_configuration: str = ""
+    unbound_desktops: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -58,12 +61,15 @@ class GateSnapshot:
     published_at: float = 0.0
     inventory: InventoryRead | None = None
     native_scopes: tuple[HookScope, ...] = ()
+    legacy_bindings: tuple[LegacyBinding, ...] = ()
+    legacy_configuration: str = ""
 
 
 @dataclass(frozen=True)
 class GateDecision:
     allowed: bool
     reason: str
+    legacy_pair_ids: tuple[str, ...] = ()
 
 
 def review_projects(
@@ -88,17 +94,40 @@ def evaluate_gate(
     if (
         snapshot is None
         or snapshot.store_id != store_id
-        or snapshot.format_version not in (1, 2, 3)
+        or snapshot.format_version not in (1, 2, 3, 4)
     ):
         return GateDecision(False, "index_unknown")
     if snapshot.expires_at <= now or now < snapshot.published_at:
         return GateDecision(False, "index_stale")
-    if context.project in snapshot.reconciling:
+    if (
+        context.project in snapshot.reconciling
+        or ProjectKey("legacy-guards") in snapshot.reconciling
+    ):
         return GateDecision(False, "state_reconciling")
-    if snapshot.format_version == 3 and not same_scopes(
+    if snapshot.format_version >= 3 and not same_scopes(
         context.native_scopes, snapshot.native_scopes
     ):
         return GateDecision(False, "index_scope_changed")
+    if snapshot.format_version == 4:
+        if context.legacy_configuration != snapshot.legacy_configuration:
+            return GateDecision(False, "index_scope_changed")
+        if context.identity is not None:
+            blocked = blocking_pairs(
+                snapshot.legacy_bindings,
+                context.identity,
+                context.desktop_id,
+                snapshot.legacy_configuration,
+                context.unbound_desktops,
+            )
+            if blocked:
+                return GateDecision(False, "legacy_pair_unresolved", blocked)
+            for item in snapshot.legacy_bindings:
+                if item.proposal and (
+                    context.identity in (item.left, item.right)
+                    or context.desktop_id is not None
+                    and context.desktop_id == binding_desktop(item, snapshot.legacy_configuration)
+                ):
+                    return GateDecision(False, "pairing_pending")
     if context.desktop_id is not None and context.identity is not None:
         desktop_related = tuple(
             p for p in snapshot.projects if context.desktop_id in p.related_desktops
@@ -121,7 +150,7 @@ def evaluate_gate(
         if related_scopes and context.project not in related_scopes:
             return GateDecision(False, "target_changed")
     project = next((p for p in snapshot.projects if p.project == context.project), None)
-    if project is None and snapshot.format_version != 3:
+    if project is None and snapshot.format_version not in (3, 4):
         # An installed scope cannot become unrelated merely by missing from an index.
         return GateDecision(False, "project_unknown")
     if context.identity is None or context.title_state == TitleState.UNKNOWN:
@@ -133,14 +162,18 @@ def evaluate_gate(
         ):
             reason = "continuation_not_enabled" if known == context.identity else "target_changed"
             return GateDecision(False, reason)
-    if snapshot.format_version == 3:
+    if snapshot.format_version in (3, 4):
         if context.client_project is None:
             return GateDecision(False, "candidate_unverified")
         # Preserve the legacy-pair guard; inventory relevance cannot prove that
         # a new Claude log is unrelated to an unmapped old desktop task.
-        if context.identity.endpoint == "claude" and any(
-            len(p.related_desktops) < sum(i.endpoint == "claude" for i in p.related)
-            for p in snapshot.projects
+        if (
+            snapshot.format_version == 3
+            and context.identity.endpoint == "claude"
+            and any(
+                len(p.related_desktops) < sum(i.endpoint == "claude" for i in p.related)
+                for p in snapshot.projects
+            )
         ):
             return GateDecision(False, "runtime_identity_required")
         decision = classify_inventory(
@@ -185,14 +218,25 @@ def unbound_outside_scope(
         context.project == installed_scope
         or context.identity is None
         or snapshot is None
-        or snapshot.format_version not in (2, 3)
+        or snapshot.format_version not in (2, 3, 4)
         or snapshot.store_id != store_id
         or not snapshot.published_at <= now < snapshot.expires_at
         or snapshot.reconciling
     ):
         return False
-    if snapshot.format_version == 3 and not same_scopes(
+    if snapshot.format_version >= 3 and not same_scopes(
         context.native_scopes, snapshot.native_scopes
+    ):
+        return False
+    if snapshot.format_version == 4 and (
+        context.legacy_configuration != snapshot.legacy_configuration
+        or blocking_pairs(
+            snapshot.legacy_bindings,
+            context.identity,
+            context.desktop_id,
+            snapshot.legacy_configuration,
+            context.unbound_desktops,
+        )
     ):
         return False
     for project in snapshot.projects:
@@ -204,8 +248,13 @@ def unbound_outside_scope(
             return False
         if context.identity.endpoint == "claude" and (
             context.desktop_id is None
+            and (
+                snapshot.format_version < 4
+                or any(d not in context.unbound_desktops for d in project.related_desktops)
+            )
             or context.desktop_id in project.related_desktops
-            or len(project.related_desktops) < sum(i.endpoint == "claude" for i in project.related)
+            or snapshot.format_version < 4
+            and len(project.related_desktops) < sum(i.endpoint == "claude" for i in project.related)
         ):
             return False
     return True

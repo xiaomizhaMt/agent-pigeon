@@ -11,6 +11,7 @@ from agent_context_hub.domain.inventory_types import (
     InventoryRead,
     TitleState,
 )
+from agent_context_hub.domain.legacy import LegacyBinding
 from agent_context_hub.domain.models import (
     NativeIdentity,
     ProjectKey,
@@ -205,7 +206,7 @@ def review_request(value: object) -> ReviewRequest:
 def gate_snapshot(value: object) -> GateSnapshot:
     data = mapping(value)
     version = integer(data.get("format_version"))
-    if version not in (1, 2, 3):
+    if version not in (1, 2, 3, 4):
         raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
     generation = integer(data["generation"])
     if generation < 0:
@@ -251,7 +252,43 @@ def gate_snapshot(value: object) -> GateSnapshot:
         format_version=version,
         published_at=number(data["published_at"]),
         inventory=(None if data["inventory"] is None else inventory_read(data["inventory"]))
-        if version == 3
+        if version in (3, 4)
         else None,
-        native_scopes=hook_scopes(data["native_scopes"]) if version == 3 else (),
+        native_scopes=hook_scopes(data["native_scopes"]) if version in (3, 4) else (),
+        legacy_bindings=legacy_bindings(data["legacy_bindings"]) if version == 4 else (),
+        legacy_configuration=string(data["legacy_configuration"]) if version == 4 else "",
     )
+
+
+def legacy_bindings(value: object) -> tuple[LegacyBinding, ...]:
+    rows = sequence(value)
+    result = []
+    for raw in rows:
+        row = mapping(raw)
+        if set(row) != {
+            "pair_id",
+            "left",
+            "right",
+            "proposal",
+            "desktop_id",
+            "configuration",
+            "guard_revision",
+        }:
+            raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
+        revision = integer(row["guard_revision"])
+        if revision < 0:
+            raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
+        result.append(
+            LegacyBinding(
+                string(row["pair_id"]),
+                identity(row["left"]),
+                identity(row["right"]),
+                boolean(row["proposal"]),
+                None if row["desktop_id"] is None else string(row["desktop_id"]),
+                None if row["configuration"] is None else string(row["configuration"]),
+                revision,
+            )
+        )
+    if len({b.pair_id for b in result}) != len(result):
+        raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
+    return tuple(result)

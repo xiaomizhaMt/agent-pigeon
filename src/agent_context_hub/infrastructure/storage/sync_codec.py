@@ -15,6 +15,17 @@ RECEIPT = TypeAdapter(NativeReceipt)
 
 def encode(value: Pair | Delivery | NativeReceipt) -> str:
     data = asdict(value)
+    if isinstance(value, Pair) and value.format_version < 8:
+        if (
+            value.retirement is not None
+            or value.predecessors
+            or value.successor_issues
+            or value.state == "retired"
+        ):
+            raise HubError(ErrorCode.STORAGE_CORRUPT)
+        data.pop("retirement")
+        data.pop("predecessors")
+        data.pop("successor_issues")
     if isinstance(value, Pair) and value.format_version < 5:
         if value.last_order is not None or any(
             member.scope_key is not None for member in (value.left, value.right)
@@ -51,10 +62,22 @@ def encode(value: Pair | Delivery | NativeReceipt) -> str:
 def decode[T](adapter: TypeAdapter[T], raw: str) -> T:
     try:
         result = adapter.validate_json(raw, strict=True, extra="forbid")
-        if isinstance(result, Pair) and result.format_version not in (1, 2, 3, 4, 5, 6, 7):
+        if isinstance(result, Pair) and result.format_version not in (1, 2, 3, 4, 5, 6, 7, 8):
             raise ValueError("unknown_version")
-        if isinstance(result, Delivery) and result.format_version not in (1, 2, 3, 4):
+        if isinstance(result, Pair) and (
+            (result.state == "retired") != (result.retirement is not None)
+            or result.format_version < 8
+            and bool(result.predecessors or result.successor_issues or result.retirement)
+        ):
+            raise ValueError("retirement_format")
+        if isinstance(result, Delivery) and result.format_version not in (1, 2, 3, 4, 5):
             raise ValueError("unknown_version")
+        if (
+            isinstance(result, Delivery)
+            and result.status == "cancelled"
+            and result.format_version < 5
+        ):
+            raise ValueError("cancellation_format")
         if isinstance(result, Delivery) and result.transform_version not in (1, 2):
             raise ValueError("unknown_transform")
         return result
@@ -65,6 +88,8 @@ def decode[T](adapter: TypeAdapter[T], raw: str) -> T:
 def gate_projects(pairs: tuple[Pair, ...]) -> tuple[GateProject, ...]:
     projects: dict[ProjectKey, GateProject] = {}
     for pair in pairs:
+        if pair.state == "retired":
+            continue
         claude_project = (
             pair.left_project if pair.left.identity.endpoint == "claude" else pair.right_project
         )

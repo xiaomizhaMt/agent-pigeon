@@ -10,6 +10,7 @@ from dataclasses import replace
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.gating import TitleState
 from agent_context_hub.domain.inventory import inventory_scope
+from agent_context_hub.domain.legacy import legacy, terminal
 from agent_context_hub.domain.native_hooks import (
     HookAuthorization,
     HookEvent,
@@ -20,6 +21,7 @@ from agent_context_hub.domain.runtime_identity import RuntimeAuthorization
 from agent_context_hub.domain.sync import Delivery, Pair
 
 from .archives import ArchiveService
+from .legacy import LegacyService
 from .native_ports import CurrentClients, HookCatalog
 from .service import HubService
 from .sync_ports import SyncCatalog
@@ -39,6 +41,7 @@ class NativeIdentityService:
         self.hub, self.archives, self.pairs = hub, archives, pairs
         self.catalog, self.clients, self.scopes = catalog, clients, scopes
         self.instance_id = instance_id
+        self.legacy: LegacyService | None = None
 
     def scope(self, scope_id: str) -> HookScope:
         value = next((s for s in self.scopes if s.scope_id == scope_id), None)
@@ -47,8 +50,10 @@ class NativeIdentityService:
         return value
 
     async def _outside_is_unbound(self, event: HookEvent) -> bool:
+        if self.legacy is not None and await self.legacy.blockers(event):
+            raise HubError(ErrorCode.LEGACY_PAIR_UNRESOLVED)
         for pair in await self.pairs.pairs():
-            if pair.state == "rejected":
+            if terminal(pair):
                 continue
             if any(
                 (member.identity.endpoint, member.identity.session_id)
@@ -63,6 +68,10 @@ class NativeIdentityService:
                     else pair.right_project
                 )
                 desktop = pair.claude_desktop_id or (project.desktop_id if project else None)
+                if legacy(pair) and self.legacy is not None:
+                    desktop = await self.legacy.desktop(pair)
+                    if desktop is None and await self.legacy.pristine(pair):
+                        continue
                 if desktop is None or desktop == event.desktop_id:
                     return False
                 if event.desktop_id is None:
@@ -76,6 +85,12 @@ class NativeIdentityService:
         actor = event.desktop_id if event.endpoint == "claude" else event.session_id
         if event.endpoint != scope.endpoint:
             return None
+        if self.legacy is not None and (
+            not scope.identities or actor in scope.identities or actor is None
+        ):
+            await self.legacy.resolve()
+            if await self.legacy.blockers(event):
+                raise HubError(ErrorCode.LEGACY_PAIR_UNRESOLVED)
         if actor is None:
             if event.log_id is not None and event.log_id != event.session_id:
                 raise HubError(ErrorCode.RUNTIME_IDENTITY_UNVERIFIED)
@@ -84,7 +99,7 @@ class NativeIdentityService:
             raise HubError(ErrorCode.RUNTIME_IDENTITY_REQUIRED)
         if scope.identities and actor not in scope.identities:
             if any(
-                p.state != "rejected"
+                not terminal(p)
                 and any(
                     (m.identity.endpoint, m.identity.session_id)
                     == (event.endpoint, event.session_id)
@@ -162,6 +177,12 @@ class NativeIdentityService:
             current.source.source_locator,
         )
         await self.catalog.observe(observation)
+        try:
+            counts = await self.catalog.cleanup(self.hub.clock.now())
+            if any(counts.values()):
+                self.hub._log("identity_retention_cleaned", **counts)
+        except HubError:
+            self.hub._log("identity_retention_failed")
         self.hub._log(
             "native_hook_observed",
             observation_id=observation.observation_id,

@@ -7,6 +7,7 @@ from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.gating import TitleState
 from agent_context_hub.domain.inventory import InventoryMember
 from agent_context_hub.domain.inventory_types import ExcludedCandidate
+from agent_context_hub.domain.legacy import legacy, terminal
 from agent_context_hub.domain.native_hooks import (
     CurrentClient,
     HookEvent,
@@ -71,6 +72,14 @@ class NativeFlow:
         )
 
     async def _members(self) -> InventoryObservation:
+        if self.native.legacy is not None:
+            previous = self.native.legacy.last_observation
+            if (
+                previous is not None
+                and self.inventory.latest == previous
+                and (0 <= self.sync.hub.clock.now() - previous.observed_at < 1)
+            ):
+                return previous
         return await self.inventory.capture()
 
     async def _excluded(self) -> tuple[ExcludedCandidate, ...]:
@@ -150,10 +159,15 @@ class NativeFlow:
 
     async def _existing(self, event: HookEvent) -> Pair | None:
         pairs = await self.sync.catalog.pairs()
+        resolved = (
+            {p.pair_id: await self.native.legacy.desktop(p) for p in pairs if legacy(p)}
+            if self.native.legacy is not None
+            else {}
+        )
         matches = [
             p
             for p in pairs
-            if p.state != "rejected"
+            if not terminal(p)
             and (
                 any(
                     (m.identity.endpoint, m.identity.session_id)
@@ -162,7 +176,7 @@ class NativeFlow:
                 )
                 or event.endpoint == "claude"
                 and event.desktop_id is not None
-                and self.desktop(p) == event.desktop_id
+                and (self.desktop(p) or resolved.get(p.pair_id)) == event.desktop_id
             )
         ]
         if len(matches) > 1:
@@ -170,7 +184,8 @@ class NativeFlow:
         if (
             not matches
             and event.endpoint == "claude"
-            and any(p.state != "rejected" and self.desktop(p) is None for p in pairs)
+            and self.native.legacy is None
+            and any(not terminal(p) and self.desktop(p) is None for p in pairs)
         ):
             # An old binding without a desktop identity cannot exclude a rotated log.
             raise HubError(ErrorCode.RUNTIME_IDENTITY_REQUIRED)
@@ -283,19 +298,30 @@ class NativeFlow:
             try:
                 observation = await self.native.observe(event)
                 if observation is None:
-                    return HookReply(True, "outside_scope")
-                current = await self.native.clients.peek(event)
-                pair = await self._existing(event)
-                result = (
-                    await self._paired(pair, event)
-                    if pair
-                    else await self._new(current, observation)
-                )
+                    result = HookReply(True, "outside_scope")
+                else:
+                    current = await self.native.clients.peek(event)
+                    pair = await self._existing(event)
+                    result = (
+                        await self._paired(pair, event)
+                        if pair
+                        else await self._new(current, observation)
+                    )
             except HubError as exc:
                 result = (
                     self._blocked(exc.code.value, pair.pair_id, pair.revision, pair_id=pair.pair_id)
                     if pair
                     else HookReply(False, exc.code.value)
                 )
+            if result.reason == "legacy_pair_unresolved" and self.native.legacy is not None:
+                check = self.native.legacy.checks.get(event.scope_id)
+                if check is not None:
+                    blocked = self._blocked(result.reason, "legacy:" + event.scope_id)
+                    result = replace(
+                        blocked,
+                        legacy_check_id=check.check_id,
+                        legacy_pair_ids=check.pair_ids[:16],
+                        legacy_total=len(check.pair_ids),
+                    )
             self.last_results[event.scope_id] = result
             return result

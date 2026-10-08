@@ -1,15 +1,7 @@
-import json
-from dataclasses import asdict
-
-from pydantic import TypeAdapter
-
 from agent_context_hub.domain.controls import ControlTicket
-from agent_context_hub.domain.errors import ErrorCode, HubError
 
 from .sqlite import SqliteState
-from .sync_codec import decode
-
-TICKET = TypeAdapter(ControlTicket)
+from .ticket_codec import decode_ticket, minimized_payload
 
 
 class SqliteControls:
@@ -22,7 +14,7 @@ class SqliteControls:
                 "INSERT INTO bridge_controls VALUES(?,?)",
                 (
                     ticket.control_id,
-                    json.dumps(asdict(ticket), ensure_ascii=False, allow_nan=False),
+                    minimized_payload(ticket),
                 ),
             )
 
@@ -37,9 +29,6 @@ class SqliteControls:
             )
             if row is None:
                 return None
-            result = decode(TICKET, row[0])
-            if result.format_version != 1:
-                raise HubError(ErrorCode.STORAGE_CORRUPT)
-            return result
+            return decode_ticket(row[0])
 
         return await self.state._run(read)

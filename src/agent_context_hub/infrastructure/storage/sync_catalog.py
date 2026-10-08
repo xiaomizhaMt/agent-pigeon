@@ -4,8 +4,10 @@ import json
 from dataclasses import asdict, replace
 
 from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.domain.legacy import desktop, terminal
 from agent_context_hub.domain.sync import Delivery, NativeReceipt, Pair, SyncDecision
 
+from .legacy_codec import association
 from .sqlite import SqliteState
 from .sync_codec import DELIVERY, PAIR, RECEIPT, decode, encode
 
@@ -100,21 +102,25 @@ class SqliteSync:
             ).fetchone()
             if (None if old is None else old[0]) != expected_pair:
                 raise HubError(ErrorCode.STALE_DECISION)
-            if pair.claude_desktop_id is not None and pair.state != "rejected":
+            if desktop(pair) is not None and not terminal(pair):
                 for row in db.execute(
                     "SELECT payload FROM sync_pairs WHERE pair_id<>?", (pair.pair_id,)
                 ):
                     existing = decode(PAIR, row[0])
-                    if (
-                        existing.state != "rejected"
-                        and existing.claude_desktop_id == pair.claude_desktop_id
-                    ):
+                    guard_row = db.execute(
+                        "SELECT payload FROM legacy_guard_associations WHERE pair_id=?",
+                        (existing.pair_id,),
+                    ).fetchone()
+                    claimed = desktop(existing) or (
+                        association(guard_row[0]).desktop_id if guard_row else None
+                    )
+                    if existing.state not in ("rejected", "retired") and claimed == desktop(pair):
                         raise HubError(ErrorCode.STALE_DECISION)
             if expected_pair is None:
                 # A native identity cannot silently join a second active/proposed pair.
                 for row in db.execute("SELECT payload FROM sync_pairs"):
                     existing = decode(PAIR, row[0])
-                    if existing.state != "rejected" and any(
+                    if existing.state not in ("rejected", "retired") and any(
                         (a.identity.endpoint, a.identity.session_id)
                         == (b.identity.endpoint, b.identity.session_id)
                         for a in (existing.left, existing.right)

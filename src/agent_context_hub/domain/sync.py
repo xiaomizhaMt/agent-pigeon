@@ -52,6 +52,7 @@ class SourceView:
     blocking_issues: tuple[ArchiveGap, ...] = ()
     client_project: ClientProject = ClientProject()
     warnings: tuple[str, ...] = ()
+    legacy_copy_issues: tuple[str, ...] = ()
 
 
 def blockers_after(view: SourceView, boundary: int) -> tuple[str, ...]:
@@ -136,6 +137,22 @@ class BranchOrder:
 
 
 @dataclass(frozen=True)
+class SuccessorIssue:
+    endpoint: str
+    source_key: str
+    snapshot: str
+    origin: str
+    code: str = "legacy_copy_unresolved"
+
+
+@dataclass(frozen=True)
+class Retirement:
+    displayed_revision: int
+    guard_revision: int
+    retired_at: float
+
+
+@dataclass(frozen=True)
 class Pair:
     pair_id: str
     project: ProjectKey
@@ -158,6 +175,9 @@ class Pair:
     left_project: ClientProject | None = None
     right_project: ClientProject | None = None
     last_order: BranchOrder | None = None
+    retirement: Retirement | None = None
+    predecessors: tuple[str, ...] = ()
+    successor_issues: tuple[SuccessorIssue, ...] = ()
 
     def member(self, side: str) -> BoundSource:
         if side not in ("left", "right"):
@@ -206,6 +226,7 @@ class Delivery:
 
     def __post_init__(self) -> None:
         states = {
+            "cancelled",
             "prepared",
             "waiting_user",
             "offered",

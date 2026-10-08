@@ -9,6 +9,7 @@ from agent_context_hub.domain.archive import RecordInfo, SnapshotManifest
 from agent_context_hub.domain.controls import READ_OPERATIONS, ControlCandidate, ControlTicket
 from agent_context_hub.domain.models import RecordKind
 
+from .control_tickets import canonical, command_digest, digest
 from .receipts import codex_read_index
 from .records import obj, strict_json
 from .sync_context import at, origin
@@ -44,12 +45,8 @@ def operation(name: object, namespace: object = None) -> str | None:
 
 
 def equivalent(left: object, right: object) -> bool:
-    try:
-        return json.dumps(left, sort_keys=True, ensure_ascii=False, allow_nan=False) == json.dumps(
-            right, sort_keys=True, ensure_ascii=False, allow_nan=False
-        )
-    except ValueError, TypeError, RecursionError:
-        return False
+    first, second = canonical(left), canonical(right)
+    return first is not None and second is not None and first == second
 
 
 def unwrap(value: object) -> dict[str, object] | None:
@@ -336,11 +333,24 @@ class NativeControls:
         return tuple(found)
 
     def matches(self, candidate: ControlCandidate, ticket: ControlTicket) -> bool:
-        if candidate.transport != ticket.transport or not equivalent(
-            candidate.result, ticket.result
-        ):
+        if ticket.format_version not in (1, 2) or ticket.normalization_version != 1:
+            return False
+        same_result = (
+            digest(candidate.result) is not None
+            and digest(candidate.result) == ticket.result_sha256
+            if ticket.format_version == 2
+            else equivalent(candidate.result, ticket.result)
+        )
+        if candidate.transport != ticket.transport or not same_result:
             return False
         if candidate.transport == "cli":
+            if ticket.format_version == 2:
+                try:
+                    return candidate.command is not None and (
+                        command_digest(candidate.command) in ticket.command_sha256
+                    )
+                except UnicodeError:
+                    return False
             return candidate.command is not None and candidate.command in ticket.command_variants
         arguments = dict(candidate.arguments)
         if candidate.operation == "offer_page":
@@ -353,7 +363,12 @@ class NativeControls:
         }
         for key, value in defaults.get(candidate.operation, {}).items():
             arguments.setdefault(key, value)
-        return candidate.operation == ticket.operation and equivalent(arguments, ticket.arguments)
+        same_arguments = (
+            digest(arguments) is not None and digest(arguments) == ticket.arguments_sha256
+            if ticket.format_version == 2
+            else equivalent(arguments, ticket.arguments)
+        )
+        return candidate.operation == ticket.operation and same_arguments
 
     def read_results(
         self, manifest: SnapshotManifest, records: tuple[tuple[RecordInfo, bytes], ...]

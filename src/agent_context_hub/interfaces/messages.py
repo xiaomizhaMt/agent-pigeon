@@ -1,6 +1,12 @@
 """Safe, actionable explanations; never interpolate native record or exception text."""
 
 MESSAGES = {
+    "draft_not_found": "草稿不存在或已按保留期限清理。",
+    "legacy_pair_unresolved": "旧配对的身份或绑定需要处理；请在面板查看阻断配对并明确解除。",
+    "legacy_pair_retired": "这条旧配对已解除；历史保留，不再投递或推进接收。",
+    "legacy_copy_unresolved": (
+        "旧配对的读取副本尚不能证明可沿用；重新配对前须核对，不能静默回流或隐藏。"
+    ),
     "candidate_unverified": "可能相关的同名候选或本端歧义项尚不能核验；请查看本次清单诊断。",
     "codex_inventory_unavailable": "所需的 Codex 会话范围没有完整读出，暂不能排除同名候选。",
     "claude_inventory_unavailable": "所需的 Claude 会话范围没有完整读出，暂不能排除同名候选。",

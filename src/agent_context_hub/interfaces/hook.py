@@ -3,14 +3,14 @@
 import json
 import sys
 import time
-import uuid
 from dataclasses import replace
 from pathlib import Path
 
 from agent_context_hub.domain.gating import GateContext, GateDecision, TitleState, evaluate_gate
 from agent_context_hub.domain.models import ProjectKey
 from agent_context_hub.infrastructure.runtime.codec import identity, mapping, string
-from agent_context_hub.infrastructure.runtime.files import atomic_write, json_bytes
+from agent_context_hub.infrastructure.runtime.drafts import save as save_draft
+from agent_context_hub.infrastructure.runtime.files import json_bytes
 from agent_context_hub.infrastructure.runtime.offline import is_paused
 from agent_context_hub.infrastructure.runtime.paths import StoreLayout, normalized_project
 from agent_context_hub.infrastructure.storage.index import FileGateIndex
@@ -36,26 +36,15 @@ def render_result(
         decision = GateDecision(not context.enabled_scope, "index_unknown")
     result: dict[str, object] | None = None
     if not decision.allowed:
-        draft_id = uuid.uuid4().hex
         try:
-            layout.child("drafts").mkdir(exist_ok=True)
-            layout.child("tmp").mkdir(exist_ok=True)
-            atomic_write(
+            draft_id, expiry = save_draft(
                 layout,
-                layout.child("drafts", draft_id + ".json"),
-                json_bytes(
-                    {
-                        "format_version": 1,
-                        "draft_id": draft_id,
-                        "project": context.project,
-                        "prompt": prompt,
-                        "raw_event_utf8": raw.decode("utf-8", errors="strict"),
-                        "saved_at": time.time(),
-                        "reason": decision.reason,
-                    }
-                ),
+                prompt,
+                decision.reason,
+                endpoint=context.identity.endpoint if context.identity else "unknown",
             )
-            saved = f"原文已保存，草稿编号 {draft_id}。"
+            policy = "保留 30 天" if expiry is not None else "保留策略暂不可核验"
+            saved = f"原文已保存，草稿编号 {draft_id}；{policy}。"
         except Exception:
             saved = "原文未保存，请保留客户端中的输入。"
         result = {

@@ -13,6 +13,10 @@ class ControlTicket:
     issued_at: float
     command_variants: tuple[str, ...] = ()
     format_version: int = 1
+    arguments_sha256: str | None = None
+    result_sha256: str | None = None
+    command_sha256: tuple[str, ...] = ()
+    normalization_version: int = 1
 
 
 @dataclass(frozen=True)

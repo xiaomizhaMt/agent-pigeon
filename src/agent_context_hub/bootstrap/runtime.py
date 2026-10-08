@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent_context_hub.adapters.control_tickets import digest
 from agent_context_hub.adapters.controls import NativeControls
 from agent_context_hub.adapters.inheritance import NativeInheritance
 from agent_context_hub.adapters.receipts import NativeReceipts
@@ -19,6 +20,7 @@ from agent_context_hub.application.archives import ArchiveService
 from agent_context_hub.application.browsing import BrowseService
 from agent_context_hub.application.controls import ControlService
 from agent_context_hub.application.inventory import ExplicitInventory, InventoryService
+from agent_context_hub.application.legacy import LegacyService
 from agent_context_hub.application.native_flow import NativeFlow
 from agent_context_hub.application.native_identity import NativeIdentityService
 from agent_context_hub.application.native_ports import CurrentClients
@@ -32,7 +34,8 @@ from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.infrastructure.client_inventory import LocalInventory, UnavailableInventory
 from agent_context_hub.infrastructure.client_projects import LocalClientProjects
 from agent_context_hub.infrastructure.native_clients import LocalCurrentClients
-from agent_context_hub.infrastructure.runtime.config import Settings
+from agent_context_hub.infrastructure.runtime.config import Settings, legacy_configuration
+from agent_context_hub.infrastructure.runtime.drafts import cleanup as cleanup_drafts
 from agent_context_hub.infrastructure.runtime.files import atomic_write, finish_io, json_bytes
 from agent_context_hub.infrastructure.runtime.instance import StoreInstance
 from agent_context_hub.infrastructure.runtime.paths import StoreLayout
@@ -47,6 +50,7 @@ from agent_context_hub.infrastructure.storage.archive_codec import ArchiveCodec
 from agent_context_hub.infrastructure.storage.controls import SqliteControls
 from agent_context_hub.infrastructure.storage.delivery_files import FileDeliveries
 from agent_context_hub.infrastructure.storage.index import FileGateIndex
+from agent_context_hub.infrastructure.storage.legacy import SqliteLegacy
 from agent_context_hub.infrastructure.storage.native_hooks import SqliteHooks
 from agent_context_hub.infrastructure.storage.objects import FileObjects
 from agent_context_hub.infrastructure.storage.read_copies import SqliteReadCopies
@@ -74,6 +78,7 @@ class Runtime:
     native_flow: NativeFlow | None
     controls: ControlService
     recovery: RecoveryService | None
+    legacy: LegacyService
 
 
 def application_root() -> Path:
@@ -117,6 +122,7 @@ async def assembled(
             state, FileGateIndex(layout), SystemClock(), RandomIds(), FileDiagnostics(layout)
         )
         service.native_scopes = settings.native_scopes
+        service.legacy_configuration = legacy_configuration(settings)
         objects = FileObjects(layout)
         local_sources = LocalSources(settings.source_roots, forbidden=layout.root)
         archives = ArchiveService(
@@ -201,6 +207,18 @@ async def assembled(
             if current_clients is not None and settings.native_scopes
             else UnavailableInventory(),
         )
+        legacy_service = LegacyService(
+            service,
+            sync_catalog,
+            SqliteLegacy(state),
+            inventory,
+            current_clients,
+            service.legacy_configuration,
+            digest,
+            sync._lock,
+        )
+        if native_identity is not None:
+            native_identity.legacy = legacy_service
         native_flow = NativeFlow(native_identity, sync, inventory) if native_identity else None
         if native_identity is not None and native_flow is not None:
             sync.binding_check = native_flow.check_binding
@@ -226,12 +244,18 @@ async def assembled(
             native_flow,
             controls,
             recovery,
+            legacy_service,
         )
         heartbeat: asyncio.Task[None] | None = None
         collector: asyncio.Task[None] | None = None
         descriptor = layout.child("runtime.json")
         try:
             await service.start()
+            try:
+                await SqliteHooks(state).cleanup(service.clock.now())
+                await finish_io(lambda: cleanup_drafts(layout))
+            except HubError, OSError:
+                service._log("retention_start_failed")
             await sync.recover()
             await finish_io(
                 lambda: atomic_write(
@@ -328,6 +352,7 @@ async def serve(settings: Settings) -> None:
                         native_flow=runtime.native_flow,
                         controls=runtime.controls,
                         recovery=runtime.recovery,
+                        legacy=runtime.legacy,
                         on_shutdown=stopping.set,
                     ),
                     host="127.0.0.1",

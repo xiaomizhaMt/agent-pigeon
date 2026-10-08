@@ -87,3 +87,6 @@ class HookReply:
     # This is observational UI metadata, never authority to approve or receive.
     subject_revision: int | None = None
     inventory_check_id: str | None = None
+    legacy_check_id: str | None = None
+    legacy_pair_ids: tuple[str, ...] = ()
+    legacy_total: int = 0
