@@ -97,6 +97,7 @@ verify_pack / sync / offer_page / read_delivery / ack`。没有代替面板确�
 自动打开面板的请求在同一服务实例中最多每 30 秒一次；被限频时仍提示、拦截并保存原话，
 不当作确认或取消。这不检测浏览器页面是否仍打开，客户端或浏览器是否复用已有页面也未验证。
 对端有未完成的批次时返回 `peer_delivery_pending`，与本端的 `delivery_unknown` 分开。
+库里有缺少桌面身份的旧配对时，未配对的 Claude 会话可能因 `legacy_pair_unresolved` 被拦，见下文“旧配对与重新配对”。
 
 正常 UserPromptSubmit 只携带元数据到服务。无待收内容时不输出通知；已批准范围的
 固定批次只返回短通知，指引模型调用 `offer_page`、精确原生读取和 `ack`。
@@ -105,20 +106,24 @@ verify_pack / sync / offer_page / read_delivery / ack`。没有代替面板确�
 业务提示始终由用户提交，本工具不调用客户端发送接口。
 
 入口读取上限为 1 MiB，HTTP 等待每段最多 1.5 秒，离线元数据核查最多等待 0.5 秒；
-无法证明无关时阻断。草稿写入成功才显示已保存；超出边界或写入失败时明确提示保留输入。
+无法证明无关时阻断。草稿写入成功才显示已保存，并写明保留 30 天；超出边界或写入失败时明确提示保留输入。
 这些是本工具的等待限制，不是对真实宿主崩溃／超时行为的保证。
 原生自动往返、真实客户端重启、桌面记录 cwd 随 cd 的变化仍未验收。
 
 ## 控制记录与业务历史
 
-管理接口经 CLI/MCP 返回 `_ach_control` 标记，同时保存对应的操作、参数和结果。
+管理接口经 CLI/MCP 返回 `_ach_control` 标记，同时保存一张控制票据。票据格式 2 只存操作、
+规范化参数与结果的 SHA-256 摘要（规范化方式与原来的完全一致比较相同），以及 CLI 各命令写法的摘要，
+不再保存结果正文；匹配比较摘要。
 识别需要原生调用 ID、调用与结果顺序及服务记录完全相符；不能靠标记字样或模型自述。
 已覆盖状态、配对列表／候选、已选来源、补采、归档选择、配对提案、sync、offer_page 和 ack。
 MCP 限本插件的工具名称；Shell 限单条规范命令，未知包装、组合命令或截断保持原样。
 用户请求不因出现本工具名称而被排除。原始归档不会删除控制记录；
 同步投影给出 `verified_bridge_control` 排除原因。
 
-`read_session`、`read`、`search`、`read_delivery` 的响应同样保存操作、参数和结果。
+`read_session`、`read`、`search`、`read_delivery` 的票据另存核验所需的最小指针（快照、序号与哈希，
+或批次、分块与目标会话），缺失、畸形与合法的空结果分开记录。票据不按时间删除：删了以后，
+已排除的控制记录会在补齐完整历史、迁移或重新配对时被当作普通内容同步。
 可核验的读取副本不回流对端：归档读取须对应本配对当前或已确认迁移来源的固定记录锚点；
 批次读取须属于本配对，且读取任务就是该批次的目标身份与源代次。只排除这样的工具结果，
 排除原因为 `verified_read_copy`；工具调用、用户请求和助手的新解释都保留。
@@ -181,7 +186,7 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 不生成原生回执，也不改动旧批次；因此不会整批重投，`confirmed_through` 不因沿用推进。
 取消保持暂停，缺少明确映射或格式不支持时不能自动采用新日志。
 
-`drafts` 离线列出被拦草稿，`draft <id>` 取回原话，不自动重发。
+`drafts` 离线列出被拦草稿及其到期时间，`draft <id>` 取回原话，不自动重发；保留期限见下文“保留期限”。
 `pause --project <已配置项目>` 在服务离线时也能暂停该项目的规范化门控；
 `resume --project <同一项目>` 恢复检查。两者不修改历史接收状态。
 无项目或只想停用一条原生入口时，用 `pause --scope <id>`／`resume --scope <id>`。
@@ -189,6 +194,62 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 显式指定 `--store` 时，`pause`、`resume`、`drafts`、`draft` 不解析客户端配置；
 已暂停的 `native-hook`、`hook` 入口即使配置损坏也安静退出。未暂停的入口和服务仍严格校验配置；
 恢复暂停不会修复配置，也不会提交原话。
+
+## 旧配对与重新配对
+
+旧配对指未拒绝、Claude 端没有桌面身份的配对或提案：`claude_desktop_id` 为空，Claude 端的项目归属也没有
+桌面 ID。它们来自升级前的数据，或显式 link 时 Claude 端元数据读不出而生成的提案。已确认的旧配对已不能同步；
+没有桌面身份，就无法排除某个新会话正是它的 Claude 任务重启后换出的新日志。
+
+守卫与关联：
+- 服务只凭客户端桌面记录确定旧配对的桌面任务：某条记录的当前日志 ID 与旧日志 ID 完全相同，而且经可核验的
+  完整枚举确认唯一（按身份名单读取的部分清单不算）。结果单独保存为守卫关联，只用来缩小拦截范围；
+  不写回配对、不补项目归属、不恢复同步。读不全、重复或有冲突时保持未确定。
+- 没有关联时，所有未配对的 Claude 会话都被拦下（`impact=all_unbound_claude`）；有关联时，只拦旧配对自己的
+  两个会话，以及同一桌面任务换出的新日志（`members_only`）。不按名称、目录、时间或内容相似度推断。
+- 真正未确认过的提案不触发全局拦截，只在会话属于它时提示待决定；记录里有过决定、批次或回执的提案按已绑定处理。
+- 被拦时原因码为 `legacy_pair_unresolved`，hook 结果附 `legacy_check_id`、前 16 个 `legacy_pair_ids`
+  与 `legacy_total`；完整名单分页读取 `GET /v1/legacy/checks/<id>`。服务离线时，拦截提示只列前 16 个编号。
+- `POST /v1/legacy/refresh` 按当前客户端记录重新核验关联，返回 `sync_authorized: false`。
+  保存关联期间清单有更新时，这次关联作废，原因仍记为 `legacy_association_conflict`。
+
+解除：
+- `POST /v1/legacy/pairs/<id>/retire` 只接受面板会话（同源与 CSRF），提交列表所示的 `revision` 与
+  `guard_revision`；同一决定重试返回原结果，版本过期为 `stale_decision`。CLI／MCP 凭据不能解除。
+- 只用于已确认的旧配对；纯提案仍走提案确认或“不配对”。解除后状态为 `retired`，不同于“不配对”
+  （`rejected`）：不算用户排除的组合，同样的两端之后可以重新配对。
+- 范围、顺序、批次原文、已确认回执和副本证据都保留；未完成的批次转为 `cancelled`
+  （`legacy_pair_retired`），不伪造迁移关系或回执。已发出的通知、客户端已读到的正文和本机已生成的交付文件
+  无法撤回；解除只保证不再产生新投递，也不再推进接收。已解除行仍带关联字段，但不代表任何同步权限。
+- 最后同步时间没有可靠记录，列表返回 `last_sync_at: null`、`last_sync_time_status: not_recorded`。
+
+重新配对：
+- 只要当前提案与已解除的配对有关（有前驱、后继被旧副本阻断，或共享成员），面板就不预选任何范围，
+  也不显示系统建议，必须由用户选择；即使另一端是全新的空会话也一样。普通首次配对仍按首次配对建议规则处理。
+  `GET /v1/legacy/successors/<id>` 固定给出两条说明：选“从现在开始”不会补上旧配对最后一次同步之后的内容，
+  补齐完整历史可能重复已同步过的内容。
+- 两端身份、来源、代次与旧锚点都一致时，旧配对记为前驱（`predecessor_pair_ids`），其中能核验的读取副本
+  继续排除；旧回执仍属于旧配对，不计作新配对收到的内容。
+- 旧读取副本无法核验时（MCP 与 CLI 读取都包括），列出位置（只有标识，没有正文或路径），原因为
+  `legacy_copy_unresolved`；此时三种范围都不能确认，确认与准备批次都会被拒绝，仍可选择“不配对”。
+- 不提供原地升级旧配对。
+
+## 保留期限
+
+- 被拦草稿保留 30 天，按有效的保存时间计算，不设条数上限。新格式只存取回所需的字段（原话、时间、原因、
+  端和入口），不再保存完整的 hook 事件；旧格式仍可读取。`drafts` 列出 `expires_at` 与 `retention_status`；
+  取回不删除；已清理或不存在时为 `draft_not_found`，与读取失败分开。
+- 清理在保存新草稿、执行 `drafts` 和服务启动时分小批进行，有时间与条数预算，不是按时启动的任务，
+  所以草稿不会恰好在第 30 天消失。保存时间无效、在未来或时钟回拨时不清理；损坏记录保留并报告。
+  保留策略文件 `retention.json` 是固定内容，无效或格式不明时不清理，也不回退到默认值。
+  升级后第一次清理就会删除已超过 30 天的旧草稿。
+- 身份观察的完整内容保留 7 天，授权在过期满 7 天后删除；每个身份最新的一条观察、仍有效的授权
+  和未决迁移计划引用的观察保留。删除观察时留下永久的去重记录，同一事件编号再次上报会被拒绝，不能续期。
+  5 分钟时效和服务实例绑定不变。
+- 控制票据长期保留，只存摘要与最小指针（见上文）；读取副本证据随配对保留，包括已解除的配对。
+- 受控删除或改写前开启 SQLite `secure_delete=ON`；不在 hook 或自动清理中执行 VACUUM，也不删除 WAL／SHM。
+  这些不承诺擦除迁移前备份、WAL、文件系统或设备上的残留；迁移前备份仍含当时的全部数据，其保留另行决定。
+- 事件日志、`runtime_probes`、`sync_decisions`、迁移计划与别名不在本轮按时清理范围。
 
 ## 面板对接
 
@@ -202,6 +263,13 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 - 来源页的“最近的入口诊断”。
 
 诊断列出读不出的会话及其读不出的字段。最终界面已用合成数据通过浏览器复查，真实客户端下的使用尚未验收。
+
+旧配对的界面：
+- 待处理页里，每条未解除的已确认旧配对单独成卡，可两步确认后解除，或重新核验身份。
+- 因旧配对被拦的提交，可打开那次判定的完整名单（分页），并在其中解除；名单中的配对全部解除后，标为已处理。
+- 配对页列出未解除的旧配对和旧提案。面板按配对列表认出缺桌面身份的配对，必要时往后翻页读取详情；
+  读不到详情的仍按旧配对显示，不当作可同步的配对，但在读到之前不能解除。
+- 重新配对时不预选范围；旧副本无法核验时，列出位置并禁止确认。
 
 界面把归档快照称为“本机已保存”：它是本工具在本机保存的日志快照，不表示对方已收到，
 也不移动或改动原客户端里的对话。配对页的“已具备”对应 confirmed_through，包含该端原有内容和
@@ -234,8 +302,12 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 | 批次提示 | 批次摘要的 warnings 与固定 warning_messages |
 | 独立工作恢复 | order-preview、order-decision；关闭／取消不作选择 |
 | 日志实例迁移 | recovery、recoveries、recovery decision（含 history_choice）、differences 分页；列出旧未决批次、可沿用范围、继承差异与 blocked_reason |
-| 新提示码 | history_confirmation、inheritance_unresolved、peer_delivery_pending、unverified_read_copy_retained；清单相关：candidate_unverified、codex_inventory_unavailable、claude_inventory_unavailable、inventory_timeout、index_scope_changed、title_unknown |
-| 原生触发诊断 | status.native_last_results：本次服务内各范围最后的判定，不代表正文回执；被拦判定附 subject_revision（产生该判定时所用的批次或配对版本），只供界面判断是否已处理，不是授权或回执；因清单被拦时附 inventory_check_id，可打开该次诊断 |
+| 旧配对列表 | `GET /v1/legacy/pairs?start=&limit=`（limit 1–100，默认 20）：缺桌面身份的配对与已解除的历史；每行含 revision、guard_revision、state、recorded_title、members（端与会话 ID，不含路径或正文）、association_status、desktop_id、impact、pristine_proposal、can_retire、last_sync_at（恒为 null）、retirement |
+| 解除旧配对 | `POST /v1/legacy/pairs/<id>/retire`：只限面板会话，提交 revision 与 guard_revision；`POST /v1/legacy/refresh` 重新核验关联，不授予同步 |
+| 旧配对拦截 | 被拦判定附 legacy_check_id、legacy_pair_ids（前 16 个）、legacy_total；`GET /v1/legacy/checks/<id>` 分页返回那次的名单，行内为当前状态；每个入口只保留最近一次，最多 64 份，过期为 404 |
+| 重新配对的旧副本 | `GET /v1/legacy/successors/<id>`：predecessor_pair_ids、blocked_reason、问题位置（端、来源键、快照、记录位置）、range_warnings、new_receipts_from_predecessors=false；配对摘要另含 predecessor_pair_ids、successor_blocked、successor_issue_count、successor_blocked_reason、retirement |
+| 新提示码 | history_confirmation、inheritance_unresolved、peer_delivery_pending、unverified_read_copy_retained；清单相关：candidate_unverified、codex_inventory_unavailable、claude_inventory_unavailable、inventory_timeout、index_scope_changed、title_unknown；旧配对与草稿：legacy_pair_unresolved、legacy_pair_retired、legacy_copy_unresolved、draft_not_found；批次状态新增 cancelled |
+| 原生触发诊断 | status.native_last_results：本次服务内各范围最后的判定，不代表正文回执；被拦判定附 subject_revision（产生该判定时所用的批次或配对版本），只供界面判断是否已处理，不是授权或回执；因清单被拦时附 inventory_check_id，可打开该次诊断；因旧配对被拦时附 legacy_check_id |
 | 原文检索 | search |
 
 `pack`、`pack/verify` 供 CLI／MCP 使用，尚未接入面板。
@@ -247,9 +319,12 @@ Claude 桌面任务映射到新日志时，已确认配对暂停。面板用
 P2 元数据响应省略工作目录和来源文件路径；显式 `read` 的原始字节保持完整，不做打码改写。
 No folder 的账号／组织临时路径不进入常规列表。
 
-普通新配对格式为 5，经迁移的配对为格式 7（格式 6 为此前的迁移版本）；新批次格式为 4，
-被迁移替代的批次至少为格式 3；迁移预览格式为 3，旧预览须重新生成后才能采用。
-数据库版本为 7（新增读取副本表，先备份再事务迁移）。门控索引在启用原生范围时为格式 3：
-携带分层清单事实，并绑定启用范围配置，配置变化后不沿用；未启用原生范围时为格式 2。
-旧格式仍可读，缺少新证据时保守阻断。归档解析策略仍为 5，原生正文回执规则不变；
+普通新配对格式为 5，经迁移的配对为格式 7（格式 6 为此前的迁移版本），带解除或前驱信息的配对为格式 8；
+新批次格式为 4，被迁移替代的批次至少为格式 3，随旧配对解除而作废（cancelled）的批次为格式 5；
+迁移预览格式为 3，旧预览须重新生成后才能采用。
+数据库版本为 8：新增守卫关联、观察去重记录与清理记录，并把控制票据改写为格式 2；先备份，再在一个事务中迁移，
+遇到损坏的票据整体回滚。门控索引在启用原生范围时为格式 4：在格式 3 的分层清单事实之外携带旧配对守卫事实，
+绑定启用范围与守卫相关的配置，配置变化后不沿用；未启用原生范围时为格式 2。旧格式 1–3 仍可读，
+缺少新证据时保守阻断。草稿格式为 2（格式 1 仍可读），保留策略文件格式为 1。
+旧程序不保证能打开新的数据库、配对或批次，不应降级读写。归档解析策略仍为 5，原生正文回执规则不变；
 控制分类与读取副本都不提供接收信用。

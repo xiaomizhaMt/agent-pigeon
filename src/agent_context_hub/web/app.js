@@ -26,9 +26,11 @@ const state = {
   differences: new Map(),
   receipts: new Map(),
   pairHistory: new Map(),
-  // Legacy bindings without a desktop identity: { items, total, next_start } | { error } | null.
+  // Legacy bindings without a desktop identity: { items, total, missing } | { error } | null.
   legacy: null,
   successors: new Map(),
+  // check_id -> every pair ID that one blocked submission named (the reply carries at most 16).
+  legacyChecks: new Map(),
   selected: null,
   selectedError: null,
   candidates: null,
@@ -553,14 +555,35 @@ function confirmInline(host, message, confirmLabel, onConfirm) {
 
 /* ---------- Data loading ---------- */
 
-/* The first page is enough for the inbox; the pairs page says when there are more. */
-async function loadLegacy() {
+/* Same rule as the service: an open pair whose Claude side has no desktop identity. */
+function lacksDesktop(pair) {
+  if (pair.state !== "proposed" && pair.state !== "active") return false;
+  const claude = [pair.members.left, pair.members.right].find((member) => member.identity.endpoint === "claude");
+  return !pair.claude_desktop_id && !(claude && claude.client_project && claude.client_project.desktop_id);
+}
+
+/*
+ * Retired history can fill the first pages, so an open binding may sit further on. The first
+ * page is always read; later ones only while a desktop-less pair still lacks its row (the
+ * guard version is needed to retire it).
+ */
+async function loadLegacy(pairs) {
+  const wanted = new Set(pairs.filter(lacksDesktop).map((pair) => pair.pair_id));
+  const items = [];
+  let total = 0;
   try {
-    return await api("/v1/legacy/pairs?start=0&limit=100");
+    for (let start = 0, page = 0; start !== null && (page === 0 || wanted.size) && page < 50; page += 1) {
+      const data = await api(`/v1/legacy/pairs?start=${start}&limit=100`);
+      items.push(...data.items);
+      total = data.total;
+      for (const item of data.items) wanted.delete(item.pair_id);
+      start = data.next_start;
+    }
   } catch (error) {
     if (error.code === "authentication" || error.code === "network") throw error;
     return error.code === "route_unavailable" ? null : { error };
   }
+  return { items, total, missing: [...wanted] };
 }
 
 async function loadCore() {
@@ -570,8 +593,8 @@ async function loadCore() {
   let legacy = null;
   const recoveries = new Map();
   if (status.sync_controls_available) {
-    const [reviews, catalog, legacyList] = await Promise.all([api("/v1/sync/requests"), api("/v1/sync/pairs"), loadLegacy()]);
-    legacy = legacyList;
+    const [reviews, catalog] = await Promise.all([api("/v1/sync/requests"), api("/v1/sync/pairs")]);
+    legacy = await loadLegacy(catalog.pairs);
     pairs = catalog.pairs;
     // Decided batches leave the review list; keep the ones a hook result still waits on.
     const listed = new Set(reviews.capacity.map((d) => d.delivery_id));
@@ -729,6 +752,25 @@ const legacyItems = () => (state.legacy && !state.legacy.error ? state.legacy.it
 const legacyById = (id) => legacyItems().find((item) => item.pair_id === id) || null;
 
 /*
+ * The service's row for a desktop-less pair, or a placeholder when that row could not be read.
+ * A placeholder can't be retired (no guard version) but is never shown as a syncable pair.
+ */
+function legacyFor(pair) {
+  const row = legacyById(pair.pair_id);
+  if (row) return row;
+  if (!lacksDesktop(pair)) return null;
+  return {
+    pair_id: pair.pair_id, revision: pair.revision, guard_revision: null, state: pair.state,
+    recorded_title: pair.title, association_status: null, desktop_id: null, impact: null,
+    pristine_proposal: null, can_retire: false, retirement: null, unloaded: true,
+    members: [pair.members.left, pair.members.right].map((m) => ({ endpoint: m.identity.endpoint, session_id: m.identity.session_id })),
+  };
+}
+
+/* Open legacy bindings and proposals, in the order of the pair list. */
+const openLegacy = () => state.pairs.map(legacyFor).filter((item) => item && item.state !== "retired");
+
+/*
  * Earlier retired bindings that shared a member with this proposal. A re-pair can then
  * skip unsynced old work or repeat synced history, so its range choice needs the warning.
  */
@@ -742,13 +784,13 @@ function inboxModel() {
   const pairing = state.syncRequests.pairs || [];
   const batches = (state.syncRequests.capacity || []).filter((d) => !TERMINAL_BATCH.has(d.status));
   // A legacy binding cannot migrate or continue; its own card offers the only way out.
-  const current = state.pairs.filter((p) => p.state === "active" && !legacyById(p.pair_id));
+  const current = state.pairs.filter((p) => p.state === "active" && !legacyFor(p));
   const paused = current.filter((p) => p.issue === "runtime_identity_changed");
   const issues = current.filter((p) => p.issue && p.issue !== "runtime_identity_changed");
   const orders = orderPairIds();
   const diagnostics = (state.requests || []).filter((r) => r.state === "pending");
   // Proposals among them already arrive as pairing requests; only bindings need a card here.
-  const legacy = legacyItems().filter((item) => item.state === "active");
+  const legacy = openLegacy().filter((item) => item.state === "active");
   const count = pairing.length
     + batches.filter((d) => ACTIONABLE_BATCH.has(d.status)).length
     + paused.length + issues.length
@@ -859,7 +901,8 @@ function cardIdFor(result) {
   if (result.reason === "independent_work_on_both_sides" && result.pair_id) return `order-${result.pair_id}`;
   if (result.reason === "legacy_pair_unresolved") {
     const open = (result.legacy_pair_ids || []).find((id) => {
-      const item = legacyById(id);
+      const pair = pairById(id);
+      const item = pair && legacyFor(pair);
       return item && item.state === "active";
     });
     return open ? `legacy-${open}` : null;
@@ -867,6 +910,45 @@ function cardIdFor(result) {
   if (result.delivery_id) return `delivery-${result.delivery_id}`;
   if (result.pair_id) return `pair-${result.pair_id}`;
   return null;
+}
+
+/*
+ * Every pair one blocked submission named. The reply lists at most 16; a longer list is read
+ * once from that check, page by page, and kept under its check_id. Unknown until fully read.
+ */
+function legacyCheckIds(result) {
+  const listed = result.legacy_pair_ids || [];
+  if (listed.length >= result.legacy_total) return listed;
+  if (!result.legacy_check_id) return null;
+  let entry = state.legacyChecks.get(result.legacy_check_id);
+  if (!entry) {
+    entry = { status: "loading" };
+    state.legacyChecks.set(result.legacy_check_id, entry);
+    (async () => {
+      const ids = [];
+      for (let start = 0, page = 0; start !== null; page += 1) {
+        if (page >= 50) throw new ApiError("input_too_large");
+        const data = await api(`/v1/legacy/checks/${enc(result.legacy_check_id)}?start=${start}&limit=100`);
+        ids.push(...data.items.map((item) => item.pair_id));
+        start = data.next_start;
+      }
+      return ids;
+    })()
+      .then((ids) => {
+        entry.status = "ready";
+        entry.ids = ids;
+      })
+      .catch((error) => {
+        entry.status = "error";
+        entry.error = error;
+      })
+      .finally(() => {
+        if (ui.route !== "inbox") return;
+        if (ui.busy || editing()) ui.deferredRender = true;
+        else renderView();
+      });
+  }
+  return entry.status === "ready" ? entry.ids : null;
 }
 
 /* A hook result stays until the next submission; say so when its cause is already handled. */
@@ -880,10 +962,13 @@ function handledNote(result) {
     return "已选择顺序，回到原会话重新提交即可。";
   }
   if (result.reason === "legacy_pair_unresolved") {
-    // Only a complete list whose pairs are all retired counts; anything unknown stays open.
-    const ids = result.legacy_pair_ids || [];
-    const done = ids.length && ids.length === result.legacy_total
-      && ids.every((id) => (legacyById(id) || {}).state === "retired");
+    // Only the complete list of that check, every pair of it retired, counts; anything unknown stays open.
+    // While a listed pair is still open the answer is already "no", so the rest is read only after that.
+    const retired = (id) => (pairById(id) || {}).state === "retired";
+    const listed = result.legacy_pair_ids || [];
+    if (!listed.length || !listed.every(retired)) return null;
+    const ids = legacyCheckIds(result);
+    const done = !!ids && ids.length === result.legacy_total && ids.every(retired);
     return done ? "这次拦下所涉及的旧配对都已解除，回到原会话重新提交即可。" : null;
   }
   if (delivery && delivery.status === "cancelled") return "这个批次已随旧配对解除而作废，不需要处理。";
@@ -1054,8 +1139,11 @@ function pairingCard(pair) {
   const R = endpointName(right.identity.endpoint);
   const differ = pair.warnings.includes("project_directories_differ");
   const available = pair.project_confirmation_available;
+  // Re-pairing after a retired binding: the user picks the range; no suggestion becomes the default,
+  // not even an empty-history one. The advice is still read for the last-record times it carries.
+  const repair = !!pair.successor_blocked || (pair.predecessor_pair_ids || []).length > 0 || retiredRelatives(pair).length > 0;
   const advice = available ? recommendationFor(pair) : null;
-  const suggested = advice && advice.status === "ready" ? advice.data.suggested_choice : null;
+  const suggested = advice && advice.status === "ready" && !repair ? advice.data.suggested_choice : null;
   const hints = advice && advice.status === "ready" ? { left: advice.data.left, right: advice.data.right } : {};
   const card = h("article", { class: "card", id: `pair-${pair.pair_id}` },
     cardHead("配对请求", pair.title, badge("待你决定", "warn"), scopeText(pair)),
@@ -1072,12 +1160,11 @@ function pairingCard(pair) {
     summary.textContent = available && choice && !blocked ? `确认后按「${choiceTitle(choice, L, R)}」建立配对。` : "";
   };
   const legacy = legacyById(pair.pair_id);
-  if (legacy && !legacy.pristine_proposal) {
+  if (legacy && legacy.pristine_proposal === false) {
     card.append(callout("danger", "这条提案的记录有矛盾",
       "它缺少桌面身份，记录里又有过决定或批次，所以按已绑定处理，正在拦下所有未配对的 Claude 会话。它无法确认；不再需要的话，请选择“不配对”。"));
   }
-  const relatives = retiredRelatives(pair);
-  if (blocked || (pair.predecessor_pair_ids || []).length || relatives.length) card.append(repairNotice(pair));
+  if (repair) card.append(repairNotice(pair));
   if (blocked) card.append(successorBlock(pair));
   if (pair.issue) card.append(callout("danger", codeTitle(pair.issue), pair.issue_message || codeText(pair.issue)));
   if (!available) {
@@ -1100,7 +1187,7 @@ function pairingCard(pair) {
       update();
     })));
   }
-  if (advice) card.append(adviceBox(advice, L, R));
+  if (advice && !repair) card.append(adviceBox(advice, L, R));
   const tag = (choice) => (choice === suggested ? "（系统建议）" : "");
   const choices = choiceGroup("选择同步范围", key, [
     ["full_to_left", `补齐到 ${L}${tag("full_to_left")}`, `${L} 会话接收 ${R} 会话的完整历史（本机已保存 ${number(right.baseline_parts)} 个普通片段）。${L} 已有的内容保留。`],
@@ -1111,7 +1198,7 @@ function pairingCard(pair) {
     update();
   }, !available);
   // Open by itself when there is nothing to follow; a suggestion keeps manual choice one click away.
-  const settled = advice && advice.status !== "loading";
+  const settled = repair || (advice && advice.status !== "loading");
   const open = form.manualOpen ?? (available && settled && !suggested);
   const fold = h("details", { class: "fold", open },
     h("summary", { text: "修改同步范围（首次配对可以自己选择）" }), h("div", { class: "fold-body" }, choices));
@@ -1198,7 +1285,7 @@ function legacyFacts(item) {
   return h("dl", { class: "facts compact" },
     fact("名称", `「${item.recorded_title}」（建立时保存的名称）`),
     item.members.map((member) => fact(`${endpointName(member.endpoint)} 会话`, idTag(member.session_id))),
-    item.state === "retired" ? null : fact("桌面身份", h("span", null, assoc, h("span", { class: "hint", text: ` ${assocDetail}` }))),
+    item.state === "retired" || item.unloaded ? null : fact("桌面身份", h("span", null, assoc, h("span", { class: "hint", text: ` ${assocDetail}` }))),
     item.desktop_id ? fact("Claude 桌面任务", idTag(item.desktop_id)) : null,
     fact("最后同步", "未记录（旧版本没有可靠的同步时间）"),
     item.retirement ? fact("解除时间", when(item.retirement.retired_at)) : null);
@@ -1228,11 +1315,14 @@ function reverifyButton(scope) {
   });
 }
 
+const UNLOADED_NOTE = "还没读到这条旧配对的详情（列表很长或刚有变化），刷新后再处理。在此之前它仍按旧配对对待，不会当作可同步的配对。";
+
 function legacyCard(item) {
-  const [impact, tone] = LEGACY_IMPACT[item.impact] || [item.impact, "plain"];
-  const lead = item.impact === "members_only"
-    ? "这条配对建立于旧版本，没有记录桌面身份。现在已按客户端记录确定它的桌面任务，所以只拦它自己的两个会话，以及同一桌面任务换出的新日志；其他会话不受影响。它本身已不能继续同步。"
-    : "这条配对建立于旧版本，没有记录桌面身份。本工具无法排除某个新会话正是它换出的新日志，所以正在拦下所有未配对的 Claude 会话。它本身也已不能继续同步。";
+  const [impact, tone] = item.unloaded ? ["旧配对", "warn"] : LEGACY_IMPACT[item.impact] || [item.impact, "plain"];
+  const lead = item.unloaded ? UNLOADED_NOTE
+    : item.impact === "members_only"
+      ? "这条配对建立于旧版本，没有记录桌面身份。现在已按客户端记录确定它的桌面任务，所以只拦它自己的两个会话，以及同一桌面任务换出的新日志；其他会话不受影响。它本身已不能继续同步。"
+      : "这条配对建立于旧版本，没有记录桌面身份。本工具无法排除某个新会话正是它换出的新日志，所以正在拦下所有未配对的 Claude 会话。它本身也已不能继续同步。";
   const card = h("article", { class: "card", id: `legacy-${item.pair_id}` },
     cardHead("旧配对", item.recorded_title, badge(impact, tone), "升级前建立，缺少桌面身份"),
     h("p", { class: "lead", text: lead }),
@@ -1242,14 +1332,16 @@ function legacyCard(item) {
   actions.append(reverifyButton(card));
   card.append(actions,
     h("p", { class: "hint", text: "不再需要这条旧配对，就解除它；解除后历史保留，可以重新配对。“重新核验身份”只按客户端记录确定它属于哪个桌面任务，用来缩小拦截范围，不会恢复同步。" }),
-    metaLine([["配对", item.pair_id], ["版本", item.revision], ["守卫版本", item.guard_revision]]));
+    metaLine([["配对", item.pair_id], ["版本", item.revision], item.unloaded ? null : ["守卫版本", item.guard_revision]]));
   return card;
 }
 
 function legacyRow(item, after = null) {
-  const [impact, tone] = item.state === "retired" ? ["已解除", "plain"] : LEGACY_IMPACT[item.impact] || [item.impact, "plain"];
+  const [impact, tone] = item.state === "retired" ? ["已解除", "plain"]
+    : item.unloaded ? ["旧配对", "warn"] : LEGACY_IMPACT[item.impact] || [item.impact, "plain"];
   const note = item.state === "retired"
     ? `已于 ${when(item.retirement && item.retirement.retired_at)} 解除，历史与回执保留。`
+    : item.unloaded ? UNLOADED_NOTE
     : item.state === "proposed"
       ? item.pristine_proposal
         ? "尚未确认的提案：只在它自己的会话提交时提示，不影响其他会话。请在“待处理”中处理。"
@@ -1280,7 +1372,7 @@ async function showLegacyCheck(checkId, start = 0) {
   try {
     data = await api(`/v1/legacy/checks/${enc(checkId)}?start=${start}&limit=20`);
   } catch (error) {
-    const fallback = legacyItems().filter((item) => item.state !== "retired");
+    const fallback = openLegacy();
     setChildren(body,
       callout("warn", "读取未完成", error.code === "not_found"
         ? "这次的阻断记录已不在保留范围内：服务只保留每个入口最近一次、最多 64 份记录，重启后清空。下面是当前所有未解除的旧配对。"
@@ -1666,7 +1758,7 @@ function pairLabels(pair) {
   if (pair.state === "proposed") return ["待确认", "warn"];
   if (pair.state === "rejected") return ["不配对", "plain"];
   if (pair.state === "retired") return ["已解除", "plain"];
-  if (pair.state === "active" && legacyById(pair.pair_id)) return ["旧配对，不能同步", "danger"];
+  if (pair.state === "active" && legacyFor(pair)) return ["旧配对，不能同步", "danger"];
   if (pair.issue) return ["已暂停", "danger"];
   if (pair.state === "active") return ["已生效", "ok"];
   return [pair.state, "plain"];
@@ -1718,7 +1810,7 @@ function pairOverview(pair) {
     card.append(callout("info", "旧配对已解除",
       `${pair.retirement ? `${when(pair.retirement.retired_at)} 解除。` : ""}原有范围、批次原文和回执都保留，不再投递正文，也不再推进接收；它的未完成批次已作废。`));
   }
-  const legacy = pair.state === "active" ? legacyById(pair.pair_id) : null;
+  const legacy = pair.state === "active" ? legacyFor(pair) : null;
   if (legacy) {
     card.append(callout("danger", "缺少桌面身份的旧配对",
       "它建立于旧版本，已不能继续同步，并会拦下相关的 Claude 会话。不再需要的话请解除；解除后历史保留，可以重新配对。",
@@ -1757,15 +1849,14 @@ function legacySection() {
   if (!data) return null;
   const section = h("section", { class: "section" },
     sectionHead("旧配对", "升级前留下、缺少桌面身份的配对和提案。它们已不能继续同步；不再需要时请解除，解除后历史保留，可以重新配对。", reverifyButton()));
+  const open = openLegacy();
   if (data.error) {
-    section.append(callout("warn", "读不到旧配对", explain(data.error)));
-    return section;
+    section.append(callout("warn", "读不到旧配对的详情", `${explain(data.error)} 下面按配对列表列出缺少桌面身份的配对；读到详情之前不能解除。`));
   }
-  const open = (data.items || []).filter((item) => item.state !== "retired");
-  if (!open.length) return null;
+  if (!open.length) return data.error ? section : null;
   section.append(h("ul", { class: "rows" }, open.map((item) => legacyRow(item))));
-  if (data.total > (data.items || []).length) {
-    section.append(h("p", { class: "hint", text: `共 ${number(data.total)} 条（含已解除的），这里只读取了前 ${number(data.items.length)} 条。` }));
+  if ((data.missing || []).length) {
+    section.append(h("p", { class: "hint", text: `有 ${number(data.missing.length)} 条还没读到详情（列表很长或刚有变化），刷新后再处理；在此之前它们仍按旧配对对待。` }));
   }
   return section;
 }
