@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import re
+import shlex
 from pathlib import Path
 
 from agent_context_hub.domain.errors import ErrorCode, HubError
@@ -39,6 +41,22 @@ def _plain_path(value: Path) -> str:
     if not value.is_absolute() or value.drive.startswith("\\\\"):
         raise HubError(ErrorCode.INVALID_INPUT)
     return str(value.resolve())
+
+
+def _command_hook(endpoint: str, command: str, arguments: list[str]) -> dict[str, object]:
+    if endpoint == "claude":
+        return {"type": "command", "command": command, "args": arguments, "timeout": 8}
+    tokens = [command, *arguments]
+    if os.name != "nt":
+        return {"type": "command", "command": shlex.join(tokens), "timeout": 8}
+    # Codex uses the session shell, with a cmd.exe fallback on Windows. Accept only
+    # unquoted literal tokens shared by cmd and PowerShell; never guess escaping.
+    if any(re.fullmatch(r"[A-Za-z0-9_./:\\-]+", token) is None for token in tokens):
+        raise HubError(ErrorCode.INVALID_INPUT)
+    line = " ".join(tokens)
+    if len(line) > 8000:  # Leave room below cmd.exe's command-line limit.
+        raise HubError(ErrorCode.INVALID_INPUT)
+    return {"type": "command", "command": line, "commandWindows": line, "timeout": 8}
 
 
 def preview(
@@ -96,12 +114,11 @@ def preview(
                     "UserPromptSubmit": [
                         {
                             "hooks": [
-                                {
-                                    "type": "command",
-                                    "command": command,
-                                    "args": [*arguments, "native-hook", "--scope", native_scope],
-                                    "timeout": 8,
-                                }
+                                _command_hook(
+                                    endpoint,
+                                    command,
+                                    [*arguments, "native-hook", "--scope", native_scope],
+                                )
                             ]
                         }
                     ]
