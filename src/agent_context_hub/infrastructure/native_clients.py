@@ -15,6 +15,7 @@ from .client_inventory import LocalInventory, title_value
 from .client_projects import MAX_METADATA_BYTES, LocalClientProjects
 from .runtime.files import finish_io
 from .runtime.json_fields import JsonFields
+from .runtime.native_paths import transcript_locator
 from .sources import LocalSources
 
 
@@ -142,7 +143,7 @@ class LocalCurrentClients:
         return title_value(value)
 
     def _locator(self, event: HookEvent) -> Path:
-        path = self.sources._path(event.transcript_path)
+        path = self.sources._path(transcript_locator(event.transcript_path))
         roots = tuple(self.sources._path(root) for root in self.sources.roots)
         if path.suffix.lower() != ".jsonl" or not any(
             path == root if root.is_file() else path.is_relative_to(root) for root in roots
