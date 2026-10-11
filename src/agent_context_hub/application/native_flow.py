@@ -14,6 +14,7 @@ from agent_context_hub.domain.native_hooks import (
     HookObservation,
     HookReply,
 )
+from agent_context_hub.domain.native_limits import TRIGGER_SECONDS
 from agent_context_hub.domain.sync import Pair
 
 from .inventory import InventoryObservation, InventoryService
@@ -32,6 +33,20 @@ class NativeFlow:
         self._panel_opened_at: float | None = None
         self.last_results: dict[str, HookReply] = {}
         self._inventory_check_id: str | None = None
+        self.trigger_seconds = TRIGGER_SECONDS
+        self._active: asyncio.Task[HookReply] | None = None
+        self._deadline: float | None = None
+        self._closing = False
+        self._result_versions: dict[str, int] = {}
+
+    def _check_deadline(self) -> None:
+        if self._deadline is not None and asyncio.get_running_loop().time() >= self._deadline:
+            raise HubError(ErrorCode.NATIVE_TRIGGER_TIMEOUT)
+
+    async def close(self) -> None:
+        self._closing = True
+        if self._active is not None:
+            await asyncio.gather(self._active, return_exceptions=True)
 
     @staticmethod
     def desktop(pair: Pair) -> str | None:
@@ -272,6 +287,7 @@ class NativeFlow:
             await self._excluded(),
             scope_id=observation.scope_id,
         )
+        self._check_deadline()
         self._inventory_check_id = checked.diagnosis_id
         decision = checked.decision
         if decision.kind == "unrelated":
@@ -279,7 +295,9 @@ class NativeFlow:
         if decision.kind != "unique":
             return self._blocked(decision.reason, "inventory:" + observation.scope_id)
         peer_snapshot = await self._snapshot_for(decision.candidates[0])
+        self._check_deadline()
         own_snapshot = await self.sync.archives.archive_selected(observation.transcript_path)
+        self._check_deadline()
         if own_snapshot.source.identity != current.identity:
             raise HubError(ErrorCode.RUNTIME_IDENTITY_CHANGED)
         c, h = (
@@ -291,22 +309,64 @@ class NativeFlow:
         return self._blocked("pairing_pending", pair.pair_id, pair.revision, pair_id=pair.pair_id)
 
     async def handle(self, event: HookEvent) -> HookReply:
+        version = self._result_versions.get(event.scope_id, 0) + 1
+        self._result_versions[event.scope_id] = version
+
+        def publish(result: HookReply) -> None:
+            if self._result_versions[event.scope_id] == version:
+                self.last_results[event.scope_id] = result
+
+        # Do not cancel an authoritative mutation or release its owning locks.
+        # Keep at most one in-flight operation and discard its late reply.
+        if self._closing:
+            result = HookReply(False, ErrorCode.SERVICE_UNAVAILABLE.value)
+        elif self._active is not None and not self._active.done():
+            result = HookReply(False, ErrorCode.NATIVE_TRIGGER_BUSY.value)
+        else:
+            self._deadline = asyncio.get_running_loop().time() + self.trigger_seconds
+            task = asyncio.create_task(self._handle(event))
+            self._active = task
+
+            def finished(done: asyncio.Task[HookReply]) -> None:
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(finished)
+            try:
+                done, _ = await asyncio.wait((task,), timeout=self.trigger_seconds)
+            except asyncio.CancelledError:
+                self._deadline = asyncio.get_running_loop().time()
+                publish(HookReply(False, ErrorCode.NATIVE_TRIGGER_TIMEOUT.value))
+                raise
+            result = (
+                task.result()
+                if done and asyncio.get_running_loop().time() < self._deadline
+                else HookReply(False, ErrorCode.NATIVE_TRIGGER_TIMEOUT.value)
+            )
+        publish(result)
+        return result
+
+    async def _handle(self, event: HookEvent) -> HookReply:
         async with self._lock:
             self._event_id = event.event_id
             self._inventory_check_id = None
             pair: Pair | None = None
             try:
                 observation = await self.native.observe(event)
+                self._check_deadline()
                 if observation is None:
                     result = HookReply(True, "outside_scope")
                 else:
                     current = await self.native.clients.peek(event)
+                    self._check_deadline()
                     pair = await self._existing(event)
+                    self._check_deadline()
                     result = (
                         await self._paired(pair, event)
                         if pair
                         else await self._new(current, observation)
                     )
+                    self._check_deadline()
             except HubError as exc:
                 result = (
                     self._blocked(exc.code.value, pair.pair_id, pair.revision, pair_id=pair.pair_id)
@@ -323,5 +383,4 @@ class NativeFlow:
                         legacy_pair_ids=check.pair_ids[:16],
                         legacy_total=len(check.pair_ids),
                     )
-            self.last_results[event.scope_id] = result
             return result

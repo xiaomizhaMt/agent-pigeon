@@ -309,6 +309,8 @@ async def assembled(
                 collector.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await collector
+            if native_flow is not None:
+                await native_flow.close()
             await inventory.close()
             await archives.close()
             await service.close()

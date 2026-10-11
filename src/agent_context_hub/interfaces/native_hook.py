@@ -16,6 +16,7 @@ from agent_context_hub.domain.inventory_types import same_scopes
 from agent_context_hub.domain.legacy import binding_desktop, blocking_pairs
 from agent_context_hub.domain.models import NativeIdentity
 from agent_context_hub.domain.native_hooks import HookEvent, HookScope
+from agent_context_hub.domain.native_limits import HTTP_SECONDS, OFFLINE_SECONDS
 from agent_context_hub.infrastructure.client_projects import LocalClientProjects
 from agent_context_hub.infrastructure.native_clients import LocalCurrentClients
 from agent_context_hub.infrastructure.runtime.client import call, connection
@@ -171,7 +172,7 @@ def offline_unrelated(
 
     worker = threading.Thread(target=inspect, daemon=True)
     worker.start()
-    worker.join(0.5)
+    worker.join(OFFLINE_SECONDS)
     return answer == [True]
 
 
@@ -242,7 +243,8 @@ def run(settings: Settings, layout: StoreLayout, scope_id: str) -> int:
                     "/v1/native/trigger",
                     post=True,
                     payload=asdict(event),
-                    timeout=1.5,
+                    timeout=HTTP_SECONDS,
+                    total_timeout=HTTP_SECONDS,
                     hook=True,
                 )
             )

@@ -27,6 +27,8 @@ class ErrorCode(StrEnum):
     CODEX_INVENTORY_UNAVAILABLE = "codex_inventory_unavailable"
     CLAUDE_INVENTORY_UNAVAILABLE = "claude_inventory_unavailable"
     INVENTORY_TIMEOUT = "inventory_timeout"
+    NATIVE_TRIGGER_TIMEOUT = "native_trigger_timeout"
+    NATIVE_TRIGGER_BUSY = "native_trigger_busy"
     TITLE_UNKNOWN = "title_unknown"
     STALE_DECISION = "stale_decision"
     NOT_FOUND = "not_found"

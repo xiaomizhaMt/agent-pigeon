@@ -11,6 +11,16 @@ from agent_context_hub.infrastructure.runtime.paths import StoreLayout
 
 
 def main() -> int:
+    if "native-hook" in sys.argv[1:] and not any(
+        option in sys.argv[1:] for option in ("--help", "-h", "--version")
+    ):
+        from .native_deadline import bounded_native_hook
+
+        return bounded_native_hook(_main)
+    return _main()
+
+
+def _main() -> int:
     parser = argparse.ArgumentParser(prog="agent-context-hub")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--store", type=Path)

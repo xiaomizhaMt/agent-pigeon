@@ -1,4 +1,5 @@
 import json
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -45,10 +46,18 @@ def call(
     post: bool = False,
     payload: object = None,
     timeout: float = 3,
+    total_timeout: float | None = None,
     hook: bool = False,
     control: str | None = "cli",
 ) -> object:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    deadline = time.monotonic() + total_timeout if total_timeout is not None else None
+
+    def remaining() -> float:
+        value = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        if value <= 0:
+            raise HubError(ErrorCode.SERVICE_UNAVAILABLE)
+        return value
 
     def exchange(endpoint: str, authorized: bool, write: bool = False) -> object:
         headers = {"Content-Type": "application/json"}
@@ -61,8 +70,9 @@ def call(
             data=json_bytes({} if payload is None else payload) if write else None,
             headers=headers,
         )
-        with opener.open(request, timeout=timeout) as response:
+        with opener.open(request, timeout=remaining()) as response:
             raw = response.read(2 * 1024 * 1024 + 1)
+            remaining()  # A late response cannot authorize submission.
             if len(raw) > 2 * 1024 * 1024:
                 raise HubError(ErrorCode.SERVICE_UNAVAILABLE)
             return json.loads(raw.decode("utf-8", errors="strict"))
