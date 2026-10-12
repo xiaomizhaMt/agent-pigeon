@@ -18,6 +18,13 @@ TIMEOUT_BLOCK = json_bytes(
         "请保留客户端输入，不要自动重发。",
     }
 )
+UNKNOWN_BLOCK = json_bytes(
+    {
+        "decision": "block",
+        "reason": "无法完成上下文核验（native_context_unknown）。草稿保存结果未确认，"
+        "请保留客户端输入，不要自动重发。",
+    }
+)
 
 
 def bounded_native_hook(operation: Callable[[], int], timeout: float = HOOK_SECONDS) -> int:
@@ -52,15 +59,11 @@ def bounded_native_hook(operation: Callable[[], int], timeout: float = HOOK_SECO
             result = operation()
         captured.flush()
         data = buffer.getvalue()
-        if result != 0 or len(data) > 16_384 or time.monotonic() >= deadline:
+        if time.monotonic() >= deadline:
             data = TIMEOUT_BLOCK
+        elif result != 0 or len(data) > 16_384:
+            data = UNKNOWN_BLOCK
     except BaseException:
-        data = json_bytes(
-            {
-                "decision": "block",
-                "reason": "无法完成上下文核验（native_context_unknown）。草稿保存结果未确认，"
-                "请保留客户端输入，不要自动重发。",
-            }
-        )
+        data = UNKNOWN_BLOCK
     emit(data)
     return 0

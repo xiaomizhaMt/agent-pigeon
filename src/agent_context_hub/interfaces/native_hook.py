@@ -10,7 +10,13 @@ from pathlib import Path
 
 from agent_context_hub.adapters.runtime_identity import collect_claude_identity
 from agent_context_hub.domain.errors import HubError
-from agent_context_hub.domain.gating import GateContext, evaluate_gate, unbound_outside_scope
+from agent_context_hub.domain.gating import (
+    GateContext,
+    TitleState,
+    evaluate_gate,
+    unbound_identity,
+    unbound_outside_scope,
+)
 from agent_context_hub.domain.inventory import inventory_scope
 from agent_context_hub.domain.inventory_types import same_scopes
 from agent_context_hub.domain.legacy import binding_desktop, blocking_pairs
@@ -90,6 +96,26 @@ def _offline_unrelated(
     if snapshot.format_version == 4 and snapshot.legacy_configuration != configuration:
         return False
     identity = json.loads(layout.child("identity.json").read_text(encoding="utf-8"))
+    if event.endpoint == "claude" and actor is not None and event.log_id != event.session_id:
+        return False
+    if scope.identities and actor is not None and actor not in scope.identities:
+        # Explicitly excluded actors need no client inventory lookup. Still
+        # require a fresh matching binding index: rotation or prior pairing
+        # must not be hidden by the installation's temporary identity list.
+        return unbound_identity(
+            GateContext(
+                scope.project,
+                NativeIdentity(event.endpoint, event.session_id),
+                TitleState.UNKNOWN,
+                None,
+                desktop_id=event.desktop_id,
+                native_scopes=settings.native_scopes,
+                legacy_configuration=configuration,
+            ),
+            snapshot,
+            now=time.time(),
+            store_id=identity["store_id"],
+        )
     if actor is None:
         if (
             event.log_id not in (None, event.session_id)
@@ -277,6 +303,12 @@ def run(settings: Settings, layout: StoreLayout, scope_id: str) -> int:
             }
         else:
             reason = string(reply.get("reason"))
+            if reason in ("native_trigger_busy", "native_trigger_timeout"):
+                try:
+                    if offline_unrelated(settings, layout, scope, event):
+                        return 0
+                except Exception:
+                    pass
             # Error codes only; never return arbitrary remote text as a hook instruction.
             if (
                 not reason

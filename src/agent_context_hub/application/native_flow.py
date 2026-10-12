@@ -294,10 +294,12 @@ class NativeFlow:
             return HookReply(True, "unrelated")
         if decision.kind != "unique":
             return self._blocked(decision.reason, "inventory:" + observation.scope_id)
+        # Once archival starts, finish this bounded proposal workflow under its
+        # existing owner. Stopping after the first long capture would repeat that
+        # same full verification forever on retry. The HTTP deadline still blocks
+        # and discards a late reply; only an unconfirmed proposal may be persisted.
         peer_snapshot = await self._snapshot_for(decision.candidates[0])
-        self._check_deadline()
         own_snapshot = await self.sync.archives.archive_selected(observation.transcript_path)
-        self._check_deadline()
         if own_snapshot.source.identity != current.identity:
             raise HubError(ErrorCode.RUNTIME_IDENTITY_CHANGED)
         c, h = (

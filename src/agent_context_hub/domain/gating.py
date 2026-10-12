@@ -214,9 +214,21 @@ def unbound_outside_scope(
     store_id: str,
 ) -> bool:
     """A fresh binding index can exclude a known different project without a title scan."""
+    return context.project != installed_scope and unbound_identity(
+        context, snapshot, now=now, store_id=store_id
+    )
+
+
+def unbound_identity(
+    context: GateContext,
+    snapshot: GateSnapshot | None,
+    *,
+    now: float,
+    store_id: str,
+) -> bool:
+    """Prove only absence of a binding, never project membership or permission to submit."""
     if (
-        context.project == installed_scope
-        or context.identity is None
+        context.identity is None
         or snapshot is None
         or snapshot.format_version not in (2, 3, 4)
         or snapshot.store_id != store_id
@@ -237,6 +249,16 @@ def unbound_outside_scope(
             snapshot.legacy_configuration,
             context.unbound_desktops,
         )
+    ):
+        return False
+    if snapshot.format_version == 4 and any(
+        item.proposal
+        and (
+            context.identity in (item.left, item.right)
+            or context.desktop_id is not None
+            and context.desktop_id == binding_desktop(item, snapshot.legacy_configuration)
+        )
+        for item in snapshot.legacy_bindings
     ):
         return False
     for project in snapshot.projects:
