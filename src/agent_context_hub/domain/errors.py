@@ -2,6 +2,14 @@ from enum import StrEnum
 
 
 class ErrorCode(StrEnum):
+    CALLER_IDENTITY_UNVERIFIED = "caller_identity_unverified"
+    CALLER_ENDPOINT_NOT_ALLOWED = "caller_endpoint_not_allowed"
+    CALLER_NOT_BOUND = "caller_not_bound"
+    RECEIVER_OFFLINE = "receiver_offline"
+    ROUND_LIMIT_REACHED = "round_limit_reached"
+    SCHEMA_MISMATCH = "schema_mismatch"
+    MESSAGE_TOO_LARGE = "message_too_large"
+    REPLY_CURSOR_INVALID = "reply_cursor_invalid"
     DRAFT_NOT_FOUND = "draft_not_found"
     LEGACY_PAIR_UNRESOLVED = "legacy_pair_unresolved"
     LEGACY_PAIR_RETIRED = "legacy_pair_retired"
