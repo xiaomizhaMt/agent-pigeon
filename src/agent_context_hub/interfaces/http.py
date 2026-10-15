@@ -15,6 +15,7 @@ from agent_context_hub.application.browsing import BrowseService
 from agent_context_hub.application.controls import ControlService
 from agent_context_hub.application.inventory import InventoryService
 from agent_context_hub.application.legacy import LegacyService
+from agent_context_hub.application.messaging_peers import MessagingPeers
 from agent_context_hub.application.native_flow import NativeFlow
 from agent_context_hub.application.native_identity import NativeIdentityService
 from agent_context_hub.application.recovery import RecoveryService
@@ -26,6 +27,7 @@ from agent_context_hub.infrastructure.client_projects import metadata_scope
 
 from .control_response import control_response
 from .messages import message
+from .messaging_http import PeerVerifier, messaging_routes
 
 
 class SessionInput(BaseModel):
@@ -67,6 +69,8 @@ def create_app(
     controls: ControlService | None = None,
     recovery: RecoveryService | None = None,
     legacy: LegacyService | None = None,
+    messaging: MessagingPeers | None = None,
+    peer_verifier: PeerVerifier | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     cookie = f"ach_{instance_id.replace('-', '')}"
@@ -124,6 +128,14 @@ def create_app(
         if hook_token is None or not _matches(request.headers.get("x-ach-hook-token"), hook_token):
             raise HubError(ErrorCode.AUTHENTICATION)
 
+    def mcp_authorize(request: Request) -> None:
+        if (
+            not _matches(request.headers.get("x-ach-token"), token)
+            or request.headers.get("x-ach-control") != "mcp"
+            or request.headers.get("origin") is not None
+        ):
+            raise HubError(ErrorCode.AUTHENTICATION)
+
     @app.exception_handler(HubError)
     async def known_error(request: Request, error: HubError) -> JSONResponse:
         statuses = {
@@ -146,6 +158,12 @@ def create_app(
             ErrorCode.INVENTORY_TIMEOUT: 409,
             ErrorCode.TITLE_UNKNOWN: 409,
             ErrorCode.INHERITANCE_UNRESOLVED: 409,
+            ErrorCode.CALLER_IDENTITY_UNVERIFIED: 409,
+            ErrorCode.CALLER_ENDPOINT_NOT_ALLOWED: 403,
+            ErrorCode.CALLER_NOT_BOUND: 403,
+            ErrorCode.RECEIVER_OFFLINE: 409,
+            ErrorCode.TARGET_CHANGED: 409,
+            ErrorCode.CAPACITY_CONFIRMATION: 409,
         }
         return JSONResponse(
             {"code": error.code.value, "message": message(error.code.value)},
@@ -237,6 +255,8 @@ def create_app(
                 "native_hooks": native_flow is not None,
                 "search_pack": browsing is not None,
                 "native_identity": native_identity is not None,
+                "messaging_enrollment": messaging is not None and peer_verifier is not None,
+                "messaging_dispatch": False,
             },
         }
         return await control_response(controls, request, "status", {}, result)
@@ -290,5 +310,8 @@ def create_app(
         from .native_http import native_routes
 
         native_routes(app, native_identity, hook_authorize, native_flow)
+
+    if messaging is not None and peer_verifier is not None:
+        messaging_routes(app, messaging, peer_verifier, authorize, panel_authorize, mcp_authorize)
 
     return app

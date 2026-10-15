@@ -32,7 +32,12 @@ def _main() -> int:
     commands.add_parser("requests", help="查看确认请求")
     commands.add_parser("open", help="打开本机确认面板")
     commands.add_parser("stop", help="正常关闭本地服务")
-    commands.add_parser("mcp", help="标准输入输出 MCP；连接既有本机服务，不启动模型")
+    mcp = commands.add_parser("mcp", help="标准输入输出 MCP；连接既有本机服务，不启动模型")
+    mcp.add_argument(
+        "--messaging-endpoint",
+        choices=("codex", "claude"),
+        help="显式启用 B 加入/接收器状态；仍须面板逐个确认，不启用投递",
+    )
     commands.add_parser("inventory", help="显式读取两端本机会话元数据清单；不选择归档")
     commands.add_parser("drafts", help="离线列出被拦草稿；不输出正文")
     draft = commands.add_parser("draft", help="离线取回一条草稿原话；不会自动重发")
@@ -192,7 +197,7 @@ def _main() -> int:
         if args.command == "mcp":
             from .mcp import run as run_mcp
 
-            return run_mcp(layout)
+            return run_mcp(layout, messaging_endpoint=args.messaging_endpoint)
         if args.command in ("drafts", "draft", "pause", "resume", "plugin"):
             from .local_cli import dispatch as local_dispatch
 

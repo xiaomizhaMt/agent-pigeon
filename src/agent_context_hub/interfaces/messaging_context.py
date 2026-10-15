@@ -1,4 +1,4 @@
-"""Mode B caller extraction only; no new public MCP tools are registered in B1.1."""
+"""Mode B caller identity from native tool context, never ordinary model arguments."""
 
 from collections.abc import Mapping
 from typing import Any

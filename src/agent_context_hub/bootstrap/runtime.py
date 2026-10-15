@@ -21,6 +21,7 @@ from agent_context_hub.application.browsing import BrowseService
 from agent_context_hub.application.controls import ControlService
 from agent_context_hub.application.inventory import ExplicitInventory, InventoryService
 from agent_context_hub.application.legacy import LegacyService
+from agent_context_hub.application.messaging_peers import MessagingPeers
 from agent_context_hub.application.native_flow import NativeFlow
 from agent_context_hub.application.native_identity import NativeIdentityService
 from agent_context_hub.application.native_ports import CurrentClients
@@ -34,10 +35,15 @@ from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.infrastructure.client_inventory import LocalInventory, UnavailableInventory
 from agent_context_hub.infrastructure.client_projects import LocalClientProjects
 from agent_context_hub.infrastructure.native_clients import LocalCurrentClients
+from agent_context_hub.infrastructure.runtime.claude_peer import (
+    LocalPeerMetadata,
+    WindowsPeerVerifier,
+)
 from agent_context_hub.infrastructure.runtime.config import Settings, legacy_configuration
 from agent_context_hub.infrastructure.runtime.drafts import cleanup as cleanup_drafts
 from agent_context_hub.infrastructure.runtime.files import atomic_write, finish_io, json_bytes
 from agent_context_hub.infrastructure.runtime.instance import StoreInstance
+from agent_context_hub.infrastructure.runtime.lease_secrets import Sha256LeaseDigests
 from agent_context_hub.infrastructure.runtime.paths import StoreLayout
 from agent_context_hub.infrastructure.runtime.primitives import (
     FileDiagnostics,
@@ -51,6 +57,7 @@ from agent_context_hub.infrastructure.storage.controls import SqliteControls
 from agent_context_hub.infrastructure.storage.delivery_files import FileDeliveries
 from agent_context_hub.infrastructure.storage.index import FileGateIndex
 from agent_context_hub.infrastructure.storage.legacy import SqliteLegacy
+from agent_context_hub.infrastructure.storage.messaging_peers import SqliteMessagingPeers
 from agent_context_hub.infrastructure.storage.native_hooks import SqliteHooks
 from agent_context_hub.infrastructure.storage.objects import FileObjects
 from agent_context_hub.infrastructure.storage.read_copies import SqliteReadCopies
@@ -79,6 +86,8 @@ class Runtime:
     controls: ControlService
     recovery: RecoveryService | None
     legacy: LegacyService
+    messaging: MessagingPeers | None = None
+    peer_verifier: WindowsPeerVerifier | None = None
 
 
 def application_root() -> Path:
@@ -227,6 +236,24 @@ async def assembled(
             if native_identity
             else None
         )
+        peer_metadata = LocalPeerMetadata(current_clients) if current_clients is not None else None
+        messaging = (
+            MessagingPeers(
+                SqliteMessagingPeers(state),
+                peer_metadata,
+                SystemClock(),
+                RandomIds(),
+                Sha256LeaseDigests(),
+                instance_id,
+            )
+            if peer_metadata is not None
+            else None
+        )
+        peer_verifier = (
+            WindowsPeerVerifier(peer_metadata, port, Path.home())
+            if peer_metadata is not None
+            else None
+        )
         runtime = Runtime(
             service,
             objects,
@@ -245,6 +272,8 @@ async def assembled(
             controls,
             recovery,
             legacy_service,
+            messaging,
+            peer_verifier,
         )
         heartbeat: asyncio.Task[None] | None = None
         collector: asyncio.Task[None] | None = None
@@ -311,6 +340,8 @@ async def assembled(
                     await collector
             if native_flow is not None:
                 await native_flow.close()
+            if messaging is not None:
+                await messaging.close()
             await inventory.close()
             await archives.close()
             await service.close()
@@ -355,6 +386,8 @@ async def serve(settings: Settings) -> None:
                         controls=runtime.controls,
                         recovery=runtime.recovery,
                         legacy=runtime.legacy,
+                        messaging=runtime.messaging,
+                        peer_verifier=runtime.peer_verifier,
                         on_shutdown=stopping.set,
                     ),
                     host="127.0.0.1",

@@ -1,6 +1,10 @@
 """Safe, actionable explanations; never interpolate native record or exception text."""
 
 MESSAGES = {
+    "caller_identity_unverified": "当前工具调用的会话与轮次身份无法核验。",
+    "caller_endpoint_not_allowed": "此方向只允许 Codex 会话发起。",
+    "caller_not_bound": "当前会话尚未加入或未获面板确认的收发绑定。",
+    "receiver_offline": "接收会话离线或观察已过期；请打开该会话。本次没有发送。",
     "draft_not_found": "草稿不存在或已按保留期限清理。",
     "legacy_pair_unresolved": "旧配对的身份或绑定需要处理；请在面板查看阻断配对并明确解除。",
     "legacy_pair_retired": "这条旧配对已解除；历史保留，不再投递或推进接收。",

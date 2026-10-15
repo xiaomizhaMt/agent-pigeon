@@ -225,7 +225,6 @@ def observe_reply(
     pending_tools: dict[str, str] = {}
     used_tools: set[str] = set()
     tool_flow = False
-    blocked = False
     latest_timestamp = timestamp(root.get("timestamp"))
     timestamps_complete = latest_timestamp is not None
     stop_summaries: set[SourceEvidence] = set()
@@ -261,11 +260,11 @@ def observe_reply(
                 latest_timestamp = max(latest_timestamp or moment, moment)
             if kind == "system" and record.get("subtype") == "stop_hook_summary":
                 stop_summaries.add(evidence)
-                if record.get("preventContinuation") is True:
-                    blocked = True
+                if record.get("preventedContinuation") is True:
+                    return result(S.INTERRUPTED_UNKNOWN, "hook_prevented_continuation")
                 elif (
-                    "preventContinuation" in record
-                    and type(record["preventContinuation"]) is not bool
+                    "preventedContinuation" in record
+                    and type(record["preventedContinuation"]) is not bool
                 ):
                     raise _Shape("stop_summary_shape")
                 # The name/flag alone never certifies completion.
@@ -351,7 +350,6 @@ def observe_reply(
             if stop not in (None, "end_turn", "stop_sequence", "tool_use"):
                 return result(S.COMPLETION_UNCONFIRMED, "stop_reason_unverified")
             if texts or calls:
-                blocked = False
                 group.terminal_text = (
                     any(texts) and stop in ("end_turn", "stop_sequence") and not calls
                 )
@@ -373,8 +371,6 @@ def observe_reply(
     candidate = groups.get(last_message_id or "")
     if candidate is None or not candidate.terminal_text or not candidate.final_uuid:
         return result(S.REPLY_PENDING, "no_final_text_candidate")
-    if blocked:
-        return result(S.COMPLETION_UNCONFIRMED, "stop_blocked")
     if completion is None:
         return result(S.COMPLETION_UNCONFIRMED, "native_completion_missing")
     if completion.method not in capabilities.completion_methods:
