@@ -2,6 +2,10 @@ from enum import StrEnum
 
 
 class ErrorCode(StrEnum):
+    MESSAGE_DISPATCH_DISABLED = "message_dispatch_disabled"
+    REQUEST_KEY_CONFLICT = "request_key_conflict"
+    MESSAGE_PENDING = "message_pending"
+    EVIDENCE_UNAVAILABLE = "evidence_unavailable"
     CALLER_IDENTITY_UNVERIFIED = "caller_identity_unverified"
     CALLER_ENDPOINT_NOT_ALLOWED = "caller_endpoint_not_allowed"
     CALLER_NOT_BOUND = "caller_not_bound"

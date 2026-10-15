@@ -410,7 +410,7 @@ class MessageReceipt:
     caller: CodexCaller
     receiver: ReceiverIdentity
     native_message_id: str
-    body_sha256: str
+    body_sha256: str | None
     state: MessageState
 
     @property
@@ -430,7 +430,16 @@ class MessageReceipt:
             or not identifier(self.request_key, 128)
             or type(self.binding_revision) is not int
             or self.binding_revision < 1
-            or not digest(self.body_sha256)
+            or self.body_sha256 is not None
+            and not digest(self.body_sha256)
+            or self.body_sha256 is None
+            and self.state
+            not in (
+                MessageState.CREATED,
+                MessageState.BUSY_NOT_SENT,
+                MessageState.NOT_SENT_CONFIRMED,
+                MessageState.ABANDONED_BY_USER,
+            )
             or not isinstance(self.state, MessageState)
         ):
             raise HubError(ErrorCode.INVALID_INPUT)

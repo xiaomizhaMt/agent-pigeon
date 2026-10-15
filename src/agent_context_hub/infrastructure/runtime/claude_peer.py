@@ -16,6 +16,7 @@ from pathlib import Path
 from agent_context_hub.adapters.projects import windows_directory
 from agent_context_hub.application.native_ports import CurrentClients
 from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.domain.message_tasks import ReceiverReadiness
 from agent_context_hub.domain.messaging import ProcessGeneration, native_uuid
 from agent_context_hub.domain.messaging_peers import (
     PeerDescriptor,
@@ -271,3 +272,40 @@ class WindowsPeerVerifier:
                 last_permission, self.home, peer.project.display_directory, native_id, now
             )
         return ReceiverSnapshot(peer, runtime, permission)
+
+    async def readiness(
+        self,
+        client_port: int,
+        boot_id: str,
+        desktop_id: str,
+        native_id: str,
+        registry_version: str,
+        now: float,
+    ) -> ReceiverReadiness:
+        snapshot = await self.receiver(
+            client_port, boot_id, desktop_id, native_id, registry_version, now
+        )
+
+        def check() -> tuple[bool | None, float | None]:
+            path = checked_path(self.home / ".claude/sessions" / f"{snapshot.runtime.cli_pid}.json")
+            try:
+                with path.open("rb") as stream:
+                    raw = stream.read(65537)
+                if len(raw) > 65536:
+                    raise unverified()
+                row = JsonFields(raw.decode("utf-8")).root
+                if (row.get("sessionId"), row.get("hostSessionId")) != (native_id, desktop_id):
+                    raise HubError(ErrorCode.RUNTIME_IDENTITY_CHANGED)
+                status, stamp = row.get("status"), row.get("statusUpdatedAt")
+                if not isinstance(status, str) or type(stamp) not in (int, float):
+                    return None, None
+                assert isinstance(stamp, (int, float))
+                when = stamp / 1000
+                if not 0 < when <= now:
+                    return None, None
+                return status == "idle", when
+            except (OSError, ValueError, TypeError, RecursionError) as exc:
+                raise unverified() from exc
+
+        idle, updated = await asyncio.to_thread(check)
+        return ReceiverReadiness(snapshot, idle, now, updated)

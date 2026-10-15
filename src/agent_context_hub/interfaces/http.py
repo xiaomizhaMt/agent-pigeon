@@ -15,6 +15,7 @@ from agent_context_hub.application.browsing import BrowseService
 from agent_context_hub.application.controls import ControlService
 from agent_context_hub.application.inventory import InventoryService
 from agent_context_hub.application.legacy import LegacyService
+from agent_context_hub.application.messaging import MessagingService
 from agent_context_hub.application.messaging_peers import MessagingPeers
 from agent_context_hub.application.native_flow import NativeFlow
 from agent_context_hub.application.native_identity import NativeIdentityService
@@ -71,6 +72,7 @@ def create_app(
     legacy: LegacyService | None = None,
     messaging: MessagingPeers | None = None,
     peer_verifier: PeerVerifier | None = None,
+    message_tasks: MessagingService | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     cookie = f"ach_{instance_id.replace('-', '')}"
@@ -164,6 +166,14 @@ def create_app(
             ErrorCode.RECEIVER_OFFLINE: 409,
             ErrorCode.TARGET_CHANGED: 409,
             ErrorCode.CAPACITY_CONFIRMATION: 409,
+            ErrorCode.REQUEST_KEY_CONFLICT: 409,
+            ErrorCode.MESSAGE_DISPATCH_DISABLED: 409,
+            ErrorCode.MESSAGE_PENDING: 409,
+            ErrorCode.ROUND_LIMIT_REACHED: 409,
+            ErrorCode.TARGET_BUSY: 409,
+            ErrorCode.MESSAGE_TOO_LARGE: 413,
+            ErrorCode.REPLY_CURSOR_INVALID: 400,
+            ErrorCode.EVIDENCE_UNAVAILABLE: 409,
         }
         return JSONResponse(
             {"code": error.code.value, "message": message(error.code.value)},
@@ -256,7 +266,7 @@ def create_app(
                 "search_pack": browsing is not None,
                 "native_identity": native_identity is not None,
                 "messaging_enrollment": messaging is not None and peer_verifier is not None,
-                "messaging_dispatch": False,
+                "messaging_dispatch": message_tasks is not None and message_tasks.dispatch_enabled,
             },
         }
         return await control_response(controls, request, "status", {}, result)
@@ -312,6 +322,8 @@ def create_app(
         native_routes(app, native_identity, hook_authorize, native_flow)
 
     if messaging is not None and peer_verifier is not None:
-        messaging_routes(app, messaging, peer_verifier, authorize, panel_authorize, mcp_authorize)
+        messaging_routes(
+            app, messaging, peer_verifier, authorize, panel_authorize, mcp_authorize, message_tasks
+        )
 
     return app

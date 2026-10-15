@@ -1,6 +1,10 @@
 """Safe, actionable explanations; never interpolate native record or exception text."""
 
 MESSAGES = {
+    "message_dispatch_disabled": "本阶段尚未开放真实派发；加入与绑定记录仍保留。",
+    "request_key_conflict": "这个请求标识已经用于另一份任务内容；原回执保留，没有重发。",
+    "message_pending": "关联回复尚未有足够证据确认完成，请凭原回执继续查询。",
+    "evidence_unavailable": "所选日志或归档证据暂不可用，结果保持未知，不会重发。",
     "caller_identity_unverified": "当前工具调用的会话与轮次身份无法核验。",
     "caller_endpoint_not_allowed": "此方向只允许 Codex 会话发起。",
     "caller_not_bound": "当前会话尚未加入或未获面板确认的收发绑定。",

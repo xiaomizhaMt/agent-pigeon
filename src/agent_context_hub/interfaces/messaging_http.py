@@ -7,9 +7,16 @@ from typing import Annotated, Literal, Protocol
 from fastapi import FastAPI, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent_context_hub.application.messaging import MessagingService
 from agent_context_hub.application.messaging_peers import MessagingPeers
 from agent_context_hub.domain.errors import ErrorCode, HubError
-from agent_context_hub.domain.messaging import CodexCaller
+from agent_context_hub.domain.message_tasks import (
+    DispatchInput,
+    ReceiverReadiness,
+    TaskReference,
+    WorkerResult,
+)
+from agent_context_hub.domain.messaging import CodexCaller, ReplyCursor
 from agent_context_hub.domain.messaging_peers import ReceiverSnapshot
 
 UUIDText = Annotated[str, Field(pattern=r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")]
@@ -26,6 +33,15 @@ class PeerVerifier(Protocol):
         registry_version: str,
         now: float,
     ) -> ReceiverSnapshot: ...
+    async def readiness(
+        self,
+        client_port: int,
+        boot_id: str,
+        desktop_id: str,
+        native_id: str,
+        registry_version: str,
+        now: float,
+    ) -> ReceiverReadiness: ...
 
 
 class Input(BaseModel):
@@ -62,6 +78,59 @@ class RevokeInput(Input):
     revision: Annotated[int, Field(ge=1)]
 
 
+class ReferenceInput(Input):
+    kind: Literal["archive", "receipt"]
+    reference_id: Annotated[str, Field(min_length=1, max_length=512)]
+    start: Annotated[int, Field(ge=0)]
+    length: Annotated[int, Field(ge=1)]
+
+
+class DispatchTaskInput(CallerInput):
+    binding_id: UUIDText
+    request_key: Annotated[str, Field(min_length=1, max_length=128)]
+    task_body: Annotated[str, Field(min_length=1, max_length=4096)]
+    context_refs: Annotated[list[ReferenceInput], Field(max_length=16)] = Field(
+        default_factory=list
+    )
+
+
+class WaitInput(CallerInput):
+    seconds: Annotated[int, Field(ge=0, le=40)] = 40
+
+
+class CursorInput(Input):
+    request_id: UUIDText
+    reply_message_id: Annotated[str, Field(min_length=1, max_length=512)]
+    reply_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    next_byte: Annotated[int, Field(ge=0)]
+
+
+class PageInput(CallerInput):
+    cursor: CursorInput | None = None
+    limit: Annotated[int, Field(ge=1, le=16384)] = 16384
+
+
+class ReceiverInput(Input):
+    boot_id: UUIDText
+    desktop_id: Annotated[
+        str, Field(pattern=r"^local_[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
+    ]
+    native_id: UUIDText
+    registry_version: Annotated[str, Field(pattern=r"^\d+\.\d+\.\d+$", max_length=80)]
+    binding_id: UUIDText
+    lease_id: UUIDText
+    service_instance_id: UUIDText
+
+
+class ClaimInput(ReceiverInput):
+    claim_id: UUIDText
+
+
+class ResultInput(ClaimInput):
+    state: Literal["not_sent", "write_unconfirmed", "unknown_after_claim"]
+    reason: Annotated[str, Field(min_length=1, max_length=80)]
+
+
 def messaging_routes(
     app: FastAPI,
     peers: MessagingPeers,
@@ -69,6 +138,7 @@ def messaging_routes(
     authorize: Callable[[Request], None],
     panel_authorize: Callable[[Request], None],
     mcp_authorize: Callable[[Request], None],
+    tasks: MessagingService | None = None,
 ) -> None:
     def client_port(request: Request) -> int:
         if request.client is None or request.client.host != "127.0.0.1":
@@ -84,7 +154,7 @@ def messaging_routes(
             "candidate_id": candidate.candidate_id,
             "state": "awaiting_panel",
             "peer": asdict(candidate.peer),
-            "dispatch_available": False,
+            "dispatch_available": tasks is not None and tasks.dispatch_enabled,
         }
 
     @app.post("/v1/messaging/receiver/presence")
@@ -102,7 +172,7 @@ def messaging_routes(
         return {
             "candidate_id": candidate.candidate_id,
             "instance_id": peers.instance_id,
-            "dispatch_available": False,
+            "dispatch_available": tasks is not None and tasks.dispatch_enabled,
             # Return no raw credential, token hash, or native socket to any endpoint.
             "leases": [
                 {
@@ -144,7 +214,7 @@ def messaging_routes(
             "candidates": items,
             "members": [asdict(v) for v in members],
             "bindings": [asdict(v) for v in bindings],
-            "dispatch_available": False,
+            "dispatch_available": tasks is not None and tasks.dispatch_enabled,
         }
 
     @app.post("/v1/messaging/joins/preview")
@@ -180,3 +250,138 @@ def messaging_routes(
     ) -> dict[str, object]:
         panel_authorize(request)
         return asdict(await peers.revoke_binding(binding_id, data.revision))
+
+    if tasks is not None:
+        task_routes(app, tasks, verifier, authorize, panel_authorize, mcp_authorize, client_port)
+
+
+def task_routes(
+    app: FastAPI,
+    tasks: MessagingService,
+    verifier: PeerVerifier,
+    authorize: Callable[[Request], None],
+    panel_authorize: Callable[[Request], None],
+    mcp_authorize: Callable[[Request], None],
+    client_port: Callable[[Request], int],
+) -> None:
+    async def caller(data: CallerInput, request: Request) -> CodexCaller:
+        mcp_authorize(request)
+        await verifier.codex(client_port(request))
+        return CodexCaller(data.thread_id, data.turn_id)
+
+    def secret(request: Request) -> bytes:
+        try:
+            value = request.headers.get("x-ach-receiver-token", "")
+            if len(value) != 64:
+                raise ValueError("lease")
+            raw = bytes.fromhex(value)
+            if len(raw) != 32:
+                raise ValueError("lease")
+            return raw
+        except ValueError:
+            raise HubError(ErrorCode.AUTHENTICATION) from None
+
+    async def ready(data: ReceiverInput, request: Request) -> ReceiverReadiness:
+        mcp_authorize(request)
+        secret(request)  # Reject shared-token-only calls before OS/source work.
+        return await verifier.readiness(
+            client_port(request),
+            data.boot_id,
+            data.desktop_id,
+            data.native_id,
+            data.registry_version,
+            tasks.peers.clock.now(),
+        )
+
+    @app.post("/v1/messaging/tasks/dispatch")
+    async def dispatch(data: DispatchTaskInput, request: Request) -> dict[str, object]:
+        who = await caller(data, request)
+        value = DispatchInput(
+            data.binding_id,
+            data.request_key,
+            data.task_body,
+            tuple(TaskReference(**r.model_dump()) for r in data.context_refs),
+        )
+        return asdict(await tasks.dispatch(who, value))
+
+    @app.post("/v1/messaging/tasks/{request_id}/receipt")
+    async def receipt(request_id: str, data: CallerInput, request: Request) -> dict[str, object]:
+        return asdict(await tasks.receipt(await caller(data, request), request_id))
+
+    @app.post("/v1/messaging/tasks/{request_id}/await")
+    async def wait(request_id: str, data: WaitInput, request: Request) -> dict[str, object]:
+        return asdict(
+            await tasks.await_reply(await caller(data, request), request_id, data.seconds)
+        )
+
+    @app.post("/v1/messaging/tasks/{request_id}/reply")
+    async def reply(request_id: str, data: PageInput, request: Request) -> dict[str, object]:
+        cursor = ReplyCursor(**data.cursor.model_dump()) if data.cursor else None
+        return asdict(
+            await tasks.read_reply(await caller(data, request), request_id, cursor, data.limit)
+        )
+
+    @app.get("/v1/messaging/tasks")
+    async def pending(request: Request) -> dict[str, object]:
+        authorize(request)
+        return {"pending": [asdict(v) for v in await tasks.pending()]}
+
+    @app.post("/v1/messaging/tasks/{request_id}/abandon")
+    async def abandon(request_id: str, data: RevokeInput, request: Request) -> dict[str, object]:
+        panel_authorize(request)
+        return asdict(await tasks.abandon(request_id, data.revision))
+
+    @app.post("/v1/messaging/receiver/claim")
+    async def claim(data: ReceiverInput, request: Request) -> dict[str, object]:
+        readiness = await ready(data, request)
+        task = await tasks.claim(
+            data.binding_id, data.lease_id, secret(request), readiness, data.service_instance_id
+        )
+        return {
+            "claim": {"request_id": task.receipt.request_id, "claim_id": task.claim_id}
+            if task
+            else None
+        }
+
+    @app.post("/v1/messaging/receiver/tasks/{request_id}/permit")
+    async def permit(request_id: str, data: ClaimInput, request: Request) -> dict[str, object]:
+        readiness = await ready(data, request)
+        task = await tasks.ledger.get(request_id)
+        if data.binding_id != task.binding.binding_id:
+            raise HubError(ErrorCode.AUTHENTICATION)
+        ticket = await tasks.permit(
+            request_id,
+            data.claim_id,
+            data.lease_id,
+            secret(request),
+            readiness,
+            data.service_instance_id,
+        )
+        return {"ticket": asdict(ticket) if ticket else None}
+
+    @app.post("/v1/messaging/receiver/tasks/{request_id}/result")
+    async def result(request_id: str, data: ResultInput, request: Request) -> dict[str, object]:
+        mcp_authorize(request)
+        lease_secret = secret(request)
+        current = await verifier.receiver(
+            client_port(request),
+            data.boot_id,
+            data.desktop_id,
+            data.native_id,
+            data.registry_version,
+            tasks.peers.clock.now(),
+        )
+        task = await tasks.ledger.get(request_id)
+        if data.binding_id != task.binding.binding_id:
+            raise HubError(ErrorCode.AUTHENTICATION)
+        return asdict(
+            await tasks.report(
+                request_id,
+                data.claim_id,
+                data.lease_id,
+                lease_secret,
+                current,
+                data.service_instance_id,
+                WorkerResult(data.state, data.reason),
+            )
+        )

@@ -12,6 +12,7 @@ from pathlib import Path
 from agent_context_hub.adapters.control_tickets import digest
 from agent_context_hub.adapters.controls import NativeControls
 from agent_context_hub.adapters.inheritance import NativeInheritance
+from agent_context_hub.adapters.message_tasks import MessageTaskCodec
 from agent_context_hub.adapters.receipts import NativeReceipts
 from agent_context_hub.adapters.runtime_identity import ClaudeProbeCodec
 from agent_context_hub.adapters.search import NativeTextFields
@@ -21,6 +22,7 @@ from agent_context_hub.application.browsing import BrowseService
 from agent_context_hub.application.controls import ControlService
 from agent_context_hub.application.inventory import ExplicitInventory, InventoryService
 from agent_context_hub.application.legacy import LegacyService
+from agent_context_hub.application.messaging import MessagingService
 from agent_context_hub.application.messaging_peers import MessagingPeers
 from agent_context_hub.application.native_flow import NativeFlow
 from agent_context_hub.application.native_identity import NativeIdentityService
@@ -44,6 +46,7 @@ from agent_context_hub.infrastructure.runtime.drafts import cleanup as cleanup_d
 from agent_context_hub.infrastructure.runtime.files import atomic_write, finish_io, json_bytes
 from agent_context_hub.infrastructure.runtime.instance import StoreInstance
 from agent_context_hub.infrastructure.runtime.lease_secrets import Sha256LeaseDigests
+from agent_context_hub.infrastructure.runtime.message_evidence import NativeMessageEvidence
 from agent_context_hub.infrastructure.runtime.paths import StoreLayout
 from agent_context_hub.infrastructure.runtime.primitives import (
     FileDiagnostics,
@@ -57,6 +60,7 @@ from agent_context_hub.infrastructure.storage.controls import SqliteControls
 from agent_context_hub.infrastructure.storage.delivery_files import FileDeliveries
 from agent_context_hub.infrastructure.storage.index import FileGateIndex
 from agent_context_hub.infrastructure.storage.legacy import SqliteLegacy
+from agent_context_hub.infrastructure.storage.messaging import SqliteMessages
 from agent_context_hub.infrastructure.storage.messaging_peers import SqliteMessagingPeers
 from agent_context_hub.infrastructure.storage.native_hooks import SqliteHooks
 from agent_context_hub.infrastructure.storage.objects import FileObjects
@@ -88,6 +92,7 @@ class Runtime:
     legacy: LegacyService
     messaging: MessagingPeers | None = None
     peer_verifier: WindowsPeerVerifier | None = None
+    message_tasks: MessagingService | None = None
 
 
 def application_root() -> Path:
@@ -254,6 +259,17 @@ async def assembled(
             if peer_metadata is not None
             else None
         )
+        message_codec = MessageTaskCodec()  # No native completion profile is qualified yet.
+        message_tasks = (
+            MessagingService(
+                messaging,
+                SqliteMessages(state, message_codec),
+                NativeMessageEvidence(peer_metadata, objects, Path.home()),
+                message_codec,
+            )
+            if messaging is not None and peer_metadata is not None
+            else None
+        )  # B1.4 explicitly enables dispatch only after its client-load/acceptance approval.
         runtime = Runtime(
             service,
             objects,
@@ -274,12 +290,15 @@ async def assembled(
             legacy_service,
             messaging,
             peer_verifier,
+            message_tasks,
         )
         heartbeat: asyncio.Task[None] | None = None
         collector: asyncio.Task[None] | None = None
         descriptor = layout.child("runtime.json")
         try:
             await service.start()
+            if message_tasks is not None:
+                await message_tasks.start()
             try:
                 await SqliteHooks(state).cleanup(service.clock.now())
                 await finish_io(lambda: cleanup_drafts(layout))
@@ -341,6 +360,8 @@ async def assembled(
             if native_flow is not None:
                 await native_flow.close()
             if messaging is not None:
+                if message_tasks is not None:
+                    await message_tasks.close()
                 await messaging.close()
             await inventory.close()
             await archives.close()
@@ -388,6 +409,7 @@ async def serve(settings: Settings) -> None:
                         legacy=runtime.legacy,
                         messaging=runtime.messaging,
                         peer_verifier=runtime.peer_verifier,
+                        message_tasks=runtime.message_tasks,
                         on_shutdown=stopping.set,
                     ),
                     host="127.0.0.1",

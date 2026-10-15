@@ -5,6 +5,7 @@ from dataclasses import replace
 
 from agent_context_hub.domain.errors import ErrorCode as E
 from agent_context_hub.domain.errors import HubError
+from agent_context_hub.domain.message_tasks import DispatchContext
 from agent_context_hub.domain.messaging import (
     CodexCaller,
     MessageBinding,
@@ -370,10 +371,46 @@ class MessagingPeers:
                 raise HubError(E.AUTHENTICATION)
             members = await self.catalog.members()
             receiver = next((m for m in members if m.peer.key == current.peer.key), None)
-            if receiver is None or self._receiver(receiver) != current:
+            observed = self._receiver(receiver) if receiver else None
+            if (
+                observed is None
+                or observed.runtime != current.runtime
+                or not observed.peer.same_identity(current.peer)
+            ):
                 raise HubError(E.RUNTIME_IDENTITY_CHANGED)
             await self._current(current.peer)
             return lease
+
+    async def dispatch_context(self, caller: CodexCaller, binding_id: str) -> DispatchContext:
+        lease = await self.authorize_caller(caller, binding_id)
+        async with self._lock:
+            self._prune()
+            binding = next(
+                (b for b in await self.catalog.bindings() if b.binding_id == binding_id), None
+            )
+            members = await self.catalog.members()
+            sender = next((m for m in members if m.peer.key == "codex:" + caller.thread_id), None)
+            target = next(
+                (m for m in members if m.peer.key == "claude:" + lease.receiver.desktop_id), None
+            )
+            if (
+                binding is None
+                or sender is None
+                or not sender.enabled
+                or target is None
+                or self._leases.get(binding_id) != lease
+            ):
+                raise HubError(E.CALLER_NOT_BOUND)
+            receiver = self._receiver(target)
+            current = await self._current(sender.peer)
+            if not lease.usable_for(
+                receiver.identity,
+                self.clock.now(),
+                service_instance_id=self.instance_id,
+                binding=binding,
+            ):
+                raise HubError(E.RECEIVER_OFFLINE)
+            return DispatchContext(binding, current, receiver, lease)
 
     async def authorize_caller(self, caller: CodexCaller, binding_id: str) -> ReceiverLease:
         async with self._lock:

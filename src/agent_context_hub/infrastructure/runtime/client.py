@@ -49,6 +49,7 @@ def call(
     total_timeout: float | None = None,
     hook: bool = False,
     control: str | None = "cli",
+    receiver_token: bytes | None = None,
 ) -> object:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + total_timeout if total_timeout is not None else None
@@ -65,6 +66,11 @@ def call(
             headers["X-ACH-Hook-Token" if hook else "X-ACH-Token"] = target.token
             if control is not None and not hook:
                 headers["X-ACH-Control"] = control
+            if receiver_token is not None:
+                if len(receiver_token) != 32:
+                    raise HubError(ErrorCode.AUTHENTICATION)
+                # This is the B receiver's memory lease, NOT the Claude native token.
+                headers["X-ACH-Receiver-Token"] = receiver_token.hex()
         request = urllib.request.Request(
             target.base_url + endpoint,
             data=json_bytes({} if payload is None else payload) if write else None,
