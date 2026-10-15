@@ -57,6 +57,8 @@ const ui = {
   // { kind: "join", candidateId, data } | { kind: "binding", data } | null.
   messagingPreview: null,
   messagingFingerprint: "",
+  // Bumped by every messaging read and every decision; only the newest read may apply.
+  messagingSeq: 0,
 };
 
 /* ---------- DOM helpers ---------- */
@@ -2904,16 +2906,20 @@ function messagingFingerprint(data) {
 }
 
 async function loadMessaging({ quiet = false } = {}) {
+  const seq = ++ui.messagingSeq;
   let next;
   try {
     next = { data: await api("/v1/messaging/peers") };
   } catch (error) {
+    // A slower, older read must not overwrite what a newer read or a decision already showed.
+    if (seq !== ui.messagingSeq) return;
     if (error.code === "authentication" || error.code === "network") {
       noteFailure(error);
       return;
     }
     next = { error };
   }
+  if (seq !== ui.messagingSeq) return;
   const fingerprint = next.data ? messagingFingerprint(next.data) : `error:${next.error.code}`;
   const changed = fingerprint !== ui.messagingFingerprint;
   ui.messagingFingerprint = fingerprint;
@@ -2925,6 +2931,7 @@ async function loadMessaging({ quiet = false } = {}) {
 
 /* Run one panel decision, then show the service's current facts; never retry a decision. */
 async function messagingAct(scope, task, success) {
+  ui.messagingSeq += 1; // reads started before this decision are now stale
   const ok = await act(scope, task, { success });
   await loadMessaging();
   return ok;
