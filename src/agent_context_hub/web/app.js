@@ -3326,7 +3326,7 @@ function taskSection(data) {
     return section;
   }
   section.append(h("ul", { class: "rows" }, pending.map((task) => taskRow(data, task))));
-  section.append(h("p", { class: "hint", text: "放弃只释放这个 Claude 对话的名额：不会撤回可能已经送出的消息，不会重发，也不会恢复这一轮的派发次数。之后迟到的回复仍归原来的回执。" }));
+  section.append(h("p", { class: "hint", text: "放弃只释放这个 Claude 对话的名额：不会撤回可能已经送出的消息，不会重发，也不会恢复这一轮的派发次数。原来的回执保留，但放弃后不再自动等待它的回复；对方之后的回复只会留在那个对话里。" }));
   return section;
 }
 
