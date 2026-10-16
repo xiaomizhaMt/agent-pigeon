@@ -34,6 +34,7 @@ from agent_context_hub.application.runtime_identity import RuntimeIdentityServic
 from agent_context_hub.application.service import HubService
 from agent_context_hub.application.sync import SyncService
 from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.domain.messaging import CompletionMethod, ObserverCapabilities
 from agent_context_hub.infrastructure.client_inventory import LocalInventory, UnavailableInventory
 from agent_context_hub.infrastructure.client_projects import LocalClientProjects
 from agent_context_hub.infrastructure.native_clients import LocalCurrentClients
@@ -46,6 +47,10 @@ from agent_context_hub.infrastructure.runtime.drafts import cleanup as cleanup_d
 from agent_context_hub.infrastructure.runtime.files import atomic_write, finish_io, json_bytes
 from agent_context_hub.infrastructure.runtime.instance import StoreInstance
 from agent_context_hub.infrastructure.runtime.lease_secrets import Sha256LeaseDigests
+from agent_context_hub.infrastructure.runtime.message_acceptance import (
+    AcceptancePolicy,
+    load_acceptance,
+)
 from agent_context_hub.infrastructure.runtime.message_evidence import NativeMessageEvidence
 from agent_context_hub.infrastructure.runtime.paths import StoreLayout
 from agent_context_hub.infrastructure.runtime.primitives import (
@@ -259,13 +264,26 @@ async def assembled(
             if peer_metadata is not None
             else None
         )
-        message_codec = MessageTaskCodec()  # No native completion profile is qualified yet.
+        acceptance = (
+            load_acceptance(settings.messaging_manifest, settings.messaging_sha256 or "", layout)
+            if settings.messaging_manifest is not None
+            else None
+        )
+        policy = (
+            AcceptancePolicy(acceptance, settings.messaging_sha256 or "") if acceptance else None
+        )
+        # Candidate profiles are confined to the two frozen acceptance cases. They
+        # do not qualify general native behavior or enable the normal default service.
+        message_codec = MessageTaskCodec(
+            ObserverCapabilities((CompletionMethod.REGISTRY_IDLE,), True) if acceptance else None
+        )
         message_tasks = (
             MessagingService(
                 messaging,
                 SqliteMessages(state, message_codec),
                 NativeMessageEvidence(peer_metadata, objects, Path.home()),
                 message_codec,
+                policy=policy,
             )
             if messaging is not None and peer_metadata is not None
             else None

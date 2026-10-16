@@ -2901,7 +2901,7 @@ function messagingFingerprint(data) {
   // Presence refreshes observed_at every few seconds; only real changes re-render.
   return JSON.stringify([
     data.candidates.map((c) => ({ ...c, observed_at: null })),
-    data.members, data.bindings, data.dispatch_available,
+    data.members, data.bindings, data.dispatch_available, data.pending,
   ]);
 }
 
@@ -2909,7 +2909,15 @@ async function loadMessaging({ quiet = false } = {}) {
   const seq = ++ui.messagingSeq;
   let next;
   try {
-    next = { data: await api("/v1/messaging/peers") };
+    const [peers, tasks] = await Promise.all([
+      api("/v1/messaging/peers"),
+      // A service without the task ledger simply has no pending tasks to show.
+      api("/v1/messaging/tasks").catch((error) => {
+        if (error.code === "route_unavailable") return { pending: [] };
+        throw error;
+      }),
+    ]);
+    next = { data: { ...peers, pending: tasks.pending || [] } };
   } catch (error) {
     // A slower, older read must not overwrite what a newer read or a decision already showed.
     if (seq !== ui.messagingSeq) return;
@@ -3018,6 +3026,8 @@ function viewMessaging() {
       "这一阶段只确认加入和绑定。发送任务、取回回复会在后续阶段开放。页面上的“已加入”和“在线”只表示身份核验过，不表示已经可以收发。"));
   }
   page.append(joinSection(data), memberSection(data), bindingSection(data));
+  const tasks = taskSection(data);
+  if (tasks) page.append(tasks);
   const revoked = data.members.filter((m) => !m.enabled);
   if (revoked.length) page.append(revokedFold(data, revoked));
   return page;
@@ -3274,6 +3284,80 @@ function bindingPreviewBlock(preview) {
     }));
   block.append(actions);
   return block;
+}
+
+
+/* ----- Pending tasks ----- */
+
+const TASK_STATE = {
+  created: ["等待接收端领取", "info"],
+  claimed: ["已领取，准备写入", "info"],
+  write_unconfirmed: ["已写出，未确认送达", "warn"],
+  unknown_after_claim: ["领取后结果未知", "danger"],
+  delivered: ["已送达", "info"],
+  reply_pending: ["等待回复", "info"],
+  completion_unconfirmed: ["回复是否完成未确认", "warn"],
+  awaiting_permission: ["对方在等权限确认", "warn"],
+  awaiting_user: ["对方在等用户回答", "warn"],
+  interrupted_unknown: ["被中断，结果未知", "danger"],
+  compacted_unknown: ["对方压缩过，结果未知", "warn"],
+  sidechain_unknown: ["子代理分支，结果未知", "warn"],
+  length_limited_unknown: ["输出被截断，结果未知", "warn"],
+  schema_mismatch: ["记录格式不符", "danger"],
+};
+
+const TASK_REASON = {
+  frame_written: "消息帧已写出，等日志确认",
+  frame_write_failed: "写入时出错，是否送达未知",
+  worker_timeout: "执行器超时，是否送达未知",
+  worker_failed: "执行器异常，是否送达未知",
+  service_restarted_after_claim: "领取后服务重启，是否送达未知",
+  write_permitted_once: "已发出唯一一次写入许可",
+};
+
+/* Only tasks still holding a receiver slot are listed; finished ones release it themselves. */
+function taskSection(data) {
+  const pending = data.pending || [];
+  if (!pending.length && !data.dispatch_available) return null;
+  const section = h("section", { class: "section" },
+    sectionHead("未完成的任务", "每个 Claude 对话同时只处理一个任务。结果不明的任务会一直占着这个对话，只有你在这里放弃才释放。"));
+  if (!pending.length) {
+    section.append(h("p", { class: "hint", text: "没有未完成的任务。" }));
+    return section;
+  }
+  section.append(h("ul", { class: "rows" }, pending.map((task) => taskRow(data, task))));
+  section.append(h("p", { class: "hint", text: "放弃只释放这个 Claude 对话的名额：不会撤回可能已经送出的消息，不会重发，也不会恢复这一轮的派发次数。之后迟到的回复仍归原来的回执。" }));
+  return section;
+}
+
+function taskRow(data, task) {
+  const receipt = task.receipt;
+  const sender = memberFor(data, "codex", receipt.caller.thread_id);
+  const receiver = memberFor(data, "claude", receipt.receiver.desktop_id);
+  const [label, tone] = TASK_STATE[receipt.state] || [receipt.state, "plain"];
+  const row = h("li", { class: "row", id: `task-${receipt.request_id}` },
+    h("div", { class: "row-main" },
+      h("div", { class: "row-title" }, badge(label, tone),
+        endpointChip("codex"), h("strong", { text: sender ? peerTitle(sender.peer) : "（未知的 Codex 对话）" }),
+        icon("arrow"),
+        endpointChip("claude"), h("strong", { text: receiver ? peerTitle(receiver.peer) : "（未知的 Claude 对话）" })),
+      h("div", { class: "row-sub" },
+        task.round_number ? `本轮第 ${task.round_number} 次 · ` : "",
+        task.claimed_at ? `领取于 ${ago(task.claimed_at)} · ` : "",
+        task.reason ? `${TASK_REASON[task.reason] || codeText(task.reason)} · ` : "",
+        "请求 ", idTag(receipt.request_id))));
+  const host = h("div", { class: "actions" });
+  host.append(button("放弃", {
+    tone: "ghost", size: "small",
+    onClick: () => confirmInline(host,
+      "放弃后这个 Claude 对话可以接新任务。已经可能送出的消息不会被撤回，这一轮的派发次数也不会恢复。",
+      "确认放弃",
+      () => messagingAct(row, () => api(`/v1/messaging/tasks/${enc(receipt.request_id)}/abandon`, {
+        method: "POST", body: { revision: task.revision },
+      }), "已放弃，这个对话的名额已释放。")),
+  }));
+  row.append(host);
+  return row;
 }
 
 function parseRoute() {

@@ -36,7 +36,7 @@ def _main() -> int:
     mcp.add_argument(
         "--messaging-endpoint",
         choices=("codex", "claude"),
-        help="显式启用 B 加入/接收器状态；仍须面板逐个确认，不启用投递",
+        help="显式启用 B 工具；真实派发仍须单独的已审阅验收范围和面板绑定",
     )
     commands.add_parser("inventory", help="显式读取两端本机会话元数据清单；不选择归档")
     commands.add_parser("drafts", help="离线列出被拦草稿；不输出正文")
@@ -59,6 +59,9 @@ def _main() -> int:
     preview.add_argument("--out", type=Path, help="另存 UTF-8 审阅计划；目标必须不存在")
     preview.add_argument("--service-config", type=Path, help="插件使用的本机服务配置")
     preview.add_argument("--native-scope", help="同时包装配置中明确启用的原生入口；仍需客户端信任")
+    preview.add_argument(
+        "--messaging", action="store_true", help="仅预览 B MCP 工具包；不启用 A hook 或安装配置"
+    )
     apply = actions.add_parser("apply", help="按已审阅计划的哈希生成新插件目录")
     apply.add_argument("--plan", type=Path, required=True)
     apply.add_argument("--sha256", required=True)
@@ -195,9 +198,20 @@ def _main() -> int:
 
             return native_run(settings, layout, args.scope)
         if args.command == "mcp":
+            from agent_context_hub.infrastructure.runtime.message_acceptance import load_acceptance
+
             from .mcp import run as run_mcp
 
-            return run_mcp(layout, messaging_endpoint=args.messaging_endpoint)
+            acceptance = (
+                load_acceptance(
+                    settings.messaging_manifest, settings.messaging_sha256 or "", layout
+                )
+                if settings.messaging_manifest is not None
+                else None
+            )
+            return run_mcp(
+                layout, messaging_endpoint=args.messaging_endpoint, acceptance=acceptance
+            )
         if args.command in ("drafts", "draft", "pause", "resume", "plugin"):
             from .local_cli import dispatch as local_dispatch
 

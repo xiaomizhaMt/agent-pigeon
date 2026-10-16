@@ -1,7 +1,12 @@
 from typing import Protocol
 
 from agent_context_hub.domain.archive import RecordInfo, SnapshotManifest
-from agent_context_hub.domain.controls import READ_OPERATIONS, ControlCandidate, ControlTicket
+from agent_context_hub.domain.controls import (
+    MESSAGE_OPERATIONS,
+    READ_OPERATIONS,
+    ControlCandidate,
+    ControlTicket,
+)
 
 from .service import HubService
 
@@ -57,6 +62,7 @@ class ControlService:
             if (
                 ticket is not None
                 and ticket.operation not in READ_OPERATIONS
+                and ticket.operation not in MESSAGE_OPERATIONS
                 and self.codec.matches(candidate, ticket)
             ):
                 result.update((candidate.call_origin, candidate.result_origin))

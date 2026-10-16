@@ -11,16 +11,26 @@ from agent_context_hub.adapters.claude_messages import (
     MAX_OBSERVATION_BYTES,
     MAX_OBSERVATION_RECORDS,
 )
+from agent_context_hub.adapters.message_tasks import _has_text, canonical
+from agent_context_hub.adapters.records import strict_json
 from agent_context_hub.application.peer_ports import PeerMetadata
 from agent_context_hub.domain.errors import ErrorCode as E
 from agent_context_hub.domain.errors import HubError
 from agent_context_hub.domain.message_tasks import MessageSource, MessageTask
-from agent_context_hub.domain.messaging import MessageRecord, ReplyAnchor, SourceEvidence
+from agent_context_hub.domain.messaging import (
+    CompletionMethod,
+    CompletionProof,
+    MessageRecord,
+    ReplyAnchor,
+    SourceEvidence,
+)
 from agent_context_hub.domain.messaging_peers import ReceiverSnapshot
 from agent_context_hub.domain.models import ByteRange, ObjectRef
 from agent_context_hub.infrastructure.storage.objects import FileObjects
 
 from .claude_peer import checked_path
+from .json_fields import JsonFields
+from .windows_process import process_info
 
 
 def file_generation(path: Path) -> tuple[str, int, int]:
@@ -151,6 +161,107 @@ class NativeMessageEvidence:
     async def records(self, task: MessageTask) -> tuple[MessageRecord, ...]:
         await self._identity(task.receiver)
         return await asyncio.to_thread(self._records, task)
+
+    def _idle_projection(
+        self, task: MessageTask, records: tuple[MessageRecord, ...], now: float
+    ) -> tuple[bytes, str, float] | None:
+        if not records or task.source is None:
+            return None
+        runtime = task.receiver.runtime
+        try:
+            cli, desktop = process_info(runtime.cli_pid), process_info(runtime.desktop_pid)
+            if cli.name != "claude.exe" or desktop.name != "claude.exe":
+                return None
+            if (cli.started_at, desktop.started_at, cli.version, desktop.version) != (
+                runtime.cli_started_at,
+                runtime.desktop_started_at,
+                *runtime.versions[1:],
+            ):
+                return None
+            path = checked_path(self.home / ".claude/sessions" / f"{runtime.cli_pid}.json")
+            with path.open("rb") as stream:
+                raw = stream.read(65537)
+            if len(raw) > 65536:
+                return None
+            row = JsonFields(raw.decode("utf-8")).root
+            if (
+                row.get("pid"),
+                row.get("sessionId"),
+                row.get("hostSessionId"),
+                row.get("version"),
+                row.get("status"),
+            ) != (
+                runtime.cli_pid,
+                task.receiver.peer.native_id,
+                task.receiver.peer.actor_id,
+                runtime.versions[0],
+                "idle",
+            ):
+                return None
+            stamp = row.get("statusUpdatedAt")
+            if (
+                type(stamp) not in (int, float)
+                or not isinstance(stamp, (int, float))
+                or not 0 < stamp / 1000 <= now
+            ):
+                return None
+            source_state = file_generation(Path(task.source.locator))
+            if (
+                source_state[0] != task.source.anchor.generation
+                or source_state[1] != records[-1].evidence.span.end
+            ):
+                return None  # Never certify an old end_turn when newer log records were not read.
+            texts = [
+                r
+                for entry in records
+                if (r := strict_json(entry.raw)).get("type") == "assistant" and _has_text(r)
+            ]
+            if not texts or not isinstance(texts[-1].get("uuid"), str):
+                return None
+            public = {
+                "format": "ach.registry-projection/1",
+                "pid": runtime.cli_pid,
+                "session_id": task.receiver.peer.native_id,
+                "desktop_id": task.receiver.peer.actor_id,
+                "cli_started_at": runtime.cli_started_at,
+                "desktop_started_at": runtime.desktop_started_at,
+                "versions": runtime.versions,
+                "status": "idle",
+                "status_updated_at": stamp / 1000,
+            }
+            return canonical(public), str(texts[-1]["uuid"]), stamp / 1000
+        except OSError, ValueError, TypeError, HubError, RecursionError:
+            return None
+
+    async def completion(
+        self, task: MessageTask, records: tuple[MessageRecord, ...], now: float
+    ) -> CompletionProof | None:
+        await self._identity(task.receiver)
+        projected = await asyncio.to_thread(self._idle_projection, task, records, now)
+        if projected is None or task.source is None:
+            return None
+        raw, final_uuid, updated = projected
+        reference = await self.objects.put(
+            raw
+        )  # Only whitelist fields, never native socket/token bytes.
+        evidence = SourceEvidence(
+            "object:" + reference.sha256,
+            "registry-projection/1",
+            ByteRange(0, reference.size),
+            reference.sha256,
+        )
+        return CompletionProof(
+            task.receipt.request_id,
+            task.receipt.native_message_id,
+            final_uuid,
+            task.receipt.receiver,
+            task.source.anchor,
+            records[-1].evidence.span.end,
+            CompletionMethod.REGISTRY_IDLE,
+            evidence,
+            now,
+            updated,
+        )
 
     async def preserve(self, records: tuple[MessageRecord, ...]) -> ObjectRef:
         return await self.objects.put(b"".join(r.raw for r in records))

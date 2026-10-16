@@ -4,7 +4,7 @@ import hashlib
 import json
 from dataclasses import replace
 
-from agent_context_hub.domain.controls import ControlTicket
+from agent_context_hub.domain.controls import MESSAGE_OPERATIONS, ControlTicket
 
 
 def canonical(value: object) -> str | None:
@@ -31,6 +31,25 @@ def command_digest(value: str) -> str:
 def read_projection(
     operation: str, arguments: dict[str, object], result: dict[str, object]
 ) -> tuple[dict[str, object], dict[str, object]]:
+    if operation in MESSAGE_OPERATIONS:
+        message_args: dict[str, object] = {
+            key: arguments[key]
+            for key in ("request_id", "request_key", "binding_id")
+            if key in arguments and isinstance(arguments[key], str)
+        }
+        receipt = result.get("receipt")
+        request_id = (
+            receipt.get("request_id") if isinstance(receipt, dict) else result.get("request_id")
+        )
+        short: dict[str, object] = {
+            key: value
+            for key, value in (
+                ("request_id", request_id),
+                ("reply_sha256", result.get("reply_sha256")),
+            )
+            if isinstance(value, str)
+        }
+        return message_args, short
     keys = {
         "read_delivery": ("delivery_id", "index", "target_session"),
         "read": ("snapshot_id", "ordinal", "sha256"),

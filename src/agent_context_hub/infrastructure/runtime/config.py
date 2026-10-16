@@ -20,8 +20,16 @@ class Settings:
     claude_metadata_roots: tuple[Path, ...] | None = None
     claude_desktop_ids: tuple[str, ...] | None = None
     native_scopes: tuple[HookScope, ...] = ()
+    messaging_manifest: Path | None = None
+    messaging_sha256: str | None = None
 
     def __post_init__(self) -> None:
+        if (
+            (self.messaging_manifest is None) != (self.messaging_sha256 is None)
+            or self.messaging_manifest is not None
+            and (not self.messaging_manifest.is_absolute() or bool(self.native_scopes))
+        ):
+            raise HubError(ErrorCode.CONFIGURATION)
         if self.claude_desktop_ids is not None and any(
             not scope.identities
             or scope.endpoint == "claude"
@@ -80,6 +88,7 @@ def load_settings(
                 "source_roots",
                 "client_metadata",
                 "native_scopes",
+                "messaging_acceptance",
             }:
                 raise HubError(ErrorCode.CONFIGURATION)
             values.update({k: v for k, v in data.items() if k != "format_version"})
@@ -143,6 +152,13 @@ def load_settings(
             )
         if len({s.scope_id for s in scopes}) != len(scopes):
             raise HubError(ErrorCode.CONFIGURATION)
-        return Settings(chosen, chosen_port, roots, codex, claude, ids, tuple(scopes))
+        acceptance = mapping(values.get("messaging_acceptance", {}))
+        if acceptance and set(acceptance) != {"manifest", "sha256"}:
+            raise HubError(ErrorCode.CONFIGURATION)
+        manifest = Path(string(acceptance["manifest"])) if acceptance else None
+        manifest_hash = string(acceptance["sha256"]) if acceptance else None
+        return Settings(
+            chosen, chosen_port, roots, codex, claude, ids, tuple(scopes), manifest, manifest_hash
+        )
     except (OSError, ValueError, KeyError, TypeError, HubError) as exc:
         raise HubError(ErrorCode.CONFIGURATION) from exc

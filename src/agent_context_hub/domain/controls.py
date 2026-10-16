@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 READ_OPERATIONS = frozenset(("read_session", "read", "search", "read_delivery"))
+MESSAGE_OPERATIONS = frozenset(("list_message_peers", "dispatch_task", "await_reply", "read_reply"))
 
 
 @dataclass(frozen=True)

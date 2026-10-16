@@ -38,6 +38,7 @@ def dispatch(layout: StoreLayout, args: argparse.Namespace) -> object:
             core=args.core,
             config=args.service_config,
             native_scope=args.native_scope,
+            messaging=args.messaging,
         )
         if args.out is not None:
             with args.out.open("xb") as output:

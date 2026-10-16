@@ -36,6 +36,10 @@ class MessageTaskCodec:
         # Deployment must not promote synthetic completion profiles to native compatibility.
         self.capabilities = capabilities or ObserverCapabilities()
 
+    @property
+    def requires_idle_proof(self) -> bool:
+        return CompletionMethod.REGISTRY_IDLE in self.capabilities.completion_methods
+
     def fingerprint(self, value: DispatchInput) -> str:
         return hashlib.sha256(canonical(asdict(value))).hexdigest()
 
@@ -78,7 +82,11 @@ class MessageTaskCodec:
         )
 
     def observe(
-        self, task: MessageTask, records: tuple[MessageRecord, ...], now: float
+        self,
+        task: MessageTask,
+        records: tuple[MessageRecord, ...],
+        now: float,
+        completion: CompletionProof | None = None,
     ) -> ReplyObservation:
         if task.source is None or task.frozen is None:
             raise HubError(ErrorCode.EVIDENCE_UNAVAILABLE)
@@ -89,7 +97,7 @@ class MessageTaskCodec:
             task.source.anchor,
             task.frozen.body,
         )
-        proof = None
+        proof = completion
         if CompletionMethod.STOP_SUMMARY in self.capabilities.completion_methods and records:
             try:
                 rows = [(strict_json(r.raw), r.evidence) for r in records]

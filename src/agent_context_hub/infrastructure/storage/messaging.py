@@ -237,7 +237,9 @@ class SqliteMessages:
 
         return await self._transaction(write)
 
-    async def permit(self, task: MessageTask, permit_id: str, now: float) -> WriteTicket | None:
+    async def permit(
+        self, task: MessageTask, permit_id: str, now: float, deadline: float | None = None
+    ) -> WriteTicket | None:
         def write() -> WriteTicket | None:
             current = self._get(task.receipt.request_id)
             if (
@@ -252,6 +254,10 @@ class SqliteMessages:
             assert current.source is not None and current.frozen is not None
             assert current.claim_id is not None and current.claim_instance is not None
             expires = now + WRITE_PERMIT_SECONDS
+            if deadline is not None:
+                expires = min(expires, deadline)
+            if expires <= now:
+                return None
             self._move(
                 replace(current, permit_id=permit_id, permit_expires_at=expires),
                 S.CLAIMED,
@@ -318,10 +324,18 @@ class SqliteMessages:
                 raise HubError(E.INSUFFICIENT_EVIDENCE)
             if current.observation == value:
                 return current
+            state, reason = value.state, value.reason
+            if (
+                value.state == S.WRITE_UNCONFIRMED
+                and value.root_evidence is None
+                and current.receipt.state in (S.CLAIMED, S.UNKNOWN_AFTER_CLAIM)
+            ):
+                # Absence of a peer root does not prove that a message frame was written.
+                state, reason = current.receipt.state, current.reason
             return self._move(
                 replace(current, observation=value, evidence_object=evidence),
-                value.state,
-                value.reason,
+                state,
+                reason,
             )
 
         return await self._transaction(write)

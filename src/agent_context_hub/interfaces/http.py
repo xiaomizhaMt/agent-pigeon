@@ -323,7 +323,14 @@ def create_app(
 
     if messaging is not None and peer_verifier is not None:
         messaging_routes(
-            app, messaging, peer_verifier, authorize, panel_authorize, mcp_authorize, message_tasks
+            app,
+            messaging,
+            peer_verifier,
+            authorize,
+            panel_authorize,
+            mcp_authorize,
+            message_tasks,
+            controls,
         )
 
     return app

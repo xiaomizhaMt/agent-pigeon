@@ -7,6 +7,7 @@ from typing import Annotated, Literal, Protocol
 from fastapi import FastAPI, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent_context_hub.application.controls import ControlService
 from agent_context_hub.application.messaging import MessagingService
 from agent_context_hub.application.messaging_peers import MessagingPeers
 from agent_context_hub.domain.errors import ErrorCode, HubError
@@ -16,8 +17,10 @@ from agent_context_hub.domain.message_tasks import (
     TaskReference,
     WorkerResult,
 )
-from agent_context_hub.domain.messaging import CodexCaller, ReplyCursor
+from agent_context_hub.domain.messaging import CodexCaller, MessageState, ReplyCursor
 from agent_context_hub.domain.messaging_peers import ReceiverSnapshot
+
+from .control_response import control_response
 
 UUIDText = Annotated[str, Field(pattern=r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")]
 
@@ -86,6 +89,7 @@ class ReferenceInput(Input):
 
 
 class DispatchTaskInput(CallerInput):
+    wait_seconds: Annotated[int, Field(ge=0, le=40)] = 0
     binding_id: UUIDText
     request_key: Annotated[str, Field(min_length=1, max_length=128)]
     task_body: Annotated[str, Field(min_length=1, max_length=4096)]
@@ -139,6 +143,7 @@ def messaging_routes(
     panel_authorize: Callable[[Request], None],
     mcp_authorize: Callable[[Request], None],
     tasks: MessagingService | None = None,
+    controls: ControlService | None = None,
 ) -> None:
     def client_port(request: Request) -> int:
         if request.client is None or request.client.host != "127.0.0.1":
@@ -252,7 +257,9 @@ def messaging_routes(
         return asdict(await peers.revoke_binding(binding_id, data.revision))
 
     if tasks is not None:
-        task_routes(app, tasks, verifier, authorize, panel_authorize, mcp_authorize, client_port)
+        task_routes(
+            app, tasks, verifier, authorize, panel_authorize, mcp_authorize, client_port, controls
+        )
 
 
 def task_routes(
@@ -263,11 +270,68 @@ def task_routes(
     panel_authorize: Callable[[Request], None],
     mcp_authorize: Callable[[Request], None],
     client_port: Callable[[Request], int],
+    controls: ControlService | None = None,
 ) -> None:
     async def caller(data: CallerInput, request: Request) -> CodexCaller:
         mcp_authorize(request)
         await verifier.codex(client_port(request))
         return CodexCaller(data.thread_id, data.turn_id)
+
+    async def returned(
+        request: Request,
+        operation: str,
+        arguments: dict[str, object],
+        who: CodexCaller,
+        result: dict[str, object],
+    ) -> dict[str, object]:
+        value = {**result, "_ach_caller": asdict(who), "validation_scope": tasks.validation_scope}
+        return await control_response(controls, request, operation, arguments, value)
+
+    async def first_page(who: CodexCaller, value: dict[str, object]) -> dict[str, object]:
+        receipt_value = value["receipt"]
+        assert isinstance(receipt_value, dict)
+        page = None
+        if receipt_value["state"] == MessageState.REPLY_RECEIVED:
+            page = asdict(await tasks.read_reply(who, str(receipt_value["request_id"])))
+        return {**value, "reply_page": page}
+
+    @app.post("/v1/messaging/peers/for-caller")
+    async def peers_for_caller(data: CallerInput, request: Request) -> dict[str, object]:
+        who = await caller(data, request)
+        candidates, members, bindings = await tasks.peers.snapshot()
+        found = []
+        for binding in bindings:
+            if not binding.enabled or binding.codex_thread_id != who.thread_id:
+                continue
+            member = next(
+                (m for m in members if m.enabled and m.peer.actor_id == binding.claude_desktop_id),
+                None,
+            )
+            candidate = next(
+                (c for c in candidates if c.peer.actor_id == binding.claude_desktop_id), None
+            )
+            found.append(
+                {
+                    "binding": asdict(binding),
+                    "receiver": asdict(member.peer) if member else None,
+                    "receiver_online": bool(
+                        member
+                        and candidate
+                        and member.accepts(candidate)
+                        and candidate.fresh(tasks.peers.clock.now())
+                    ),
+                    "permission": asdict(candidate.receiver.permission)
+                    if candidate and candidate.receiver
+                    else None,
+                }
+            )
+        return await returned(
+            request,
+            "list_message_peers",
+            {},
+            who,
+            {"peers": found, "dispatch_available": tasks.dispatch_enabled},
+        )
 
     def secret(request: Request) -> bytes:
         try:
@@ -302,7 +366,19 @@ def task_routes(
             data.task_body,
             tuple(TaskReference(**r.model_dump()) for r in data.context_refs),
         )
-        return asdict(await tasks.dispatch(who, value))
+        outcome = await tasks.dispatch(who, value)
+        if data.wait_seconds and outcome.receipt.state.holds_receiver_slot:
+            outcome = await tasks.await_reply(who, outcome.receipt.request_id, data.wait_seconds)
+        arguments = {
+            "binding_id": data.binding_id,
+            "request_key": data.request_key,
+            "task_body": data.task_body,
+            "context_refs": [r.model_dump() for r in data.context_refs],
+            "wait_seconds": data.wait_seconds,
+        }
+        return await returned(
+            request, "dispatch_task", arguments, who, await first_page(who, asdict(outcome))
+        )
 
     @app.post("/v1/messaging/tasks/{request_id}/receipt")
     async def receipt(request_id: str, data: CallerInput, request: Request) -> dict[str, object]:
@@ -310,15 +386,31 @@ def task_routes(
 
     @app.post("/v1/messaging/tasks/{request_id}/await")
     async def wait(request_id: str, data: WaitInput, request: Request) -> dict[str, object]:
-        return asdict(
-            await tasks.await_reply(await caller(data, request), request_id, data.seconds)
+        who = await caller(data, request)
+        outcome = await tasks.await_reply(who, request_id, data.seconds)
+        return await returned(
+            request,
+            "await_reply",
+            {"request_id": request_id, "seconds": data.seconds},
+            who,
+            await first_page(who, asdict(outcome)),
         )
 
     @app.post("/v1/messaging/tasks/{request_id}/reply")
     async def reply(request_id: str, data: PageInput, request: Request) -> dict[str, object]:
         cursor = ReplyCursor(**data.cursor.model_dump()) if data.cursor else None
-        return asdict(
-            await tasks.read_reply(await caller(data, request), request_id, cursor, data.limit)
+        who = await caller(data, request)
+        value = asdict(await tasks.read_reply(who, request_id, cursor, data.limit))
+        return await returned(
+            request,
+            "read_reply",
+            {
+                "request_id": request_id,
+                "cursor": data.cursor.model_dump() if data.cursor else None,
+                "limit": data.limit,
+            },
+            who,
+            value,
         )
 
     @app.get("/v1/messaging/tasks")

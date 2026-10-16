@@ -14,6 +14,7 @@ from pydantic import TypeAdapter
 
 from agent_context_hub.application.message_task_ports import MessageWorker
 from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.domain.message_acceptance import MessageAcceptance
 from agent_context_hub.domain.message_tasks import WriteTicket
 
 from .claude_peer import OwnClaudeRegistration, OwnRegistration
@@ -24,7 +25,13 @@ from .paths import StoreLayout
 
 
 class ResidentClaudePeer:
-    def __init__(self, layout: StoreLayout, *, worker: MessageWorker | None = None) -> None:
+    def __init__(
+        self,
+        layout: StoreLayout,
+        *,
+        worker: MessageWorker | None = None,
+        acceptance: MessageAcceptance | None = None,
+    ) -> None:
         self.layout = layout
         self._own = OwnClaudeRegistration(str(uuid.uuid4()), os.environ, Path.home())
         self._secret = secrets.token_bytes(32)
@@ -34,6 +41,7 @@ class ResidentClaudePeer:
         self._state: dict[str, object] = {"state": "starting", "sending_enabled": False}
         self._leases: tuple[object, ...] = ()
         self._worker = worker
+        self._acceptance = acceptance
         self._delivery: asyncio.Task[None] | None = None
 
     def view(self) -> dict[str, object]:
@@ -42,7 +50,18 @@ class ResidentClaudePeer:
 
     async def tick(self) -> bool:
         try:
+            if self._acceptance is not None and (
+                self._own.environment.get("CLAUDE_CODE_SESSION_ID"),
+                self._own.environment.get("CLAUDE_CODE_HOST_SESSION_ID"),
+            ) != (self._acceptance.receiver_native_id, self._acceptance.receiver_desktop_id):
+                self._state = {"state": "outside_acceptance_scope", "sending_enabled": False}
+                return False  # Other project sessions don't inspect/register/claim anything.
             own = await finish_io(self._own.observe)
+            if (
+                self._acceptance is not None
+                and own.runtime.versions != self._acceptance.claude_versions
+            ):
+                raise HubError(ErrorCode.CONFIGURATION)
             if self._baseline is not None and own != self._baseline:
                 raise HubError(ErrorCode.RUNTIME_IDENTITY_CHANGED)
             self._baseline = own

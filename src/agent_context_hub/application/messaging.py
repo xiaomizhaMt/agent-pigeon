@@ -28,7 +28,7 @@ from agent_context_hub.domain.messaging import (
 )
 from agent_context_hub.domain.messaging_peers import ReceiverSnapshot
 
-from .message_task_ports import TaskCodec, TaskEvidence, TaskLedger
+from .message_task_ports import DispatchPolicy, TaskCodec, TaskEvidence, TaskLedger
 from .messaging_peers import MessagingPeers
 
 S = MessageState
@@ -52,12 +52,22 @@ class MessagingService:
         *,
         dispatch_enabled: bool = False,
         poll_seconds: float = 2,
+        policy: DispatchPolicy | None = None,
     ) -> None:
         self.peers, self.ledger, self.evidence, self.codec = peers, ledger, evidence, codec
-        self.dispatch_enabled = dispatch_enabled
+        self._dispatch_enabled = dispatch_enabled
+        self.policy = policy
         self.poll_seconds = poll_seconds
         self._observer: asyncio.Task[None] | None = None
         self._scan_lock = asyncio.Lock()
+
+    @property
+    def dispatch_enabled(self) -> bool:
+        return self.policy.enabled() if self.policy is not None else self._dispatch_enabled
+
+    @property
+    def validation_scope(self) -> str:
+        return self.policy.scope() if self.policy else "unqualified"
 
     async def dispatch(self, caller: CodexCaller, value: DispatchInput) -> TaskView:
         fingerprint = self.codec.fingerprint(value)
@@ -67,6 +77,8 @@ class MessagingService:
         if not self.dispatch_enabled:
             raise HubError(E.MESSAGE_DISPATCH_DISABLED)
         context = await self.peers.dispatch_context(caller, value.binding_id)
+        if self.policy:
+            self.policy.validate(caller, value, context.receiver, context.sender.project_id)
         receipt = MessageReceipt(
             self.peers.ids.new(),
             value.request_key,
@@ -97,8 +109,10 @@ class MessagingService:
         secret: bytes,
         current: ReceiverSnapshot,
         instance_id: str,
+        *,
+        allow_inactive: bool = False,
     ) -> None:
-        if not self.dispatch_enabled:
+        if not allow_inactive and not self.dispatch_enabled:
             raise HubError(E.MESSAGE_DISPATCH_DISABLED)
         await self.peers.authenticate_lease(binding_id, lease_id, secret, current, instance_id)
 
@@ -127,6 +141,10 @@ class MessagingService:
             return None
         try:
             context = await self.peers.dispatch_context(task.receipt.caller, binding_id)
+            if self.policy:
+                self.policy.validate(
+                    task.receipt.caller, task.input, readiness.snapshot, context.sender.project_id
+                )
             if context.receiver.runtime != task.receiver.runtime:
                 raise HubError(E.RUNTIME_IDENTITY_CHANGED)
             source = await self.evidence.capture(task.receiver)
@@ -166,6 +184,10 @@ class MessagingService:
             context = await self.peers.dispatch_context(
                 task.receipt.caller, task.binding.binding_id
             )
+            if self.policy:
+                self.policy.validate(
+                    task.receipt.caller, task.input, readiness.snapshot, context.sender.project_id
+                )
             if context.receiver.runtime != task.receiver.runtime or task.source is None:
                 raise HubError(E.RUNTIME_IDENTITY_CHANGED)
             if not readiness.permits(
@@ -175,7 +197,12 @@ class MessagingService:
                     request_id, claim_id, WorkerResult("not_sent", "busy_before_write")
                 )
                 return None
-            return await self.ledger.permit(task, self.peers.ids.new(), self.peers.clock.now())
+            return await self.ledger.permit(
+                task,
+                self.peers.ids.new(),
+                self.peers.clock.now(),
+                self.policy.deadline() if self.policy else None,
+            )
         except HubError:
             # No permit was emitted by this path. Do not override a permit from another call.
             current = await self.ledger.get(request_id)
@@ -196,7 +223,9 @@ class MessagingService:
         result: WorkerResult,
     ) -> TaskView:
         task = await self.ledger.get(request_id)
-        await self._receiver_auth(task.binding.binding_id, lease_id, secret, current, instance_id)
+        await self._receiver_auth(
+            task.binding.binding_id, lease_id, secret, current, instance_id, allow_inactive=True
+        )
         if (
             task.claim_instance != instance_id
             or task.receiver.runtime != current.runtime
@@ -268,7 +297,14 @@ class MessagingService:
                     continue
                 try:
                     records = await self.evidence.records(task)
-                    observation = self.codec.observe(task, records, self.peers.clock.now())
+                    completion = (
+                        await self.evidence.completion(task, records, self.peers.clock.now())
+                        if self.codec.requires_idle_proof
+                        else None
+                    )
+                    observation = self.codec.observe(
+                        task, records, self.peers.clock.now(), completion
+                    )
                     archived = await self.evidence.preserve(records) if observation.reply else None
                     await self.ledger.observed(task, observation, archived)
                 except HubError as error:

@@ -6,7 +6,12 @@ import shlex
 from collections import defaultdict
 
 from agent_context_hub.domain.archive import RecordInfo, SnapshotManifest
-from agent_context_hub.domain.controls import READ_OPERATIONS, ControlCandidate, ControlTicket
+from agent_context_hub.domain.controls import (
+    MESSAGE_OPERATIONS,
+    READ_OPERATIONS,
+    ControlCandidate,
+    ControlTicket,
+)
 from agent_context_hub.domain.models import RecordKind
 
 from .control_tickets import canonical, command_digest, digest
@@ -14,23 +19,32 @@ from .receipts import codex_read_index
 from .records import obj, strict_json
 from .sync_context import at, origin
 
-OPERATIONS = READ_OPERATIONS | frozenset(
-    (
-        "status",
-        "pairs",
-        "candidates",
-        "list_sessions",
-        "scan",
-        "sync",
-        "ack",
-        "offer_page",
-        "offer",
-        "link",
-        "archive",
-        "archive_source",
+OPERATIONS = (
+    READ_OPERATIONS
+    | MESSAGE_OPERATIONS
+    | frozenset(
+        (
+            "status",
+            "pairs",
+            "candidates",
+            "list_sessions",
+            "scan",
+            "sync",
+            "ack",
+            "offer_page",
+            "offer",
+            "link",
+            "archive",
+            "archive_source",
+        )
     )
 )
-MCP_PREFIXES = ("mcp__agent_context_hub__", "mcp__agent-context-hub__")
+MCP_PREFIXES = (
+    "mcp__agent_context_hub__",
+    "mcp__agent-context-hub__",
+    "mcp__agent_context_hub_b__",
+    "mcp__agent-context-hub-b__",
+)
 
 
 def operation(name: object, namespace: object = None) -> str | None:
@@ -39,7 +53,7 @@ def operation(name: object, namespace: object = None) -> str | None:
     for prefix in MCP_PREFIXES:
         if name.startswith(prefix) and name[len(prefix) :] in OPERATIONS:
             return name[len(prefix) :]
-    if namespace in ("mcp__agent_context_hub", "mcp__agent-context-hub") and name in OPERATIONS:
+    if namespace in tuple(p.removesuffix("__") for p in MCP_PREFIXES) and name in OPERATIONS:
         return name
     return None
 
@@ -357,6 +371,9 @@ class NativeControls:
             arguments.setdefault("start", 0)
             arguments.setdefault("limit", 16)
         defaults: dict[str, dict[str, object]] = {
+            "dispatch_task": {"context_refs": [], "wait_seconds": 40},
+            "await_reply": {"seconds": 40},
+            "read_reply": {"cursor": None, "limit": 16384},
             "read_session": {"branch": "all", "next_index": 0, "byte_offset": 0, "limit": 20},
             "read": {"offset": 0, "limit": 65536},
             "search": {"branch": "all", "cursor": None, "limit": 20},
