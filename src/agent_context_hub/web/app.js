@@ -38,7 +38,7 @@ const state = {
   inventory: null,
   diagnoses: null,
   archive: null,
-  // B messaging: { data } | { error } | null (not loaded yet).
+  // B messaging: { status, sessions, tasks, chains } | { error } | null (not loaded yet).
   messaging: null,
 };
 
@@ -54,11 +54,14 @@ const ui = {
   // pair_id -> { subject }: the hook block whose order this page saved.
   ordersDone: new Map(),
   deferredRender: false,
-  // { kind: "join", candidateId, data } | { kind: "binding", data } | null.
-  messagingPreview: null,
   messagingFingerprint: "",
   // Bumped by every messaging read and every decision; only the newest read may apply.
   messagingSeq: 0,
+  // Directory pages kept loaded, projects seen, open folds, and reply pages read so far.
+  messagingSessionPages: 1,
+  messagingProjects: new Map(),
+  messagingOpen: new Set(),
+  messagingReplies: new Map(),
 };
 
 /* ---------- DOM helpers ---------- */
@@ -218,14 +221,17 @@ const CODE_TEXT = {
   legacy_pair_retired: "这条旧配对已解除：历史与回执保留，不再投递正文，也不再推进接收。",
   legacy_copy_unresolved: "这两端以前由旧配对同步过，其中有读取副本无法核验能否沿用。处理之前不能确认，以免把这些内容静默带回或隐藏。",
   draft_not_found: "草稿不存在，或已按保留期限清理。",
-  caller_identity_unverified: "认不出发起调用的 Codex 对话（缺少原生的对话身份），没有发送。",
-  caller_endpoint_not_allowed: "只有 Codex 对话可以发起传话；Claude 对话不能经这套工具转发。",
-  caller_not_bound: "这个 Codex 对话没有绑定到目标 Claude 对话。请先在“传话”页确认绑定。",
-  receiver_offline: "接收端的 Claude 对话离线：最后一次在线核验已过期。请打开那个对话；面板不会自动唤醒它。",
-  round_limit_reached: "这一轮已经派发了 3 次。等你再对 Codex 说话后才能继续。",
   schema_mismatch: "记录格式与已验证的不一致，结果保持未知。",
   message_too_large: "消息超过单次上限。请改为引用原文。",
   reply_cursor_invalid: "续读位置无效，或回复已经变化。请重新读取。",
+  revision_conflict: "页面显示的版本已过期，已重新读取。请核对最新状态后再操作。",
+  already_submitted: "这条任务已经发出或已经处理过，不能再取消。已重新读取。",
+  invalid_action: "这条任务现在不能放弃（可能已经拿到回复或已经结束）。已重新读取。",
+  cursor_snapshot_changed: "列表在读取期间有变化，已重新读取。",
+  invalid_cursor: "续读位置无效，已重新读取。",
+  session_inventory_unavailable: "这次没能读全客户端的会话清单，结果暂时未知，不等于没有会话。稍后会自动重读。",
+  retired_api: "这是旧版传话接口，已经停用。",
+  message_observer_unavailable: "后台调度这一轮出错，会自动重试；已发出的任务不会因此重发。",
 };
 
 const REASONS = {
@@ -2877,10 +2883,16 @@ function diagnosticsHistory() {
 /* ---------- Messaging (mode B) ---------- */
 
 /*
- * A candidate is only an offer from a client; joining and binding are separate panel
- * decisions. "Online" means the receiver verified its identity recently, never that sending
- * works: dispatch stays unavailable until the service reports it.
+ * Installing B for a project is the consent: its conversations message each other directly,
+ * with no join, binding or confirmation step here. The panel shows the directory, the queues
+ * and whole-round replies, and offers only the service's three decisions: cancel an unsent
+ * task, abandon an issued one, continue a paused chain. A verified route, a configured
+ * qualification or a running status is never evidence that a message was delivered.
  */
+const TASK_PAGE_LIMIT = 50;
+const TASK_PAGE_CAP = 20;
+const DONE_SHOWN = 50;
+
 const PERMISSION_MODE = {
   default: "默认（逐项确认）",
   acceptEdits: "自动接受编辑",
@@ -2890,34 +2902,175 @@ const PERMISSION_MODE = {
   bypassPermissions: "跳过确认",
 };
 
-const PEER_STATE = {
-  joined: ["已加入", "ok"],
-  confirmation_required: ["待确认", "warn"],
-  offline: ["接收端离线", "danger"],
-  offer_expired: ["加入请求已过期", "plain"],
+// "Unknown" proves nothing: not paused, not unsupported.
+const RUNTIME_STATUS = {
+  running_idle: ["运行中 · 空闲", "ok"],
+  running_busy: ["运行中 · 正忙", "info"],
+  not_running: ["没有运行", "plain"],
+  paused: ["已暂停", "plain"],
+  unknown: ["状态未知", "plain"],
 };
 
-function messagingFingerprint(data) {
-  // Presence refreshes observed_at every few seconds; only real changes re-render.
-  return JSON.stringify([
-    data.candidates.map((c) => ({ ...c, observed_at: null })),
-    data.members, data.bindings, data.dispatch_available, data.pending,
-  ]);
+const TASK_STATE = {
+  queued: ["排队中", "info"],
+  budget_paused: ["额度用完，已暂停", "warn"],
+  waking: ["正在唤醒对方", "info"],
+  delivering: ["正在发送", "info"],
+  delivered: ["已发送", "info"],
+  awaiting_reply: ["等待回复", "info"],
+  // The receiver's whole round ended; that is not proof the task itself succeeded.
+  reply_received: ["已拿到回复", "info"],
+  blocked: ["暂未发出", "warn"],
+  not_sent: ["没有发出", "plain"],
+  unknown: ["结果不明", "danger"],
+  cancelled: ["已取消", "plain"],
+  abandoned: ["已放弃", "plain"],
+};
+const TASK_ENDED = new Set(["reply_received", "not_sent", "cancelled", "abandoned"]);
+const TASK_UNSENT = new Set(["queued", "budget_paused", "waking", "blocked"]);
+const TASK_SENT = new Set(["delivering", "delivered", "awaiting_reply"]);
+
+const TASK_REASON = {
+  fifo_wait: "前面还有发给这个对话的任务，按顺序等待",
+  ordering_barrier: "前面有一条结果不明的任务，后面的先不发",
+  receiver_busy_queued: "对方正在处理消息，等它处理完再发",
+  insert_requires_active_round: "对方现在空闲，插入要等它正在处理消息时才发",
+  waking: "正在自动唤醒对方，窗口可能会切过去",
+  wake_failed: "自动唤醒没有成功，请手动打开这个对话",
+  wake_unavailable: "这个对话不能自动唤醒，请手动打开它",
+  runtime_status_unknown: "读不到对方现在是否在运行，先不发",
+  native_route_unverified: "这个对话的原生通道还没核验，先不发",
+  delivery_mode_unavailable: "对方不支持这种发送方式",
+  chain_budget_exhausted: "这条任务链的额度已用完，等你续行",
+  origin_chain_ambiguous: "来源不能唯一归到一条任务链，不会发出",
+  runtime_generation_changed: "对话已换代（例如清空过），任务停止",
+  outside_installed_project: "对方不在已装 B 的项目里",
+  session_identity_unverified: "核对不了对话的身份，先不发",
+  target_not_found: "找不到目标对话",
+  receiver_writing: "对方正在接收另一条消息，稍后再发",
+  permit_unavailable: "发送许可暂时不能发出",
+  source_unverified: "读不了对方的日志文件，先不发",
+  source_unstable: "对方的日志正在变化，稍后再发",
+  source_generation_changed: "对方的日志换代或被改写，结果不明",
+  native_input_pending: "已写出，还没在对方记录里看到这条消息",
+  native_end_pending: "对方已收到，正在处理",
+  native_mode_changed: "实际的发送方式与请求的不同",
+  native_attempt_unknown: "已尝试发送，结果不明；不会重发",
+  receiver_result_missing: "接收端没有报告发送结果，结果不明；不会重发",
+  restart_after_permit: "发出许可后服务重启，结果不明；不会重发",
+  worker_failed: "发送过程出错，结果不明；不会重发",
+  worker_timeout_or_invalid_result: "发送过程超时或出错，结果不明；不会重发",
+  native_io_failed: "发送时读写出错，结果不明；不会重发",
+  native_result_unrecognized: "认不出发送结果，按不明处理；不会重发",
+  receiver_state_changed: "发送前对方状态变了，这次没有写出",
+  permit_expired: "发送许可过期，这次没有写出",
+  native_rejected: "对方客户端拒收了这条消息",
+  receiver_identity_unverified: "接收端身份核对没通过，这次没有写出",
+  native_pipe_owner_changed: "对方的接收通道已变化，这次没有写出",
+  service_instance_changed: "服务已重启，这次没有写出",
+  worker_start_failed: "发送程序没能启动，这次没有写出",
+  message_too_large: "消息超过单次上限",
+  native_body_mismatch: "对方记录里的正文与发出的不一致，结果按不明处理",
+  native_input_ambiguous: "对方记录里有不止一处匹配，结果按不明处理",
+  native_input_conflict: "对方记录里有互相矛盾的匹配，结果按不明处理",
+  native_final_conflict: "对方这一轮的最终回复有冲突，结果按不明处理",
+  hook_interrupted: "对方这一轮被钩子中断，结果不明",
+  native_compaction_unknown: "对方处理中途压缩了上下文，结果不明",
+  observation_limit: "对方日志太大，超出观察范围，结果不明",
+  native_evidence_unavailable: "读不到对方的日志证据，结果不明",
+  user_cancelled: "你取消了这条任务",
+  user_abandoned: "你放弃了这条任务；Hub 不再等它的回复",
+};
+
+const NOTICE_STATE = {
+  not_needed: ["不需要通知", "plain"],
+  pending: ["等待通知发送方", "info"],
+  blocked: ["通知暂未发出", "warn"],
+  issued: ["通知已写出，未确认", "info"],
+  delivered: ["已通知发送方", "info"],
+  not_sent: ["通知没有发出", "plain"],
+  unknown: ["通知结果不明", "danger"],
+  suppressed: ["发送方已自己读取，不再通知", "plain"],
+};
+
+const CHAIN_STATE = {
+  budget_paused: ["额度用完，已暂停", "warn"],
+  waiting: ["进行中", "info"],
+  complete: ["已结束", "plain"],
+};
+
+const reasonText = (code) => TASK_REASON[code] || codeText(code);
+
+function messagingFilters() {
+  return formFor("messaging-sessions", { endpoint: "", runtime_status: "", project_key: "", query: "" });
+}
+
+/* Pages of one snapshot only: if the list changes between pages, start over once. */
+async function loadSessionPages(filters, pages) {
+  for (let attempt = 0; ; attempt += 1) {
+    const items = [];
+    let cursor = null;
+    let read = 0;
+    try {
+      do {
+        const params = new URLSearchParams({ limit: "20" });
+        for (const [key, value] of Object.entries(filters)) if (value.trim()) params.set(key, value.trim());
+        if (cursor) params.set("cursor", cursor);
+        const data = await api(`/v2/messaging/sessions?${params}`);
+        items.push(...data.sessions);
+        cursor = data.next_cursor;
+        read += 1;
+      } while (cursor && read < pages);
+      return { items, cursor };
+    } catch (error) {
+      if (error.code !== "cursor_snapshot_changed" || attempt) throw error;
+    }
+  }
+}
+
+/* Tasks arrive oldest first in pages, so the whole list (up to a cap) is read before grouping. */
+async function loadTaskPages() {
+  for (let attempt = 0; ; attempt += 1) {
+    const items = [];
+    let cursor = null;
+    let read = 0;
+    try {
+      do {
+        const data = await api(`/v2/messaging/tasks?limit=${TASK_PAGE_LIMIT}${cursor ? `&cursor=${enc(cursor)}` : ""}`);
+        for (const queue of data.receiver_queues) items.push(...queue.tasks);
+        cursor = data.next_cursor;
+        read += 1;
+      } while (cursor && read < TASK_PAGE_CAP);
+      items.sort((a, b) => a.enqueue_sequence - b.enqueue_sequence);
+      return { items, truncated: !!cursor };
+    } catch (error) {
+      // Any task changing state invalidates later pages; restart rather than mix snapshots.
+      if (error.code !== "cursor_snapshot_changed" || attempt >= 2) throw error;
+    }
+  }
+}
+
+function messagingFingerprint(model) {
+  // Activity times move whenever a listed chat writes its log; alone they need no re-render.
+  return JSON.stringify(model, (key, value) => (key === "last_activity" ? undefined : value));
 }
 
 async function loadMessaging({ quiet = false } = {}) {
   const seq = ++ui.messagingSeq;
+  // Each list fails on its own; an unreadable list is shown as unreadable, never as empty.
+  const part = (promise) => promise.catch((error) => {
+    if (error.code === "authentication" || error.code === "network") throw error;
+    return { error };
+  });
   let next;
   try {
-    const [peers, tasks] = await Promise.all([
-      api("/v1/messaging/peers"),
-      // A service without the task ledger simply has no pending tasks to show.
-      api("/v1/messaging/tasks").catch((error) => {
-        if (error.code === "route_unavailable") return { pending: [] };
-        throw error;
-      }),
+    const [status, sessions, tasks, chains] = await Promise.all([
+      api("/v2/messaging/status"),
+      part(loadSessionPages({ ...messagingFilters() }, ui.messagingSessionPages)),
+      part(loadTaskPages()),
+      part(api("/v2/messaging/chains").then((data) => ({ items: data.chains }))),
     ]);
-    next = { data: { ...peers, pending: tasks.pending || [] } };
+    next = { status, sessions, tasks, chains };
   } catch (error) {
     // A slower, older read must not overwrite what a newer read or a decision already showed.
     if (seq !== ui.messagingSeq) return;
@@ -2928,7 +3081,10 @@ async function loadMessaging({ quiet = false } = {}) {
     next = { error };
   }
   if (seq !== ui.messagingSeq) return;
-  const fingerprint = next.data ? messagingFingerprint(next.data) : `error:${next.error.code}`;
+  for (const session of (next.sessions && next.sessions.items) || []) {
+    ui.messagingProjects.set(session.project.key, session.project.directory);
+  }
+  const fingerprint = messagingFingerprint(next);
   const changed = fingerprint !== ui.messagingFingerprint;
   ui.messagingFingerprint = fingerprint;
   state.messaging = next;
@@ -2945,67 +3101,93 @@ async function messagingAct(scope, task, success) {
   return ok;
 }
 
-function memberFor(data, endpoint, actorId, nativeId = null) {
-  return data.members.find((m) => m.peer.endpoint === endpoint && m.peer.actor_id === actorId
-    && (nativeId === null || m.peer.native_id === nativeId)) || null;
+/* The reply text is immutable; pages are appended until the cursor runs out. */
+async function loadReply(groupId, more = false) {
+  const entry = ui.messagingReplies.get(groupId) || { text: "", cursor: null, sha256: null };
+  if (entry.loading) return;
+  entry.loading = true;
+  ui.messagingReplies.set(groupId, entry);
+  renderView();
+  try {
+    const params = new URLSearchParams({ limit: "16384" });
+    if (more && entry.cursor) params.set("cursor", entry.cursor);
+    const page = await api(`/v2/messaging/replies/${enc(groupId)}?${params}`);
+    if (more && page.reply_sha256 !== entry.sha256) throw new ApiError("reply_cursor_invalid");
+    Object.assign(entry, {
+      text: (more ? entry.text : "") + page.text,
+      cursor: page.next_cursor,
+      sha256: page.reply_sha256,
+      end: page.returned_byte_range[1],
+      total: page.total_bytes,
+      error: null,
+    });
+  } catch (error) {
+    if (error.code === "authentication" || error.code === "network") noteFailure(error);
+    entry.error = error;
+    if (error.code === "reply_cursor_invalid") Object.assign(entry, { text: "", cursor: null, sha256: null });
+  }
+  entry.loading = false;
+  renderView();
 }
 
-function candidateFor(data, peer) {
-  return data.candidates.find((c) => c.peer.endpoint === peer.endpoint && c.peer.actor_id === peer.actor_id) || null;
+/* A <details> that stays open across re-renders. */
+function fold(key, summary, ...body) {
+  const node = h("details", { class: "fold", open: ui.messagingOpen.has(key) },
+    h("summary", { text: summary }), h("div", { class: "fold-body" }, body));
+  node.addEventListener("toggle", () => {
+    if (node.open) ui.messagingOpen.add(key);
+    else ui.messagingOpen.delete(key);
+  });
+  return node;
 }
 
-function peerTitle(peer) {
-  return peer.title ? `「${peer.title}」` : "（未命名）";
+function sessionName(session) {
+  return session && session.title ? `「${session.title}」` : "（未命名）";
 }
 
-function permissionText(receiver) {
-  const permission = receiver && receiver.permission;
-  if (!permission || !permission.mode || permission.source === "unknown") return "未知";
-  const name = PERMISSION_MODE[permission.mode] || permission.mode;
-  return permission.observed_at ? `${name} · 最后记录于 ${ago(permission.observed_at)}` : name;
-}
-
-/* Desktop IDs share the "local_" prefix; show enough of the rest to tell them apart. */
-function desktopTag(id) {
+/*
+ * "claude:local_…" and "codex:<uuid>". Codex thread IDs are time-ordered, so chats started
+ * within the same minute share a prefix: show the tail too.
+ */
+function sessionTag(id) {
   if (!id) return h("span", { class: "muted", text: "—" });
-  return h("span", { class: "id" }, h("code", { title: id, text: String(id).slice(0, 14) }), copyButton(id, "复制完整 ID"));
+  const rest = String(id).slice(String(id).indexOf(":") + 1);
+  const head = rest.startsWith("local_") ? 14 : 8;
+  const text = rest.length > head + 6 ? `${rest.slice(0, head)}…${rest.slice(-4)}` : rest;
+  return h("span", { class: "id" }, h("code", { title: id, text }), copyButton(id, "复制完整 ID"));
 }
 
-function peerFacts(peer, { receiver = null, extra = [] } = {}) {
-  const project = peer.project;
-  const directory = project && project.kind === "project" ? displayDirectory(project) : null;
-  return h("dl", { class: "facts compact" },
-    fact("名称", peerTitle(peer)),
-    fact("项目", membershipText(project)),
-    directory ? fact("目录", h("span", { class: "path", text: directory })) : null,
-    peer.endpoint === "claude" ? fact("权限模式", permissionText(receiver)) : null,
-    peer.endpoint === "claude" ? fact("桌面对话", desktopTag(peer.actor_id)) : null,
-    fact(peer.endpoint === "codex" ? "线程" : "原生会话", idTag(peer.native_id)),
-    extra);
+function permissionText(observation) {
+  if (!observation || !observation.mode) return "未知";
+  const name = PERMISSION_MODE[observation.mode] || observation.mode;
+  return observation.observed_at ? `${name} · 记录于 ${ago(observation.observed_at)}` : name;
 }
 
-function presenceNote(candidate, peer) {
-  if (!candidate) {
-    return peer.endpoint === "claude"
-      ? "接收端还没有在线核验（例如服务刚重启）。打开这个 Claude 对话后会自动核验。"
-      : "目前没有这个 Codex 对话的加入请求。这不代表它已离线。";
+function modeChip(task) {
+  const name = (mode) => (mode === "insert" ? "插入" : "排队");
+  const changed = task.effective_mode && task.effective_mode !== task.delivery_mode;
+  return h("span", { class: "chip", text: changed ? `${name(task.delivery_mode)}，实际${name(task.effective_mode)}` : name(task.delivery_mode) });
+}
+
+/* Directory rows carry the current facts; task snapshots fill in sessions not listed. */
+function messagingView(model) {
+  const peers = new Map();
+  const tasks = model.tasks.items || [];
+  for (const task of tasks) {
+    peers.set(task.sender.session_id, task.sender);
+    peers.set(task.receiver.session_id, task.receiver);
   }
-  if (candidate.state === "offline") return "最后一次在线核验已过期。请打开这个 Claude 对话；面板不会自动唤醒它。";
-  if (candidate.state === "offer_expired") {
-    return "Codex 的加入请求已超过 10 分钟。这不代表 Codex 已离线；还需要加入的话，在那个 Codex 对话里再发起一次。";
-  }
-  return null;
+  for (const session of model.sessions.items || []) peers.set(session.session_id, session);
+  return { ...model, peers, taskList: tasks, taskById: new Map(tasks.map((task) => [task.request_id, task])) };
 }
 
-function stateBadge(candidate) {
-  if (!candidate) return badge("未在线核验", "plain");
-  const [label, tone] = PEER_STATE[candidate.state] || [candidate.state, "plain"];
-  return badge(label, tone);
-}
-
+/*
+ * Messaging itself happens inside the Codex and Claude conversations. This page is for
+ * troubleshooting: problems first, then the details needed to understand them.
+ */
 function viewMessaging() {
   const page = h("div", { class: "page" },
-    pageHead("传话", "让 Codex 把任务直接送进已打开的 Claude 对话。在这里逐个确认哪些对话加入，以及哪个 Codex 对话可以发给哪个 Claude 对话。",
+    pageHead("传话", "对话之间直接在 Codex 和 Claude 里互发任务，平时不用打开这一页。这里用来排查：哪条没发出、结果不明、唤醒失败或额度用完；取消、放弃和续行也在这里。",
       refreshButton(() => loadMessaging())));
   const banner = connectionBanner();
   if (banner) page.append(banner);
@@ -3018,346 +3200,504 @@ function viewMessaging() {
     page.append(emptyState("暂时读不到传话状态", explain(model.error)));
     return page;
   }
-  const data = model.data;
-  const preview = ui.messagingPreview;
-  if (preview && preview.data.expires_at <= Date.now() / 1000) ui.messagingPreview = null;
-  if (!data.dispatch_available) {
-    page.append(callout("info", "现在还不能发送任务",
-      "这一阶段只确认加入和绑定。发送任务、取回回复会在后续阶段开放。页面上的“已加入”和“在线”只表示身份核验过，不表示已经可以收发。"));
+  if (!model.status.installed_projects.length) {
+    page.append(emptyState("还没有项目装上 B", "在服务配置的 messaging_projects 里加入项目目录并重启服务后，这个项目里的对话就可以互发任务。"));
+    return page;
   }
-  page.append(joinSection(data), memberSection(data), bindingSection(data));
-  const tasks = taskSection(data);
-  if (tasks) page.append(tasks);
-  const revoked = data.members.filter((m) => !m.enabled);
-  if (revoked.length) page.append(revokedFold(data, revoked));
+  const view = messagingView(model);
+  page.append(issueSection(view), chainSection(view), queueSection(view));
+  const replies = replySection(view);
+  if (replies) page.append(replies);
+  page.append(sessionSection(view), statusSection(view));
   return page;
 }
 
-/* ----- Join requests ----- */
+/* ----- Problems ----- */
 
-/* A joined member whose presence lapsed is listed with the members, not as a new request. */
-function lapsedMember(data, candidate) {
-  if (!candidate.member_id || candidate.state === "joined" || candidate.state === "confirmation_required") return false;
-  const member = data.members.find((m) => m.member_id === candidate.member_id);
-  return !!member && member.enabled && member.peer.native_id === candidate.peer.native_id;
-}
+// Waiting for these is normal operation, not something to troubleshoot.
+const NORMAL_WAIT = new Set([
+  "fifo_wait", "receiver_busy_queued", "waking", "ordering_barrier", "chain_budget_exhausted",
+  "receiver_writing", "permit_unavailable", "source_unstable",
+]);
+const RECENT_SECONDS = 86400;
 
-function joinSection(data) {
-  const pending = data.candidates.filter((c) => c.state !== "joined" && !lapsedMember(data, c));
+function issueSection(view) {
   const section = h("section", { class: "section" },
-    sectionHead("加入请求", "对话要加入时会出现在这里。请逐个核对名称、项目和 ID，再确认；同名或同项目的对话不会自动加入。"));
-  if (!pending.length) {
-    section.append(emptyState("没有待确认的加入请求", "在 Codex 或 Claude 对话里发起加入后，会出现在这里。"));
+    sectionHead("需要留意的问题", "只列没发出、结果不明、唤醒失败、额度用完和通知没送到这类情况；正常排队和等回复不算。"));
+  const issues = messagingIssues(view);
+  if (!issues.length) {
+    const open = view.taskList.filter((task) => !TASK_ENDED.has(task.state));
+    section.append(callout("ok", "没有发现问题", view.tasks.error ? "" : open.length
+      ? `现在有 ${open.length} 条任务未结束，其中 ${open.filter((task) => TASK_SENT.has(task.state)).length} 条已发出、在等回复。`
+      : "现在没有未结束的任务。"));
     return section;
   }
-  section.append(h("div", { class: "stack" }, pending.map((candidate) => joinCard(data, candidate))));
-  return section;
-}
-
-function joinCard(data, candidate) {
-  const peer = candidate.peer;
-  const card = h("article", { class: "card", id: `join-${candidate.candidate_id}` },
-    cardHead(`${endpointName(peer.endpoint)} 对话`, peer.title || "（未命名）", stateBadge(candidate),
-      `请求时间 ${ago(candidate.observed_at)}`));
-  card.append(peerFacts(peer, { receiver: candidate.receiver }));
-  const member = candidate.member_id ? data.members.find((m) => m.member_id === candidate.member_id) : null;
-  if (member && member.enabled) {
-    card.append(callout("warn", "以前加入过，但有变化",
-      "这个对话已经加入过，但身份、项目或客户端版本和当时不同，需要重新确认。重新确认不会自动恢复原来的绑定。"));
-  }
-  const note = candidate.state === "confirmation_required" ? null : presenceNote(candidate, peer);
-  if (note) card.append(h("p", { class: "hint", text: note }));
-  const preview = ui.messagingPreview;
-  if (preview && preview.kind === "join" && preview.candidateId === candidate.candidate_id) {
-    card.append(joinPreviewBlock(preview.data));
-  } else if (candidate.state === "confirmation_required") {
-    const actions = h("div", { class: "actions" });
-    actions.append(button("核对并加入", {
-      tone: "primary", size: "small",
-      onClick: () => messagingAct(card, async () => {
-        const result = await api("/v1/messaging/joins/preview", { method: "POST", body: { candidate_id: candidate.candidate_id } });
-        ui.messagingPreview = { kind: "join", candidateId: candidate.candidate_id, data: result };
-      }),
-    }));
-    card.append(actions);
-  }
-  return card;
-}
-
-function joinPreviewBlock(preview) {
-  const block = h("div", { class: "callout warn" }, icon("alert"));
-  const body = h("div", { class: "callout-body" },
-    h("strong", { text: "确认这个对话加入？" }),
-    h("p", { text: "加入后，它可以出现在收发绑定里。加入本身不会让任何对话收发任务；绑定要另外确认。" }),
-    peerFacts(preview.candidate.peer, {
-      receiver: preview.candidate.receiver,
-      extra: [
-        preview.previous_revision ? fact("以前的版本", `第 ${preview.previous_revision} 版（确认后生成新版本）`) : null,
-        fact("有效期", h("span", { class: "badge plain", dataset: { expires: String(preview.expires_at) }, text: countdown(preview.expires_at) })),
-      ],
-    }));
-  const actions = h("div", { class: "actions" });
-  actions.append(
-    button("确认加入", {
-      tone: "primary", size: "small",
-      onClick: async () => {
-        await messagingAct(block, () => api(`/v1/messaging/joins/${enc(preview.preview_id)}/confirm`, { method: "POST", body: {} }), "已确认加入。");
-        ui.messagingPreview = null;
-        renderView();
-      },
-    }),
-    button("取消", {
-      tone: "ghost", size: "small",
-      onClick: () => {
-        ui.messagingPreview = null;
-        renderView();
-      },
-    }));
-  body.append(actions);
-  block.append(body);
-  return block;
-}
-
-/* ----- Joined members ----- */
-
-function memberSection(data) {
-  const enabled = data.members.filter((m) => m.enabled);
-  const section = h("section", { class: "section" },
-    sectionHead("已加入的对话", "Claude 对话的“在线”来自接收端每 5 秒一次的身份核验；Codex 对话没有后台核验，只有发起加入时的记录。"));
-  if (!enabled.length) {
-    section.append(emptyState("还没有加入的对话", "先在上面确认加入请求。"));
-    return section;
-  }
-  const byEndpoint = (endpoint) => enabled.filter((m) => m.peer.endpoint === endpoint);
-  section.append(h("div", { class: "members" },
-    ["codex", "claude"].map((endpoint) => h("div", { class: "stack" },
-      byEndpoint(endpoint).length
-        ? byEndpoint(endpoint).map((member) => memberCard(data, member))
-        : h("p", { class: "hint", text: `还没有加入的 ${endpointName(endpoint)} 对话。` })))));
-  section.append(h("p", { class: "hint", text: "权限模式是对方日志里最后一次记录的模式，不保证现在仍是；面板不会修改它。读不到可信记录时显示“未知”，未知不等于跳过确认。" }));
-  return section;
-}
-
-function memberCard(data, member) {
-  const peer = member.peer;
-  const found = candidateFor(data, peer);
-  const mine = found && found.member_id === member.member_id ? found : null;
-  const same = mine && mine.peer.native_id === peer.native_id ? mine : null;
-  const changed = mine && !same || same && same.state === "confirmation_required";
-  const card = h("section", { class: "member", id: `member-${member.member_id}` },
-    h("div", { class: "member-head" }, endpointChip(peer.endpoint), changed ? badge("身份有变化", "warn") : stateBadge(same)),
-    peerFacts(peer, {
-      receiver: same ? same.receiver : null,
-      extra: [fact("加入时间", when(member.decided_at)), fact("版本", `第 ${member.revision} 版`)],
-    }));
-  const note = changed
-    ? "这个对话的身份、项目或客户端版本有变化（例如清空过对话），需要在上面的加入请求里重新确认；原来的绑定不会自动迁移。"
-    : same && same.state === "joined" ? null : presenceNote(same, peer);
-  if (note) card.append(h("p", { class: "hint", text: note }));
-  const host = h("div", { class: "actions" });
-  host.append(button("撤销加入", {
-    tone: "ghost", size: "small",
-    onClick: () => confirmInline(host,
-      "撤销后，这个对话的所有收发绑定会一起停用；以后重新加入，也不会自动恢复这些绑定。",
-      "确认撤销",
-      () => messagingAct(card, () => api(`/v1/messaging/members/${enc(member.member_id)}/revoke`, {
-        method: "POST", body: { revision: member.revision },
-      }), "已撤销加入。")),
-  }));
-  card.append(host);
-  return card;
-}
-
-function revokedFold(data, revoked) {
-  return h("details", { class: "section" },
-    h("summary", { text: `已撤销的对话（${revoked.length}）` }),
-    h("ul", { class: "rows" }, revoked.map((member) => h("li", { class: "row" },
-      h("div", { class: "row-main" },
-        h("div", { class: "row-title" }, endpointChip(member.peer.endpoint), h("strong", { text: peerTitle(member.peer) })),
-        h("div", { class: "row-sub", text: `第 ${member.revision} 版 · ${when(member.decided_at)} · 要再加入，需要对话重新发起请求并在这里确认` }))))));
-}
-
-/* ----- Send bindings ----- */
-
-function bindingSection(data) {
-  const section = h("section", { class: "section" },
-    sectionHead("收发绑定", "指定一个 Codex 对话可以把任务发给哪个 Claude 对话。只有绑定了的这一对可以收发；其他对话一律拒绝。"));
-  const active = data.bindings.filter((b) => b.enabled);
-  if (active.length) section.append(h("ul", { class: "rows" }, active.map((b) => bindingRow(data, b))));
-  else section.append(h("p", { class: "hint", text: "还没有生效的绑定。" }));
-  const preview = ui.messagingPreview;
-  if (preview && preview.kind === "binding") section.append(bindingPreviewBlock(preview.data));
-  else section.append(bindingForm(data));
-  const old = data.bindings.filter((b) => !b.enabled);
-  if (old.length) {
-    section.append(h("details", null, h("summary", { text: `已停用的绑定（${old.length}）` }),
-      h("ul", { class: "rows" }, old.map((b) => bindingRow(data, b)))));
-  }
-  return section;
-}
-
-function bindingRow(data, binding) {
-  const codex = memberFor(data, "codex", binding.codex_thread_id);
-  const claude = memberFor(data, "claude", binding.claude_desktop_id, binding.claude_native_id);
-  const found = claude ? candidateFor(data, claude.peer) : null;
-  const candidate = found && found.peer.native_id === binding.claude_native_id ? found : null;
-  const row = h("li", { class: "row", id: `binding-${binding.binding_id}` },
+  section.append(h("ul", { class: "rows" }, issues.map((issue) => h("li", { class: "row" },
     h("div", { class: "row-main" },
-      h("div", { class: "row-title" },
-        badge(binding.enabled ? "生效中" : "已停用", binding.enabled ? "ok" : "plain"),
-        endpointChip("codex"), h("strong", { text: codex ? peerTitle(codex.peer) : "（Codex 对话已不在加入列表）" }),
-        icon("arrow"),
-        endpointChip("claude"), h("strong", { text: claude ? peerTitle(claude.peer) : "（这个 Claude 对话的身份已变化，需要重新绑定）" })),
+      h("div", { class: "row-title" }, badge(issue.label, issue.tone), h("strong", { text: issue.title })),
+      issue.text ? h("div", { class: "row-sub", text: issue.text }) : null),
+    issue.target ? h("div", { class: "actions" }, jumpLink(issue.target, "查看")) : null))));
+  return section;
+}
+
+function messagingIssues(view) {
+  const issues = [];
+  const name = (session) => sessionName(view.peers.get(session.session_id) || session);
+  const configured = view.status.qualification_configured || {};
+  if (!configured.codex && !configured.claude) {
+    issues.push({ label: "未打开", tone: "warn", title: "两个端的原生通道都没打开", text: "通道默认关闭，核对版本后才会打开。在此之前任务只会排队，不会真的发给任何对话。" });
+  }
+  for (const warning of view.status.warnings || []) issues.push({ label: "出错", tone: "danger", title: "后台处理出错", text: codeText(warning) });
+  for (const [label, part] of [["会话目录", view.sessions], ["任务", view.tasks], ["任务链", view.chains]]) {
+    if (part.error) issues.push({ label: "读不到", tone: "warn", title: `读不到${label}`, text: explain(part.error) });
+  }
+  for (const chain of view.chains.items || []) {
+    if (chain.state !== "budget_paused") continue;
+    const root = view.peers.get(chain.root_session);
+    issues.push({ label: "额度用完", tone: "warn", target: `chain-${chain.chain_id}`,
+      title: `${root ? sessionName(root) : "一个对话"}发起的任务链用完了 ${chain.limit} 次额度，${chain.paused_intents} 条任务暂停`,
+      text: "要继续就在任务链里续行 12 次；不需要的话，可以在队列里取消暂停的任务。" });
+  }
+  // Tasks that will not go out on their own, grouped by receiver and reason.
+  const stuck = new Map();
+  const now = Date.now() / 1000;
+  for (const task of view.taskList) {
+    if (task.state === "unknown") {
+      const held = view.taskList.filter((other) => other.ordering_barrier === task.request_id && !TASK_ENDED.has(other.state)).length;
+      issues.push({ label: "结果不明", tone: "danger", target: `task-${task.request_id}`,
+        title: `${name(task.sender)}发给${name(task.receiver)}的一条任务结果不明`,
+        text: `${reasonText(task.reason)}${held ? `；后面 ${held} 条因此先不发` : ""}。` });
+    } else if (task.state === "blocked" && !NORMAL_WAIT.has(task.reason)) {
+      const key = `${task.receiver.session_id}\n${task.reason}`;
+      if (!stuck.has(key)) stuck.set(key, { task, count: 0 });
+      stuck.get(key).count += 1;
+    } else if (task.state === "not_sent" && task.created_at > now - RECENT_SECONDS) {
+      issues.push({ label: "没有发出", tone: "warn", target: `task-${task.request_id}`,
+        title: `${name(task.sender)}发给${name(task.receiver)}的一条任务没有发出`,
+        text: `${reasonText(task.reason)}。需要的话，发送方可以换一个新的任务键再发。` });
+    }
+    if (task.reply_group_id && (task.reply_notice_state === "unknown" || task.reply_notice_state === "not_sent")) {
+      issues.push({ label: "通知没送到", tone: "warn", target: `reply-${task.reply_group_id}`,
+        title: `给${name(task.sender)}的结果通知${task.reply_notice_state === "unknown" ? "结果不明" : "没有发出"}`,
+        text: "原回执和回复都还在，发送方可以自己读取结果；通知不会自动重发。" });
+    }
+  }
+  for (const { task, count } of stuck.values()) {
+    issues.push({ label: "暂未发出", tone: "warn", target: `task-${task.request_id}`,
+      title: `发给${name(task.receiver)}的 ${count} 条任务暂未发出`, text: `${reasonText(task.reason)}。` });
+  }
+  // Several tasks share one notice; report it once.
+  const seen = new Set();
+  return issues.filter((issue) => {
+    const key = `${issue.title}\n${issue.target || ""}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/* ----- Service status ----- */
+
+function statusSection(view) {
+  const status = view.status;
+  const configured = status.qualification_configured || {};
+  return h("section", { class: "section" },
+    sectionHead("服务状态", null),
+    h("article", { class: "card" },
+      h("dl", { class: "facts compact" },
+        fact("已装 B 的项目", h("div", { class: "lines" }, status.installed_projects.map((dir) => h("span", { class: "path", text: dir })))),
+        fact("原生通道配置", ["codex", "claude"].map((endpoint, index) => [index ? " · " : "",
+          `${endpointName(endpoint)}：${configured[endpoint] ? "已配置" : "未配置"}`])),
+        fact("待发的结果通知", `${number(status.pending_notifications)} 条`)),
+      h("ul", { class: "hint-list" },
+        h("li", { text: "“已配置”只说明配置文件里打开了这个端的通道，不代表对方在线，也不代表已经实测。能不能发给某个对话，看会话目录的“通道”一栏。" }),
+        h("li", { text: "给没在运行的对话发任务时，Hub 会自动打开那个对话，可能把你正在用的窗口切过去。" }),
+        h("li", { text: "回复到了以后，Hub 会通知原发送方一次，这可能让它自动多处理一次。" }))));
+}
+
+/* ----- Task chains ----- */
+
+function chainSection(view) {
+  const section = h("section", { class: "section" },
+    sectionHead("任务链", "每条由人发起的任务链最多派发 12 次新任务，两端、所有目标共用；转派继承原来的链。用完后，新任务暂停并保留，由你决定是否续行。"));
+  if (view.chains.error) {
+    section.append(callout("warn", "暂时读不到任务链", explain(view.chains.error)));
+    return section;
+  }
+  const open = view.chains.items.filter((chain) => chain.state !== "complete");
+  const done = view.chains.items.filter((chain) => chain.state === "complete");
+  if (open.length) section.append(h("ul", { class: "rows" }, open.map((chain) => chainRow(view, chain))));
+  else section.append(h("p", { class: "hint", text: "没有进行中的任务链。" }));
+  if (done.length) {
+    section.append(fold("chains-done", `已结束的任务链（${done.length}）`, h("ul", { class: "rows" }, done.map((chain) => chainRow(view, chain)))));
+  }
+  return section;
+}
+
+function chainRow(view, chain) {
+  const [label, tone] = CHAIN_STATE[chain.state] || [chain.state, "plain"];
+  const root = view.peers.get(chain.root_session);
+  const row = h("li", { class: "row", id: `chain-${chain.chain_id}` },
+    h("div", { class: "row-main" },
+      h("div", { class: "row-title" }, badge(label, tone),
+        root ? endpointChip(root.endpoint) : null,
+        h("strong", { text: root ? `${sessionName(root)}发起` : "发起的对话不在当前列表" })),
       h("div", { class: "row-sub" },
-        binding.enabled && claude ? `接收端：${candidate && candidate.state === "joined" ? "在线" : "未在线核验"} · 权限模式：${permissionText(candidate && candidate.receiver)} · ` : "",
-        `第 ${binding.revision} 版 · 绑定 `, idTag(binding.binding_id))));
-  if (binding.enabled) {
+        `已用 ${chain.used} / 上限 ${chain.limit} · 已预留 ${chain.reserved} · 暂停 ${chain.paused_intents} 条 · 未结束 ${chain.pending} 条 · 链 `,
+        idTag(chain.chain_id))));
+  if (chain.state === "budget_paused") {
     const host = h("div", { class: "actions" });
-    host.append(button("撤销绑定", {
-      tone: "ghost", size: "small",
-      onClick: () => confirmInline(host, "撤销后，这个 Codex 对话不能再发给这个 Claude 对话。", "确认撤销",
-        () => messagingAct(row, () => api(`/v1/messaging/bindings/${enc(binding.binding_id)}/revoke`, {
-          method: "POST", body: { revision: binding.revision },
-        }), "已撤销绑定。")),
+    host.append(button("续行 12 次", {
+      tone: "primary", size: "small",
+      onClick: () => confirmInline(host,
+        `再允许这条链派发 12 次新任务（上限从 ${chain.limit} 变为 ${chain.limit + 12}）。已用的次数不清零；暂停的任务按原来的顺序继续发出。`,
+        "确认续行",
+        () => messagingAct(row, () => api(`/v2/messaging/chains/${enc(chain.chain_id)}/continue`, {
+          method: "POST", body: { revision: chain.revision, additional_dispatches: 12 },
+        }), "已续行 12 次。")),
     }));
     row.append(host);
   }
   return row;
 }
 
-function bindingForm(data) {
-  const codex = data.members.filter((m) => m.enabled && m.peer.endpoint === "codex");
-  const claude = data.members.filter((m) => m.enabled && m.peer.endpoint === "claude");
-  if (!codex.length || !claude.length) {
-    return emptyState("还不能建立绑定", "需要先各有至少一个已加入的 Codex 对话和 Claude 对话。");
-  }
-  const form = formFor("messaging-binding", { codex: null, claude: null });
-  if (!codex.some((m) => m.member_id === form.codex)) form.codex = null;
-  if (!claude.some((m) => m.member_id === form.claude)) form.claude = null;
-  const option = (member) => [member.member_id, peerTitle(member.peer),
-    `${membershipText(member.peer.project)} · ${member.peer.endpoint === "codex" ? "线程" : "原生会话"} ${shortId(member.peer.native_id)}`];
-  const box = h("article", { class: "card" }, cardHead("新绑定", "选择一对对话", null, "先预览，核对后再确认。"));
-  const submit = button("预览绑定", { tone: "primary", size: "small", disabled: !form.codex || !form.claude });
-  const update = () => { submit.disabled = !form.codex || !form.claude; };
-  box.append(h("div", { class: "members" },
-    choiceGroup("发送方：Codex 对话", "messaging-codex", codex.map(option), form.codex, (id) => { form.codex = id; update(); }),
-    choiceGroup("接收方：Claude 对话", "messaging-claude", claude.map(option), form.claude, (id) => { form.claude = id; update(); })));
-  submit.addEventListener("click", () => messagingAct(box, async () => {
-    const result = await api("/v1/messaging/bindings/preview", {
-      method: "POST", body: { codex_member_id: form.codex, claude_member_id: form.claude },
-    });
-    ui.messagingPreview = { kind: "binding", data: result };
-  }));
-  box.append(h("div", { class: "actions" }, submit));
-  return box;
-}
+/* ----- Queues ----- */
 
-function bindingPreviewBlock(preview) {
-  const block = h("article", { class: "card" },
-    cardHead("确认绑定", `${peerTitle(preview.codex.peer)} → ${peerTitle(preview.claude.peer)}`,
-      h("span", { class: "badge plain", dataset: { expires: String(preview.expires_at) }, text: countdown(preview.expires_at) })));
-  block.append(h("div", { class: "members" },
-    h("section", { class: "member" }, h("div", { class: "member-head" }, endpointChip("codex"), h("span", { class: "muted small", text: "发送方" })),
-      peerFacts(preview.codex.peer)),
-    h("section", { class: "member" }, h("div", { class: "member-head" }, endpointChip("claude"), h("span", { class: "muted small", text: "接收方" })),
-      peerFacts(preview.claude.peer, { receiver: preview.receiver }))));
-  block.append(callout("warn", "确认前请注意",
-    "绑定后，这个 Codex 对话可以把任务送进这个 Claude 对话，任务会按该对话自己的权限模式执行；跳过确认时不会再逐项询问。"
-    + (preview.previous_revision ? `这一对以前绑定过（第 ${preview.previous_revision} 版），确认后生成新版本。` : "")));
-  const actions = h("div", { class: "actions" });
-  actions.append(
-    button("确认绑定", {
-      tone: "primary", size: "small",
-      onClick: async () => {
-        await messagingAct(block, () => api(`/v1/messaging/bindings/${enc(preview.preview_id)}/confirm`, { method: "POST", body: {} }), "已确认绑定。");
-        ui.messagingPreview = null;
-        ui.forms.delete("messaging-binding");
-        renderView();
-      },
-    }),
-    button("返回修改", {
-      tone: "ghost", size: "small",
-      onClick: () => {
-        ui.messagingPreview = null;
-        renderView();
-      },
-    }));
-  block.append(actions);
-  return block;
-}
-
-
-/* ----- Pending tasks ----- */
-
-const TASK_STATE = {
-  created: ["等待接收端领取", "info"],
-  claimed: ["已领取，准备写入", "info"],
-  write_unconfirmed: ["已写出，未确认送达", "warn"],
-  unknown_after_claim: ["领取后结果未知", "danger"],
-  delivered: ["已送达", "info"],
-  reply_pending: ["等待回复", "info"],
-  completion_unconfirmed: ["回复是否完成未确认", "warn"],
-  awaiting_permission: ["对方在等权限确认", "warn"],
-  awaiting_user: ["对方在等用户回答", "warn"],
-  interrupted_unknown: ["被中断，结果未知", "danger"],
-  compacted_unknown: ["对方压缩过，结果未知", "warn"],
-  sidechain_unknown: ["子代理分支，结果未知", "warn"],
-  length_limited_unknown: ["输出被截断，结果未知", "warn"],
-  schema_mismatch: ["记录格式不符", "danger"],
-};
-
-const TASK_REASON = {
-  frame_written: "消息帧已写出，等日志确认",
-  frame_write_failed: "写入时出错，是否送达未知",
-  worker_timeout: "执行器超时，是否送达未知",
-  worker_failed: "执行器异常，是否送达未知",
-  service_restarted_after_claim: "领取后服务重启，是否送达未知",
-  write_permitted_once: "已发出唯一一次写入许可",
-};
-
-/* Only tasks still holding a receiver slot are listed; finished ones release it themselves. */
-function taskSection(data) {
-  const pending = data.pending || [];
-  if (!pending.length && !data.dispatch_available) return null;
+function queueSection(view) {
   const section = h("section", { class: "section" },
-    sectionHead("未完成的任务", "每个 Claude 对话同时只处理一个任务。结果不明的任务会一直占着这个对话，只有你在这里放弃才释放。"));
-  if (!pending.length) {
-    section.append(h("p", { class: "hint", text: "没有未完成的任务。" }));
+    sectionHead("队列", "按接收方分组。默认排队，对方正忙时等它处理完再发；插入会并进对方正在处理的那一轮，回复整轮共用。结果不明的任务会挡住后面发给同一对话的任务，不会重发。"));
+  if (view.tasks.error) {
+    section.append(callout("warn", "暂时读不到任务", explain(view.tasks.error)));
     return section;
   }
-  section.append(h("ul", { class: "rows" }, pending.map((task) => taskRow(data, task))));
-  section.append(h("p", { class: "hint", text: "放弃只释放这个 Claude 对话的名额：不会撤回可能已经送出的消息，不会重发，也不会恢复这一轮的派发次数。原来的回执保留，但放弃后不再自动等待它的回复；对方之后的回复只会留在那个对话里。" }));
+  if (view.tasks.truncated) {
+    section.append(callout("warn", "任务没有读全", `这次只读了最早的 ${TASK_PAGE_LIMIT * TASK_PAGE_CAP} 条任务，之后的没有显示。`));
+  }
+  const groups = new Map();
+  for (const task of view.taskList) {
+    const id = task.receiver.session_id;
+    if (!groups.has(id)) groups.set(id, { id, open: [], done: [] });
+    groups.get(id)[TASK_ENDED.has(task.state) ? "done" : "open"].push(task);
+  }
+  if (!groups.size) {
+    section.append(emptyState("还没有任务", "对话之间发过任务后，会按接收方显示在这里。"));
+    return section;
+  }
+  // Receivers with unfinished work first, by their oldest open task; then the most recent.
+  const rank = (group) => (group.open.length ? [0, group.open[0].enqueue_sequence]
+    : [1, -group.done[group.done.length - 1].enqueue_sequence]);
+  const ordered = [...groups.values()].sort((a, b) => rank(a)[0] - rank(b)[0] || rank(a)[1] - rank(b)[1]);
+  section.append(h("div", { class: "stack" }, ordered.map((group) => queueCard(view, group))));
+  section.append(h("p", { class: "hint", text: "取消只用于还没发出的任务，预留的次数会退回。放弃用于已发出、还没拿到回复的任务：只解除 Hub 的阻塞，不撤回可能已经送出的消息，也不退回已用的次数；原回执保留，但不再等它的回复。" }));
   return section;
 }
 
-function taskRow(data, task) {
-  const receipt = task.receipt;
-  const sender = memberFor(data, "codex", receipt.caller.thread_id);
-  const receiver = memberFor(data, "claude", receipt.receiver.desktop_id);
-  const [label, tone] = TASK_STATE[receipt.state] || [receipt.state, "plain"];
-  const row = h("li", { class: "row", id: `task-${receipt.request_id}` },
-    h("div", { class: "row-main" },
-      h("div", { class: "row-title" }, badge(label, tone),
-        endpointChip("codex"), h("strong", { text: sender ? peerTitle(sender.peer) : "（未知的 Codex 对话）" }),
-        icon("arrow"),
-        endpointChip("claude"), h("strong", { text: receiver ? peerTitle(receiver.peer) : "（未知的 Claude 对话）" })),
-      h("div", { class: "row-sub" },
-        task.round_number ? `本轮第 ${task.round_number} 次 · ` : "",
-        task.claimed_at ? `领取于 ${ago(task.claimed_at)} · ` : "",
-        task.reason ? `${TASK_REASON[task.reason] || codeText(task.reason)} · ` : "",
-        "请求 ", idTag(receipt.request_id))));
-  const host = h("div", { class: "actions" });
-  host.append(button("放弃", {
-    tone: "ghost", size: "small",
-    onClick: () => confirmInline(host,
-      "放弃后这个 Claude 对话可以接新任务。已经可能送出的消息不会被撤回，这一轮的派发次数也不会恢复。",
-      "确认放弃",
-      () => messagingAct(row, () => api(`/v1/messaging/tasks/${enc(receipt.request_id)}/abandon`, {
-        method: "POST", body: { revision: task.revision },
-      }), "已放弃，这个对话的名额已释放。")),
-  }));
-  row.append(host);
+function queueCard(view, group) {
+  const receiver = view.peers.get(group.id) || group.open.concat(group.done)[0].receiver;
+  const [label, tone] = RUNTIME_STATUS[receiver.runtime_status] || RUNTIME_STATUS.unknown;
+  const card = h("article", { class: "card", id: `queue-${group.id}` },
+    cardHead(`接收方 · ${endpointName(receiver.endpoint)}`, receiver.title || "（未命名）", badge(label, tone),
+      group.open.length ? `${group.open.length} 条未结束` : "没有未结束的任务"));
+  card.append(h("div", { class: "hint" }, "ID ", sessionTag(group.id)));
+  // One note per barrier instead of repeating it on every task it holds back.
+  for (const barrier of new Set(group.open.map((task) => task.ordering_barrier).filter(Boolean))) {
+    const held = group.open.filter((task) => task.ordering_barrier === barrier).length;
+    card.append(callout("warn", `一条结果不明的任务挡住了后面 ${held} 条`,
+      h("p", null, "请求 ", jumpLink(`task-${barrier}`, shortId(barrier)),
+        " 可能已经送出，也可能没有，Hub 不会重发。为免顺序错乱，后面发给这个对话的任务先不发。要让它们继续，可以放弃那一条：不会撤回消息，也不退回次数。")));
+  }
+  if (group.open.length) card.append(h("ul", { class: "rows" }, group.open.map((task) => taskRow(view, task))));
+  if (group.done.length) {
+    const recent = group.done.slice().reverse();
+    card.append(fold(`done-${group.id}`, `已结束的任务（${recent.length}）`,
+      h("ul", { class: "rows" }, recent.slice(0, DONE_SHOWN).map((task) => taskRow(view, task))),
+      recent.length > DONE_SHOWN ? h("p", { class: "hint", text: `只显示最近 ${DONE_SHOWN} 条。` }) : null));
+  }
+  return card;
+}
+
+function taskRow(view, task) {
+  const [label, tone] = TASK_STATE[task.state] || [task.state, "plain"];
+  const sender = view.peers.get(task.sender.session_id) || task.sender;
+  const sub = [
+    task.reason ? reasonText(task.reason) : null,
+    task.queue_position ? `排第 ${task.queue_position} 位` : null,
+    task.budget ? `链额度 ${task.budget.used} / ${task.budget.limit}` : null,
+    task.submitted_at ? `发出于 ${ago(task.submitted_at)}` : `创建于 ${ago(task.created_at)}`,
+  ].filter(Boolean).join(" · ");
+  const main = h("div", { class: "row-main" },
+    h("div", { class: "row-title" }, badge(label, tone), modeChip(task),
+      h("span", { class: "muted small", text: "来自" }), endpointChip(sender.endpoint), h("strong", { text: sessionName(sender) }),
+      h("code", { class: "field-name", title: "发送方给这项任务定的键", text: task.request_key })),
+    h("div", { class: "row-sub" }, sub, " · 请求 ", idTag(task.request_id)));
+  const row = h("li", { class: "row", id: `task-${task.request_id}` }, main);
+  if (task.parent_request_ids && task.parent_request_ids.length) {
+    main.append(h("div", { class: "row-sub" }, "转派自 ", task.parent_request_ids.map((id, index) => [index ? "、" : "", jumpLink(`task-${id}`, shortId(id))])));
+  }
+  if ((task.origin_candidates && task.origin_candidates.length) || task.reason === "origin_chain_ambiguous") {
+    main.append(ambiguityNote(view, task));
+  }
+  if (task.reply_group_id) {
+    const [notice, noticeTone] = NOTICE_STATE[task.reply_notice_state] || [task.reply_notice_state, "plain"];
+    main.append(h("div", { class: "row-sub" }, jumpLink(`reply-${task.reply_group_id}`, task.reply_state === "available_shared" ? "查看整轮共用回复" : "查看回复"),
+      " · 结果通知：", badge(notice, noticeTone)));
+  }
+  if (task.state === "not_sent") {
+    main.append(h("div", { class: "row-sub", text: "这条确实没有写出。需要的话，发送方可以换一个新的任务键再发。" }));
+  }
+  const actions = taskActions(task, row);
+  if (actions) row.append(actions);
   return row;
+}
+
+function jumpLink(id, label) {
+  return h("button", { class: "link", type: "button", onclick: () => locate(id) }, label);
+}
+
+/* Source ambiguity is shown as is; there is no way here to pick a chain or start a new one. */
+function ambiguityNote(view, task) {
+  const candidates = task.origin_candidates || [];
+  return callout("warn", "来源不能唯一归到一条任务链",
+    "发送方处理的那一轮里并进了来自不同任务链的消息，Hub 无法判断这条新任务该记在哪条链上，所以不会发出。不需要它时可以取消。",
+    candidates.length ? h("ul", { class: "lines" }, candidates.map((item) => h("li", null,
+      endpointChip(item.sender.endpoint), " ", sessionName(item.sender), " · 请求 ", idTag(item.request_id),
+      item.chain_id ? [" · 链 ", idTag(item.chain_id)] : null))) : null);
+}
+
+function taskActions(task, row) {
+  if (TASK_ENDED.has(task.state)) return null;
+  const host = h("div", { class: "actions" });
+  if (task.reply_state === "none") {
+    host.append(button("取消", {
+      tone: "ghost", size: "small",
+      onClick: () => confirmInline(host, "取消后这条任务不再发出；它预留的一次额度退回这条链。", "确认取消",
+        () => messagingAct(row, () => api(`/v2/messaging/tasks/${enc(task.request_id)}/cancel`, {
+          method: "POST", body: { revision: task.revision },
+        }), "已取消。")),
+    }));
+  } else if (task.reply_state === "pending") {
+    host.append(button("放弃", {
+      tone: "ghost", size: "small",
+      onClick: () => confirmInline(host,
+        "放弃后，Hub 不再等这条任务的回复，后面发给这个对话的任务可以继续。可能已经送出的消息不会撤回，已用的次数也不退回。",
+        "确认放弃",
+        () => messagingAct(row, () => api(`/v2/messaging/tasks/${enc(task.request_id)}/abandon`, {
+          method: "POST", body: { revision: task.revision },
+        }), "已放弃。")),
+    }));
+  }
+  return host.childNodes.length ? host : null;
+}
+
+/* ----- Replies ----- */
+
+function replySection(view) {
+  if (view.tasks.error) return null; // the queue section already says the tasks are unreadable
+  const section = h("section", { class: "section" },
+    sectionHead("回复", "每份回复是对方处理完一轮后的最终回复；同一轮里的几条任务共用这一份。拿到回复只说明对方这一轮结束了，不代表每项任务都完成。"));
+  const groups = new Map();
+  for (const task of view.taskList) {
+    if (!task.reply_group_id) continue;
+    if (!groups.has(task.reply_group_id)) groups.set(task.reply_group_id, { id: task.reply_group_id, first: task, last: 0 });
+    const group = groups.get(task.reply_group_id);
+    group.last = Math.max(group.last, task.enqueue_sequence);
+  }
+  if (!groups.size) {
+    section.append(h("p", { class: "hint", text: "还没有拿到回复。" }));
+    return section;
+  }
+  const ordered = [...groups.values()].sort((a, b) => b.last - a.last);
+  section.append(h("div", { class: "stack" }, ordered.map((group) => replyCard(view, group))));
+  section.append(h("p", { class: "hint", text: "回复到了以后，Hub 会给每个原发送方发一次结果通知，这会让它自动多处理一次；通知不需要回复。通知没成功也不影响主动读取结果。在面板查看回复不会取消通知。" }));
+  return section;
+}
+
+/* One card per reply group: the members share one text, never one green check each. */
+function replyCard(view, group) {
+  const first = group.first;
+  const receiver = view.peers.get(first.receiver.session_id) || first.receiver;
+  const shared = first.reply_state === "available_shared";
+  const ids = first.shared_with && first.shared_with.length ? first.shared_with : [first.request_id];
+  const others = first.other_native_input_count || 0;
+  const card = h("article", { class: "card", id: `reply-${group.id}` },
+    cardHead(`回复 · ${endpointName(receiver.endpoint)}`, receiver.title || "（未命名）",
+      badge(shared ? "整轮共用" : "单条任务", shared ? "warn" : "plain"),
+      first.native_turn_id ? `对方轮次 ${shortId(first.native_turn_id)}` : null));
+  if (shared) {
+    card.append(callout("warn", "这是一轮的共用回复，不保证每条都被回答",
+      `这一轮里有 ${ids.length} 条经 Hub 发来的任务${others ? `，另有 ${others} 条别的输入（例如用户自己发的消息）` : ""}。它们共用下面这一份最终回复；Hub 不判断每条任务是否都得到了回答。`));
+  }
+  card.append(h("ul", { class: "rows" }, ids.map((id) => replyMember(view, view.taskById.get(id) || null, id))));
+  card.append(replyBody(group.id));
+  return card;
+}
+
+function replyMember(view, task, id) {
+  if (!task) {
+    return h("li", { class: "row" }, h("div", { class: "row-main" },
+      h("div", { class: "row-sub" }, "请求 ", idTag(id), " 不在这次读到的任务里")));
+  }
+  const sender = view.peers.get(task.sender.session_id) || task.sender;
+  const [notice, tone] = NOTICE_STATE[task.reply_notice_state] || [task.reply_notice_state, "plain"];
+  return h("li", { class: "row" },
+    h("div", { class: "row-main" },
+      h("div", { class: "row-title" }, modeChip(task), h("span", { class: "muted small", text: "来自" }),
+        endpointChip(sender.endpoint), h("strong", { text: sessionName(sender) }),
+        h("code", { class: "field-name", text: task.request_key })),
+      h("div", { class: "row-sub" }, "请求 ", idTag(task.request_id), " · 结果通知：", badge(notice, tone),
+        task.notification_id ? [" · 通知 ", idTag(task.notification_id)] : null)));
+}
+
+function replyBody(groupId) {
+  const entry = ui.messagingReplies.get(groupId);
+  const box = h("div", { class: "reply-body" });
+  if (!entry || (!entry.text && !entry.loading && !entry.error)) {
+    box.append(h("div", { class: "actions" }, button("读取回复全文", { size: "small", onClick: () => loadReply(groupId) })));
+    return box;
+  }
+  if (entry.text) box.append(h("pre", { class: "text-block", text: entry.text }));
+  if (entry.error) box.append(callout("warn", "读取回复没有成功", explain(entry.error)));
+  const progress = entry.total === undefined ? "" : `已读 ${bytes(entry.end)} / ${bytes(entry.total)}`;
+  box.append(h("div", { class: "actions" },
+    entry.cursor || !entry.text
+      ? button(entry.loading ? "读取中…" : entry.text ? "继续读取" : "重新读取", {
+        size: "small", disabled: entry.loading, onClick: () => loadReply(groupId, !!entry.text),
+      })
+      : null,
+    h("span", { class: "hint", text: entry.text ? (entry.cursor ? `还有没读的部分。${progress}` : `已读完。${progress}`) : "" }),
+    button("收起", {
+      tone: "ghost", size: "small", disabled: entry.loading,
+      onClick: () => {
+        ui.messagingReplies.delete(groupId);
+        renderView();
+      },
+    })));
+  return box;
+}
+
+/* ----- Session directory ----- */
+
+function sessionSection(view) {
+  const section = h("section", { class: "section" },
+    sectionHead("会话", "已装 B 的项目里的全部对话，不只是在线的；运行中的排在前面。发任务要用完整 ID，同名的对话不会被猜测。"));
+  section.append(sessionFilters());
+  if (view.sessions.error) {
+    section.append(callout("warn", "暂时读不到会话目录", explain(view.sessions.error)));
+    return section;
+  }
+  const items = view.sessions.items;
+  const form = messagingFilters();
+  if (!items.length) {
+    section.append(emptyState(Object.values(form).some((value) => value.trim()) ? "没有符合条件的对话" : "目录里还没有对话",
+      "目录来自两端客户端的会话记录，只列已装 B 的项目里的对话。"));
+    return section;
+  }
+  section.append(sessionTable(view, items));
+  if (view.sessions.cursor) {
+    const more = button("加载更多", {
+      size: "small",
+      onClick: () => {
+        ui.messagingSessionPages += 1;
+        more.disabled = true;
+        loadMessaging();
+      },
+    });
+    more.classList.add("load-more");
+    section.append(more);
+  }
+  section.append(h("ul", { class: "hint-list" },
+    h("li", { text: "运行状态：Claude 对话来自它的接收端定时报到；Codex 对话只在有任务要发给它时才检查，平时多显示“状态未知”。“状态未知”不等于已暂停，也不等于不支持。" }),
+    h("li", { text: "自动唤醒：给没在运行的对话发任务时，Hub 会自动打开它，可能切换你正在用的窗口。唤醒失败后不会反复尝试，请手动打开那个对话。" }),
+    h("li", { text: "通道：“版本核对通过”只说明当前版本和能力对得上，不代表对方在线，也不代表已经实测。" }),
+    h("li", { text: "权限是对方日志里最后一次记录的模式，只作展示：发不发消息不看权限，对方执行命令时按它自己的权限。" })));
+  return section;
+}
+
+function sessionFilters() {
+  const form = messagingFilters();
+  const reload = () => {
+    ui.messagingSessionPages = 1;
+    loadMessaging();
+  };
+  const select = (key, label, options) => {
+    const node = h("select", { "aria-label": label },
+      options.map(([value, text]) => h("option", { value, selected: form[key] === value, text })));
+    node.addEventListener("change", () => {
+      form[key] = node.value;
+      reload();
+    });
+    return node;
+  };
+  const input = h("input", { type: "search", maxlength: 200, placeholder: "名称包含…", "aria-label": "按名称筛选" });
+  input.value = form.query;
+  input.addEventListener("input", () => {
+    form.query = input.value;
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    input.blur();
+    reload();
+  });
+  const projects = [...ui.messagingProjects];
+  return h("div", { class: "filters" },
+    select("endpoint", "按端筛选", [["", "全部端"], ["codex", "Codex"], ["claude", "Claude"]]),
+    select("runtime_status", "按运行状态筛选", [["", "全部状态"], ...Object.entries(RUNTIME_STATUS).map(([value, [text]]) => [value, text])]),
+    projects.length > 1 ? select("project_key", "按项目筛选", [["", "全部项目"], ...projects]) : null,
+    input,
+    button("筛选", { size: "small", iconName: "search", onClick: reload }));
+}
+
+function sessionTable(view, items) {
+  const names = new Map();
+  for (const session of items) {
+    const key = `${session.endpoint}\n${session.title || ""}`;
+    names.set(key, (names.get(key) || 0) + 1);
+  }
+  return h("div", { class: "table-wrap" }, h("table", null,
+    h("thead", null, h("tr", null, ["对话", "项目", "ID", "运行", "自动唤醒", "通道", "权限（最后记录）", "任务"].map((text) => h("th", { text })))),
+    h("tbody", null, items.map((session) => h("tr", { id: `session-${session.session_id}` },
+      h("td", { class: "wrap" }, h("div", { class: "row-title" }, endpointChip(session.endpoint), h("strong", { text: session.title || "（未命名）" }),
+        names.get(`${session.endpoint}\n${session.title || ""}`) > 1 ? badge("同名", "warn") : null)),
+      h("td", { class: "wrap" }, h("span", { class: "path", text: session.project.directory })),
+      h("td", { class: "nowrap" }, sessionTag(session.session_id)),
+      h("td", { class: "nowrap" }, badge(...(RUNTIME_STATUS[session.runtime_status] || RUNTIME_STATUS.unknown))),
+      h("td", null, wakeCell(session)),
+      h("td", null, routeCell(session)),
+      h("td", { class: "nowrap" }, permissionText(session.permission_observation)),
+      h("td", { class: "nowrap" }, taskCounts(view, session)))))));
+}
+
+function wakeCell(session) {
+  const wake = session.wake || {};
+  if (wake.capability !== "verified") return h("span", { class: "muted", text: "不能自动唤醒" });
+  if (wake.state === "waking") {
+    return [badge("正在唤醒", "info"), wake.started_at ? h("div", { class: "hint", text: `开始于 ${ago(wake.started_at)}` }) : null];
+  }
+  if (wake.state === "wake_failed") return [badge("上次唤醒失败", "danger"), h("div", { class: "hint", text: "请手动打开这个对话" })];
+  if (wake.state && wake.state !== "idle" && wake.state !== "available") return h("span", { class: "muted", text: reasonText(wake.state) });
+  return "可以自动唤醒";
+}
+
+function routeCell(session) {
+  const route = session.native_route || {};
+  if (route.qualification !== "verified") return [badge("未核验", "plain"), h("div", { class: "hint", text: "核验前不发送" })];
+  const modes = session.delivery_modes || {};
+  const ways = [modes.queue ? "排队" : null, modes.insert ? "插入" : null].filter(Boolean).join("、");
+  return [badge("版本核对通过", "plain"), h("div", { class: "hint", text: ways ? `可${ways}` : "不能发送" })];
+}
+
+/* Disjoint counts from the task list itself; the directory summary is only a fallback. */
+function taskCounts(view, session) {
+  if (view.tasks.error) {
+    const summary = session.queue_summary || {};
+    return `未发出 ${summary.waiting || 0} · 等回复 ${summary.awaiting_reply || 0} · 受阻 ${summary.blocked || 0}`;
+  }
+  const own = view.taskList.filter((task) => task.receiver.session_id === session.session_id && !TASK_ENDED.has(task.state));
+  if (!own.length) return h("span", { class: "muted", text: "—" });
+  const count = (states) => own.filter((task) => states.has(task.state)).length;
+  const parts = [[count(TASK_UNSENT), "未发出"], [count(TASK_SENT), "等回复"], [count(new Set(["unknown"])), "结果不明"]]
+    .filter(([value]) => value).map(([value, text]) => `${text} ${value}`);
+  return h("div", { class: "lines" }, parts.join(" · "), jumpLink(`queue-${session.session_id}`, "查看队列"));
 }
 
 function parseRoute() {

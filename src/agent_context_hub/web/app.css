@@ -376,6 +376,18 @@ details.fold[open] > summary { border-bottom: 1px solid var(--border); }
 mark { padding: 0 2px; border-radius: 3px; background: var(--warn-bg); color: var(--warn); font-weight: 650; }
 .load-more { justify-self: start; }
 
+/* Messaging */
+.filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.filters select, .filters input[type="search"] { min-height: 32px; padding: 5px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
+.filters input[type="search"] { flex: 1 1 220px; min-width: 0; }
+.lines { display: grid; gap: 3px; margin: 0; padding: 0; list-style: none; }
+.hint-list { display: grid; gap: 4px; margin: 0; padding-left: 18px; color: var(--muted); font-size: 12.5px; }
+.reply-body { display: grid; gap: 8px; }
+.link { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.link:hover { color: var(--accent-strong); }
+.row.flash { animation: flash 1.6s ease-out; }
+td.nowrap { white-space: nowrap; }
+
 /* Toasts and dialog */
 .toasts { position: fixed; right: 16px; bottom: 16px; z-index: 70; display: grid; gap: 8px; width: min(420px, calc(100vw - 32px)); }
 .toast { display: flex; gap: 10px; align-items: flex-start; padding: 11px 12px 11px 14px; border-radius: 10px; background: var(--text); color: var(--bg); box-shadow: 0 8px 28px rgb(0 0 0 / 18%); font-size: 13.5px; }
