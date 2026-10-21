@@ -41,10 +41,13 @@ Use the project's agent_context_hub_b MCP server. Installing B for a project all
 and future conversations to exchange tasks, forward work and receive result notifications.
 There is no enrollment or pair binding. list_message_peers finds names; dispatch_task requires
 the exact session_id. Never guess between duplicate names. Use one stable request_key per task.
-Queue is the default; insert explicitly shares the receiver's current round and its final reply.
+Queue is the default; insert shares a busy receiver's current round and its final reply.
+If the receiver is idle, insert sends directly in the SAME conversation, with actual mode queue.
 An available reply is not proof that every request was answered. Keep the whole shared reply,
 shared_with and coverage fields together; do not split it into independent successful receipts.
 On pending/unknown, follow the SAME request_id with await_reply or read_reply; never resend.
+Only explicit not_sent proves no delivery and allows another submission with a new request_key.
+This is a new request, not an automatic retry; the original receipt and used quota remain.
 Waits are at most 40 seconds. Follow continuation cursors before claiming a complete read.
 Forwarded tasks inherit the original human chain, which initially allows 12 new dispatches.
 Only the user's panel action can continue a paused chain; do not invent a fresh origin or key.

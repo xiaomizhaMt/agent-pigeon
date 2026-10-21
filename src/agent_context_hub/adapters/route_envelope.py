@@ -112,9 +112,12 @@ class MessageRouteCodec:
             },
         )
         if value.target_session_id.startswith("codex:"):
-            check_submission_size(
-                value.target_session_id.partition(":")[2], result, value.delivery_mode
-            )
+            target = value.target_session_id.partition(":")[2]
+            check_submission_size(target, result, value.delivery_mode)
+            if value.delivery_mode == "insert":
+                # The idle-target path uses the larger start-turn request. Validate
+                # it before reserving quota, not after the once-only permit is issued.
+                check_submission_size(target, result, "queue")
         return result
 
     def notification(

@@ -461,16 +461,16 @@ def claude_caller(
                     raise RouteError("origin_chain_unverified")
                 peers.append(peer)
             elif (
-                origin
-                or current.get("isMeta") is True
-                or any(
-                    current.get(k) not in (None, "human", "user")
-                    for k in ("promptSource", "turnOrigin")
-                )
+                origin.get("kind") == "human"
+                and current.get("isMeta") in (None, False)
+                and current.get("promptSource") in (None, "sdk", "human", "user")
+                and current.get("turnOrigin") in (None, "human", "user")
             ):
-                raise RouteError("origin_chain_unverified")
-            else:
                 kind = "human"
+            else:
+                # Missing origin is also used for compaction, command echoes and
+                # interruption records. Never turn those into a fresh 12-task chain.
+                raise RouteError("origin_chain_unverified")
             break
         current = index.get(str(current.get("parentUuid")), {})
     if not root_id:

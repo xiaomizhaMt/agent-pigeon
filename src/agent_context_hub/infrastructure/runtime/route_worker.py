@@ -64,6 +64,8 @@ def claude_send(
     ):
         raise RouteError("receiver_identity_unverified")
     mode = value.mode if isinstance(value, RouteTask) else "queue"
+    if mode == "insert" and data.get("status") == "idle":
+        mode = "queue"
     required_status = "idle" if mode == "queue" else "busy"
     if data.get("status") != required_status:
         raise RouteError("receiver_state_changed")
@@ -207,6 +209,8 @@ def execute(packet: dict[str, object], secrets: dict[str, str]) -> dict[str, obj
             return {"state": status, "reason": None}
         assert value is not None
         mode = value.mode if isinstance(value, RouteTask) else "queue"
+        if mode == "insert" and status == "running_idle":
+            mode = "queue"
         if status != ("running_idle" if mode == "queue" else "running_busy"):
             raise RouteError("receiver_state_changed")
         records(session, value.anchor)

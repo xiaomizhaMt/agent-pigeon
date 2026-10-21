@@ -323,7 +323,7 @@ class SessionMessaging:
         capability = await self.transport.capability(session)
         if capability.qualification != "verified":
             return False, capability.reason or "native_route_unverified"
-        if not (capability.queue if mode == "queue" else capability.insert):
+        if not (capability.queue if mode == "queue" else capability.insert or capability.queue):
             return False, "delivery_mode_unavailable"
         state = await self.transport.status(session)
         if state in ("not_running", "paused"):
@@ -343,10 +343,12 @@ class SessionMessaging:
             return False, "runtime_status_unknown"
         if state == "running_busy" and mode == "queue":
             return False, "receiver_busy_queued"
-        if mode == "insert" and state != "running_busy":
-            return False, "insert_requires_active_round"
         if state not in ("running_idle", "running_busy"):
             return False, "runtime_status_unknown"
+        # An idle target receives the message immediately in the same conversation.
+        # The worker checks this again before writing; the observer records actual mode.
+        if not (capability.queue if state == "running_idle" else capability.insert):
+            return False, "delivery_mode_unavailable"
         await self.ledger.wake_state(session, "available")
         return True, None
 
