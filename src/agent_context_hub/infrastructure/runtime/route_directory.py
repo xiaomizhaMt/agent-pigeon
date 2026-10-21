@@ -20,6 +20,7 @@ from agent_context_hub.infrastructure.client_inventory import LocalInventory
 from agent_context_hub.infrastructure.client_projects import LocalClientProjects, metadata_scope
 from agent_context_hub.infrastructure.native_clients import LocalCurrentClients
 from agent_context_hub.infrastructure.runtime.claude_peer import last_permission
+from agent_context_hub.infrastructure.runtime.native_paths import transcript_locator
 from agent_context_hub.infrastructure.runtime.route_sources import records
 
 
@@ -108,7 +109,7 @@ class InstalledRouteDirectory:
         # worktree can legitimately have a different cwd from its saved project root.
         if row is None or not isinstance(row[0], str) or windows_directory(row[0]) is None:
             raise RouteError("session_identity_unverified")
-        path = Path(row[1])
+        path = Path(transcript_locator(row[1]))
         allowed = (database.parent / "sessions", database.parent / "archived_sessions")
         if not path.is_absolute() or not any(
             path.resolve().is_relative_to(p.resolve()) for p in allowed
