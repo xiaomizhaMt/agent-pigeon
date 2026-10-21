@@ -11,6 +11,10 @@ from agent_context_hub.infrastructure.runtime.paths import StoreLayout
 
 
 def main() -> int:
+    if len(sys.argv) == 2 and sys.argv[1] == "message-route-worker":
+        from agent_context_hub.infrastructure.runtime.route_worker import main as route_worker
+
+        return route_worker()
     if "native-hook" in sys.argv[1:] and not any(
         option in sys.argv[1:] for option in ("--help", "-h", "--version")
     ):
@@ -36,7 +40,7 @@ def _main() -> int:
     mcp.add_argument(
         "--messaging-endpoint",
         choices=("codex", "claude"),
-        help="显式启用 B 工具；真实派发仍须单独的已审阅验收范围和面板绑定",
+        help="加载 B 工具；项目安装即允许互发，原生路线须通过版本和能力核验",
     )
     commands.add_parser("inventory", help="显式读取两端本机会话元数据清单；不选择归档")
     commands.add_parser("drafts", help="离线列出被拦草稿；不输出正文")

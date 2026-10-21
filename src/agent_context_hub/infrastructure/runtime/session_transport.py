@@ -1,0 +1,238 @@
+"""Native transport composition. Qualification defaults off; installation grants no bypass."""
+
+import asyncio
+import time
+from dataclasses import asdict, replace
+from pathlib import Path
+from typing import cast
+
+from agent_context_hub.adapters.message_rounds import claude_input, codex_input, observe_rounds
+from agent_context_hub.domain.message_routes import (
+    NativeRoute,
+    ReplyNotice,
+    RouteAttempt,
+    RouteError,
+    RouteObservation,
+    RouteSession,
+    RouteTask,
+)
+from agent_context_hub.infrastructure.storage.message_receivers import MessageReceivers
+from agent_context_hub.infrastructure.storage.objects import FileObjects
+
+from .codex_host import verify_profile
+from .route_child import run_route_child
+from .route_profiles import RouteProfiles
+from .route_sources import anchor, evidence_window, records
+from .windows_process import file_version
+
+
+class NativeSessionTransport:
+    def __init__(
+        self,
+        receivers: MessageReceivers,
+        profiles: RouteProfiles,
+        objects: FileObjects | None = None,
+    ) -> None:
+        self.receivers, self.profiles = receivers, profiles
+        self.objects = objects
+        self._statuses: dict[str, tuple[str, float]] = {}
+        self._profile_signature: tuple[int, int, int] | None = None
+
+    def is_pull(self, session: RouteSession) -> bool:
+        return session.endpoint == "claude"
+
+    def _instance(self) -> dict[str, object]:
+        return {
+            "service_runtime": str(self.receivers.state.layout.child("runtime.json")),
+            "service_instance_id": self.receivers.instance_id,
+        }
+
+    async def capability(self, session: RouteSession) -> NativeRoute:
+        route = "codex_desktop_host_ipc" if session.endpoint == "codex" else "claude_own_receiver"
+        try:
+            if session.endpoint == "codex":
+                if not self.profiles.codex_qualified or not self.profiles.codex_desktop_path:
+                    raise RouteError("native_route_unverified")
+                exe = Path(self.profiles.codex_desktop_path)
+                a, b = exe.stat(), (exe.parent / "resources/app.asar").stat()
+                signature = a.st_mtime_ns, b.st_mtime_ns, b.st_size
+                if self._profile_signature != signature:
+                    await asyncio.to_thread(verify_profile, self.profiles)
+                    self._profile_signature = signature
+            else:
+                if (
+                    not self.profiles.claude_qualified
+                    or not self.profiles.claude_versions
+                    or not self.profiles.claude_cli_path
+                    or not self.profiles.claude_desktop_path
+                ):
+                    raise RouteError("native_route_unverified")
+                desktop = await asyncio.to_thread(file_version, self.profiles.claude_desktop_path)
+                cli = await asyncio.to_thread(file_version, self.profiles.claude_cli_path)
+                if not any((a, b) == (cli, desktop) for _, a, b in self.profiles.claude_versions):
+                    raise RouteError("native_route_unverified")
+                current = await self.receivers.get(session.session_id, time.time())
+                if current and current.versions not in self.profiles.claude_versions:
+                    raise RouteError("native_route_unverified")
+            return NativeRoute(route, "verified", None, True, True, True)
+        except Exception:
+            return NativeRoute(route)
+
+    async def status(self, session: RouteSession) -> str:
+        if session.endpoint == "claude":
+            lease = await self.receivers.get(session.session_id, time.time())
+            return lease.runtime_status if lease else "not_running"
+        result = await run_route_child(
+            {
+                **self._instance(),
+                "action": "status",
+                "session": asdict(session),
+                "profile": asdict(self.profiles),
+            }
+        )
+        state = result.get("state")
+        observed = state if state in ("running_idle", "running_busy", "not_running") else "unknown"
+        self._statuses[session.session_id] = (observed, time.monotonic())
+        return observed
+
+    async def known_status(self, session: RouteSession) -> str:
+        """Directory reads use cached observations, never one native call per listed chat."""
+        if session.endpoint == "claude":
+            lease = await self.receivers.get(session.session_id, time.time())
+            return lease.runtime_status if lease else "unknown"
+        value = self._statuses.get(session.session_id)
+        return value[0] if value and time.monotonic() - value[1] <= 20 else "unknown"
+
+    async def wake(self, session: RouteSession) -> str:
+        result = await run_route_child(
+            {
+                **self._instance(),
+                "action": "wake",
+                "session": asdict(session),
+                "profile": asdict(self.profiles),
+            }
+        )
+        return "waking" if result.get("state") == "waking" else "wake_failed"
+
+    async def capture(self, session: RouteSession) -> dict[str, object]:
+        return await asyncio.to_thread(anchor, session)
+
+    async def send(self, task: RouteTask) -> RouteAttempt:
+        if task.receiver.endpoint != "codex":
+            return RouteAttempt("not_sent", "receiver_owned_transport_required")
+        result = await run_route_child(
+            {
+                **self._instance(),
+                "action": "send",
+                "session": asdict(task.receiver),
+                "profile": asdict(self.profiles),
+                "item": asdict(task),
+                "notification": False,
+            }
+        )
+        state, reason = result.get("state"), result.get("reason")
+        if state not in ("not_sent", "write_unconfirmed", "unknown"):
+            return RouteAttempt("unknown", "native_result_unrecognized")
+        return RouteAttempt(state, reason if isinstance(reason, str) else None)
+
+    async def notify(self, notice: ReplyNotice) -> RouteAttempt:
+        if notice.recipient.endpoint != "codex":
+            return RouteAttempt("not_sent", "receiver_owned_transport_required")
+        result = await run_route_child(
+            {
+                **self._instance(),
+                "action": "send",
+                "session": asdict(notice.recipient),
+                "profile": asdict(self.profiles),
+                "item": asdict(notice),
+                "notification": True,
+            }
+        )
+        state, reason = result.get("state"), result.get("reason")
+        if state not in ("not_sent", "write_unconfirmed", "unknown"):
+            return RouteAttempt("unknown", "native_result_unrecognized")
+        return RouteAttempt(state, reason if isinstance(reason, str) else None)
+
+    async def observe(self, tasks: tuple[RouteTask, ...]) -> tuple[RouteObservation, ...]:
+        by_receiver: dict[str, list[RouteTask]] = {}
+        for task in tasks:
+            by_receiver.setdefault(task.receiver.session_id, []).append(task)
+        results = []
+        for group in by_receiver.values():
+            try:
+                if (await self.capability(group[0].receiver)).qualification != "verified":
+                    raise RouteError("native_route_unverified")
+                earliest = min(group, key=lambda t: cast(int, t.anchor.get("size", 0)))
+                data = await asyncio.to_thread(records, earliest.receiver, earliest.anchor)
+                observed = observe_rounds(tuple(group), data, time.time())
+                newly_proven = any(
+                    item.final is not None
+                    or (
+                        item.native_input is not None
+                        and next(t for t in group if t.request_id == item.request_id).native_input
+                        is None
+                    )
+                    for item in observed
+                )
+                window: dict[str, object] | None = None
+                if newly_proven:
+                    if self.objects is None:
+                        raise RouteError("native_evidence_unavailable")
+                    raw = await asyncio.to_thread(evidence_window, earliest.receiver, data)
+                    stored = await self.objects.put(raw)
+                    window = {
+                        "window_object": asdict(stored),
+                        "start": data[0][1]["start"],
+                        "end": data[-1][1]["end"],
+                        "session_id": earliest.receiver.session_id,
+                        "native_generation": earliest.receiver.generation,
+                    }
+                for item in observed:
+                    original = next(t for t in group if t.request_id == item.request_id)
+                    if (
+                        item.state == "delivering"
+                        and original.permit_at is not None
+                        and time.time() > original.permit_at + 5
+                    ):
+                        item = replace(item, state="unknown", reason="receiver_result_missing")
+                    if window is not None and item.native_input is not None:
+                        item = replace(item, evidence=(window,))
+                        if item.final is not None:
+                            item = replace(
+                                item,
+                                final=replace(
+                                    item.final,
+                                    source_evidence=item.final.source_evidence + (window,),
+                                ),
+                            )
+                    results.append(item)
+            except (OSError, ValueError, RouteError) as error:
+                reason = (
+                    error.code if isinstance(error, RouteError) else "native_evidence_unavailable"
+                )
+                results.extend(RouteObservation(t.request_id, "unknown", reason) for t in group)
+        return tuple(results)
+
+    async def notice_delivered(self, notice: ReplyNotice) -> bool:
+        # Delivery is the native input, not a model acknowledgement that might loop.
+        if (await self.capability(notice.recipient)).qualification != "verified":
+            return False
+        data = await asyncio.to_thread(records, notice.recipient, notice.anchor)
+        placeholder = RouteTask(
+            notice.notification_id,
+            notice.notification_id,
+            "",
+            notice.recipient,
+            notice.recipient,
+            "",
+            None,
+            (),
+            "queue",
+            notice.envelope,
+            0,
+            anchor=notice.anchor,
+        )
+        match = (claude_input if notice.recipient.endpoint == "claude" else codex_input)(
+            placeholder, data
+        )
+        return match is not None

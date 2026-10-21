@@ -1,0 +1,595 @@
+"""Bidirectional B orchestration, independent of any active Codex relay turn."""
+
+import asyncio
+from contextlib import suppress
+from dataclasses import replace
+
+from agent_context_hub.domain.message_routes import (
+    CallerOrigin,
+    ChainOrigin,
+    ReplyGroup,
+    ReplyNotice,
+    RouteError,
+    RouteInput,
+    RouteSession,
+    RouteTask,
+)
+
+from .message_route_ports import RouteCodec, RouteDirectory, RouteLedger, RouteTransport
+from .ports import Clock, Identifiers
+
+TERMINAL = frozenset({"reply_received", "cancelled", "abandoned", "not_sent"})
+OBSERVABLE = frozenset({"delivering", "delivered", "awaiting_reply", "unknown"})
+
+
+def predecessor(tasks: tuple[RouteTask, ...], task: RouteTask) -> RouteTask | None:
+    earlier = [
+        t
+        for t in tasks
+        if t.sequence < task.sequence
+        and t.receiver.session_id == task.receiver.session_id
+        and t.state not in TERMINAL
+    ]
+    # Unknown inserts also block later writes. A queue must wait for an earlier
+    # issued insert's whole native round, even when no Hub queue task owns that round.
+    return next((t for t in earlier if t.state == "unknown"), None) or next(
+        (
+            t
+            for t in earlier
+            if task.mode == "queue" and (t.mode == "queue" or t.permit_id is not None)
+        ),
+        None,
+    )
+
+
+class SessionMessaging:
+    def __init__(
+        self,
+        directory: RouteDirectory,
+        ledger: RouteLedger,
+        codec: RouteCodec,
+        transport: RouteTransport,
+        clock: Clock,
+        ids: Identifiers,
+        *,
+        poll_seconds: float = 2,
+    ) -> None:
+        self.directory, self.ledger, self.codec = directory, ledger, codec
+        self.transport, self.clock, self.ids = transport, clock, ids
+        self.poll_seconds = poll_seconds
+        self._scan: asyncio.Task[None] | None = None
+        self._lock = asyncio.Lock()
+        self._waiters: set[str] = set()
+        self.last_error: str | None = None
+
+    async def current(self, session: RouteSession) -> RouteSession:
+        now = await self.directory.identify(session.session_id)
+        if (now.generation, now.project_key) != (session.generation, session.project_key):
+            raise RouteError("runtime_generation_changed")
+        return now
+
+    async def dispatch(self, caller: CallerOrigin, value: RouteInput) -> dict[str, object]:
+        await self.current(caller.session)
+        fingerprint = self.codec.fingerprint(value)
+        old = await self.ledger.find(caller.session.session_id, value.request_key, fingerprint)
+        if old is not None:
+            return await self.task_view(old)
+        receiver = await self.directory.identify(value.target_session_id)
+        if receiver.session_id == caller.session.session_id:
+            raise RouteError("self_target")
+        if receiver.project_key != caller.session.project_key:
+            raise RouteError("outside_installed_project")
+        chain: ChainOrigin | None
+        candidates: tuple[str, ...] = ()
+        try:
+            chain = await self.ledger.chain_origin(caller, self.codec.human_chain(caller))
+        except RouteError as error:
+            if error.code != "origin_chain_ambiguous":
+                raise
+            chain, candidates = None, error.candidates
+        rid = str(self.ids.new())
+        envelope = self.codec.envelope(rid, caller, value, chain or ChainOrigin("", "", ""))
+        task = RouteTask(
+            rid,
+            value.request_key,
+            fingerprint,
+            caller.session,
+            receiver,
+            caller.turn_id,
+            chain.chain_id if chain else None,
+            chain.parents if chain else (),
+            value.delivery_mode,
+            envelope,
+            self.clock.now(),
+            origin_candidates=candidates,
+        )
+        return await self.task_view(await self.ledger.admit(task, chain))
+
+    async def owned(self, caller: CallerOrigin, request_id: str) -> RouteTask:
+        await self.current(caller.session)
+        task = await self.ledger.get(request_id)
+        if caller.session.session_id not in (task.sender.session_id, task.receiver.session_id):
+            raise RouteError("receipt_not_owned")
+        return task
+
+    async def task_view(self, task: RouteTask) -> dict[str, object]:
+        view = task.public()
+        all_tasks = await self.ledger.tasks()
+        waiting = [
+            t
+            for t in all_tasks
+            if t.receiver.session_id == task.receiver.session_id
+            and t.mode == "queue"
+            and t.state not in TERMINAL
+            and t.permit_id is None
+        ]
+        view["queue_position"] = (
+            next((i + 1 for i, t in enumerate(waiting) if t.request_id == task.request_id), None)
+            if task.mode == "queue"
+            else None
+        )
+        previous = next(
+            (
+                t
+                for t in all_tasks
+                if t.receiver.session_id == task.receiver.session_id
+                and t.sequence < task.sequence
+                and t.state == "unknown"
+            ),
+            None,
+        )
+        view["ordering_barrier"] = previous.request_id if previous else None
+        view["origin_candidates"] = [
+            {"request_id": t.request_id, "sender": t.sender.public(), "chain_id": t.chain_id}
+            for t in all_tasks
+            if t.request_id in task.origin_candidates
+        ]
+        view.update(reply_state="pending" if task.permit_id else "none", shared_with=[])
+        if task.reply_group_id is not None:
+            group = await self.ledger.reply(task.reply_group_id)
+            view.update(
+                reply_state="available_shared" if group.shared else "available_single",
+                shared_with=list(group.members),
+                native_input_count=group.native_input_count,
+                other_native_input_count=max(0, group.native_input_count - len(group.members)),
+            )
+        notice = next(
+            (
+                n
+                for n in await self.ledger.notices()
+                if n.reply_group_id == task.reply_group_id
+                and n.recipient.session_id == task.sender.session_id
+            ),
+            None,
+        )
+        view.update(
+            notification_id=notice.notification_id if notice else None,
+            reply_notice_state=notice.state if notice else "not_needed",
+        )
+        chain = next(
+            (c for c in await self.ledger.chains() if c["chain_id"] == task.chain_id), None
+        )
+        view["budget"] = chain
+        return view
+
+    async def read_reply(
+        self,
+        caller: CallerOrigin,
+        request_id: str,
+        cursor: str | None = None,
+        limit: int = 16384,
+    ) -> dict[str, object]:
+        task = await self.owned(caller, request_id)
+        if task.reply_group_id is None:
+            raise RouteError("reply_pending")
+        group = await self.ledger.reply(task.reply_group_id)
+        result = self.codec.reply_page(group, request_id, cursor, limit)
+        # An explicit read consumes this notification intent, not a new task budget.
+        for notice in await self.ledger.notices():
+            if (
+                notice.reply_group_id == group.reply_group_id
+                and notice.recipient.session_id == caller.session.session_id
+                and notice.permit_id is None
+                and notice.state in ("pending", "blocked")
+            ):
+                with suppress(RouteError):
+                    await self.ledger.notice_update(
+                        replace(notice, state="suppressed", reason="reply_read_requested")
+                    )
+        return result
+
+    async def wait(
+        self,
+        caller: CallerOrigin,
+        request_id: str,
+        seconds: int = 40,
+    ) -> dict[str, object]:
+        if type(seconds) is not int or not 0 <= seconds <= 40:
+            raise RouteError("invalid_input")
+        task = await self.owned(caller, request_id)
+        deadline = asyncio.get_running_loop().time() + seconds
+        self._waiters.add(request_id)
+        try:
+            while True:
+                task = await self.owned(caller, request_id)
+                if task.reply_group_id:
+                    return {
+                        "task": await self.task_view(task),
+                        "reply_page": await self.read_reply(caller, request_id),
+                        "wait_reason": None,
+                    }
+                reason = task.reason
+                if task.state in ("queued", "waking", "budget_paused", "blocked"):
+                    # Waiting here can prevent the very round which releases the receiver.
+                    return {
+                        "task": await self.task_view(task),
+                        "reply_page": None,
+                        "wait_reason": reason or "queue_or_dependency_wait",
+                    }
+                if task.state in TERMINAL or task.state == "unknown":
+                    return {
+                        "task": await self.task_view(task),
+                        "reply_page": None,
+                        "wait_reason": reason or task.state,
+                    }
+                left = deadline - asyncio.get_running_loop().time()
+                if left <= 0:
+                    return {
+                        "task": await self.task_view(task),
+                        "reply_page": None,
+                        "wait_reason": "wait_timeout_task_retained",
+                    }
+                await asyncio.sleep(min(0.1, left))
+        finally:
+            self._waiters.discard(request_id)
+
+    async def _publish(self, group: ReplyGroup) -> None:
+        members = tuple([await self.ledger.get(rid) for rid in group.members])
+        senders = {
+            task.sender.session_id: task.sender for task in members if task.state != "abandoned"
+        }
+        notices = []
+        for sid, recipient in senders.items():
+            owned = tuple(
+                task
+                for task in members
+                if task.sender.session_id == sid and task.state != "abandoned"
+            )
+            nid = str(self.ids.new())
+            notices.append(
+                ReplyNotice(
+                    nid,
+                    group.reply_group_id,
+                    recipient,
+                    tuple(task.request_id for task in owned),
+                    tuple(sorted({task.chain_id for task in owned if task.chain_id is not None})),
+                    self.codec.notification(nid, group, recipient, owned),
+                )
+            )
+        await self.ledger.publish(group, tuple(notices))
+
+    async def _observe(self, tasks: tuple[RouteTask, ...]) -> None:
+        pending = tuple(t for t in tasks if t.state in OBSERVABLE and t.permit_id is not None)
+        if not pending:
+            return
+        results = await self.transport.observe(pending)
+        groups: dict[str, ReplyGroup] = {}
+        for result in results:
+            task = await self.ledger.get(result.request_id)
+            if task.state in TERMINAL:
+                continue
+            if result.final is not None:
+                groups[result.final.reply_group_id] = result.final
+                await self.ledger.update(
+                    replace(
+                        task,
+                        reason=result.reason,
+                        native_round=result.native_round or result.final.native_round,
+                        native_input=result.native_input,
+                        actual_mode=result.actual_mode,
+                        source_evidence=task.source_evidence + result.evidence,
+                    )
+                )
+            elif (
+                task.state,
+                task.reason,
+                task.native_round,
+                task.native_input,
+                task.actual_mode,
+            ) != (
+                result.state,
+                result.reason,
+                result.native_round,
+                result.native_input,
+                result.actual_mode,
+            ):
+                await self.ledger.update(
+                    replace(
+                        task,
+                        state=result.state,
+                        reason=result.reason,
+                        native_round=result.native_round,
+                        native_input=result.native_input,
+                        actual_mode=result.actual_mode,
+                        source_evidence=task.source_evidence + result.evidence,
+                    )
+                )
+
+        for group in groups.values():
+            await self._publish(group)
+
+    async def _ready(self, session: RouteSession, *, mode: str) -> tuple[bool, str | None]:
+        session = await self.current(session)
+        capability = await self.transport.capability(session)
+        if capability.qualification != "verified":
+            return False, capability.reason or "native_route_unverified"
+        if not (capability.queue if mode == "queue" else capability.insert):
+            return False, "delivery_mode_unavailable"
+        state = await self.transport.status(session)
+        if state in ("not_running", "paused"):
+            if not capability.wake:
+                return False, "wake_unavailable"
+            fresh, started, wake_state = await self.ledger.reserve_wake(session, self.clock.now())
+            if fresh:
+                outcome = await self.transport.wake(session)
+                if outcome != "waking":
+                    await self.ledger.wake_state(session, outcome)
+                    return False, outcome
+            elif wake_state != "waking" or self.clock.now() - started >= 45:
+                await self.ledger.wake_state(session, "wake_failed")
+                return False, "wake_failed"
+            return False, "waking"
+        if state == "unknown":
+            return False, "runtime_status_unknown"
+        if state == "running_busy" and mode == "queue":
+            return False, "receiver_busy_queued"
+        if mode == "insert" and state != "running_busy":
+            return False, "insert_requires_active_round"
+        if state not in ("running_idle", "running_busy"):
+            return False, "runtime_status_unknown"
+        await self.ledger.wake_state(session, "available")
+        return True, None
+
+    async def tick(self) -> None:
+        if self._lock.locked():
+            return
+        async with self._lock:
+            tasks = await self.ledger.tasks()
+            await self._observe(tasks)
+            tasks = await self.ledger.tasks()
+            transmitted: set[str] = set()
+            for task in tasks:
+                if (
+                    task.state not in ("queued", "blocked", "waking")
+                    or task.permit_id is not None
+                    or not task.budget_reserved
+                    or task.receiver.session_id in transmitted
+                ):
+                    continue
+                previous = predecessor(tasks, task)
+                if previous:
+                    barrier = "ordering_barrier" if previous.state == "unknown" else "fifo_wait"
+                    if task.reason != barrier:
+                        await self.ledger.update(replace(task, state="blocked", reason=barrier))
+                    continue
+                try:
+                    await self.current(task.sender)
+                    ready, reason = await self._ready(task.receiver, mode=task.mode)
+                    if not ready:
+                        if task.reason != reason:
+                            await self.ledger.update(
+                                replace(
+                                    task,
+                                    state="waking" if reason == "waking" else "blocked",
+                                    reason=reason,
+                                )
+                            )
+                        continue
+                    if self.transport.is_pull(task.receiver):
+                        continue
+                    anchor = await self.transport.capture(task.receiver)
+                    permit = await self.ledger.permit(
+                        task, str(self.ids.new()), self.clock.now(), anchor
+                    )
+                    transmitted.add(task.receiver.session_id)
+                    try:
+                        result = await self.transport.send(permit)
+                        state = (
+                            "awaiting_reply"
+                            if result.state == "write_unconfirmed"
+                            else result.state
+                        )
+                        await self.ledger.update(replace(permit, state=state, reason=result.reason))
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        await self.ledger.update(
+                            replace(permit, state="unknown", reason="native_attempt_unknown")
+                        )
+                except RouteError as error:
+                    if error.code == "revision_conflict":
+                        continue
+                    latest = await self.ledger.get(task.request_id)
+                    if latest.permit_id is None and latest.reason != error.code:
+                        await self.ledger.update(
+                            replace(latest, state="blocked", reason=error.code)
+                        )
+            await self._notices()
+
+    async def _notices(self) -> None:
+        for notice in await self.ledger.notices():
+            if notice.state == "issued" and notice.permit_id is not None:
+                try:
+                    delivered = await self.transport.notice_delivered(notice)
+                except RouteError as error:
+                    await self.ledger.notice_update(
+                        replace(notice, state="unknown", reason=error.code)
+                    )
+                    continue
+                if delivered:
+                    await self.ledger.notice_update(replace(notice, state="delivered", reason=None))
+                elif notice.permit_at is not None and self.clock.now() - notice.permit_at > 40:
+                    await self.ledger.notice_update(
+                        replace(notice, state="unknown", reason="notification_delivery_unconfirmed")
+                    )
+                continue
+            if notice.permit_id is not None or notice.state not in ("pending", "blocked"):
+                continue
+            if any(rid in self._waiters for rid in notice.request_ids):
+                continue
+            try:
+                ready, reason = await self._ready(notice.recipient, mode="queue")
+                if not ready:
+                    if notice.reason != reason:
+                        await self.ledger.notice_update(
+                            replace(notice, state="blocked", reason=reason)
+                        )
+                    continue
+                if self.transport.is_pull(notice.recipient):
+                    continue
+                anchor = await self.transport.capture(notice.recipient)
+                permit = await self.ledger.notice_permit(notice, str(self.ids.new()), anchor)
+                permit = await self.ledger.notice_update(
+                    replace(permit, permit_at=self.clock.now())
+                )
+                try:
+                    result = await self.transport.notify(permit)
+                    # A successful write is still not a receipt that the model read it.
+                    await self.ledger.notice_update(
+                        replace(
+                            permit,
+                            state="issued" if result.state == "write_unconfirmed" else result.state,
+                            reason=result.reason,
+                        )
+                    )
+                except Exception:
+                    await self.ledger.notice_update(
+                        replace(permit, state="unknown", reason="notification_attempt_unknown")
+                    )
+            except RouteError as error:
+                if error.code not in ("revision_conflict", "permit_unavailable"):
+                    with suppress(RouteError):
+                        await self.ledger.notice_update(
+                            replace(notice, state="blocked", reason=error.code)
+                        )
+
+    async def claim_receiver(
+        self,
+        receiver: RouteSession,
+        owner: str,
+    ) -> RouteTask | ReplyNotice | None:
+        """Issue a permit only when the verified receiver can spawn its own child now."""
+        async with self._lock:
+            await self.current(receiver)
+            tasks = await self.ledger.tasks()
+            for task in tasks:
+                if (
+                    task.receiver.session_id != receiver.session_id
+                    or task.permit_id is not None
+                    or not task.budget_reserved
+                    or task.state not in ("queued", "blocked", "waking")
+                ):
+                    continue
+                if predecessor(tasks, task):
+                    continue
+                await self.current(task.sender)
+                ready, _ = await self._ready(receiver, mode=task.mode)
+                if not ready:
+                    continue
+                permitted = await self.ledger.permit(
+                    task,
+                    str(self.ids.new()),
+                    self.clock.now(),
+                    await self.transport.capture(receiver),
+                )
+                return await self.ledger.update(replace(permitted, execution_owner=owner))
+            for notice in await self.ledger.notices():
+                if (
+                    notice.recipient.session_id != receiver.session_id
+                    or notice.permit_id is not None
+                    or notice.state not in ("pending", "blocked")
+                    or any(rid in self._waiters for rid in notice.request_ids)
+                ):
+                    continue
+                ready, _ = await self._ready(receiver, mode="queue")
+                if not ready:
+                    return None
+                permitted_notice = await self.ledger.notice_permit(
+                    notice, str(self.ids.new()), await self.transport.capture(receiver)
+                )
+                return await self.ledger.notice_update(
+                    replace(permitted_notice, permit_at=self.clock.now(), execution_owner=owner)
+                )
+        return None
+
+    async def receiver_result(
+        self,
+        receiver: RouteSession,
+        owner: str,
+        item_id: str,
+        permit_id: str,
+        state: str,
+        reason: str | None,
+        *,
+        notification: bool = False,
+    ) -> None:
+        if state not in ("not_sent", "write_unconfirmed", "unknown"):
+            raise RouteError("invalid_input")
+        if notification:
+            notice = next(
+                (n for n in await self.ledger.notices() if n.notification_id == item_id), None
+            )
+            if (
+                notice is None
+                or notice.recipient.session_id != receiver.session_id
+                or notice.execution_owner != owner
+                or notice.permit_id != permit_id
+            ):
+                raise RouteError("permit_unavailable")
+            if notice.state in ("issued", "unknown"):
+                await self.ledger.notice_update(
+                    replace(
+                        notice,
+                        state="issued" if state == "write_unconfirmed" else state,
+                        reason=reason,
+                    )
+                )
+        else:
+            task = await self.ledger.get(item_id)
+            if (
+                task.receiver.session_id != receiver.session_id
+                or task.execution_owner != owner
+                or task.permit_id != permit_id
+            ):
+                raise RouteError("permit_unavailable")
+            if task.state in ("delivering", "unknown") and task.reply_group_id is None:
+                await self.ledger.update(
+                    replace(
+                        task,
+                        state="awaiting_reply" if state == "write_unconfirmed" else state,
+                        reason=reason,
+                    )
+                )
+
+    async def start(self) -> None:
+        await self.ledger.recover()
+
+        async def run() -> None:
+            while True:
+                try:
+                    await self.tick()
+                    self.last_error = None
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self.last_error = "message_observer_unavailable"
+                await asyncio.sleep(self.poll_seconds)
+
+        self._scan = asyncio.create_task(run())
+
+    async def close(self) -> None:
+        if self._scan is not None:
+            self._scan.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._scan
+            self._scan = None

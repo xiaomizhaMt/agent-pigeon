@@ -1,0 +1,573 @@
+"""Pure native input/round correlation. A reply never proves business-task coverage."""
+
+import hashlib
+import json
+import xml.etree.ElementTree as ET
+from typing import cast
+
+from agent_context_hub.domain.message_routes import (
+    CallerOrigin,
+    OriginKind,
+    ReplyGroup,
+    RouteError,
+    RouteObservation,
+    RouteSession,
+    RouteTask,
+)
+
+from .route_envelope import PREFIX, SUFFIX, decode_peer, digest
+
+Record = tuple[dict[str, object], dict[str, object]]
+
+
+def obj(value: object) -> dict[str, object]:
+    return cast(dict[str, object], value) if isinstance(value, dict) else {}
+
+
+def items(value: object) -> list[object]:
+    return cast(list[object], value) if isinstance(value, list) else []
+
+
+def content_text(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    return "".join(
+        str(obj(b).get("text", ""))
+        for b in items(value)
+        if obj(b).get("type") in ("text", "input_text", "output_text")
+    )
+
+
+def contains_once(text: object, body: str) -> bool:
+    if not isinstance(text, str) or not body:
+        return False
+    start = text.find(body)
+    return start >= 0 and text.find(body, start + 1) < 0
+
+
+def claude_prompt(record: dict[str, object]) -> bool:
+    message = obj(record.get("message"))
+    return (
+        record.get("type") == "user"
+        and message.get("role") == "user"
+        and "toolUseResult" not in record
+        and "sourceToolAssistantUUID" not in record
+        and not any(obj(b).get("type") == "tool_result" for b in items(message.get("content")))
+    )
+
+
+def claude_input(task: RouteTask, rows: tuple[Record, ...]) -> tuple[str, str, str] | None:
+    matches: list[tuple[str, str, str]] = []
+    index = {str(r["uuid"]): r for r, _ in rows if isinstance(r.get("uuid"), str)}
+    for record, _ in rows:
+        if record.get("sessionId") != task.receiver.native_id or record.get("isSidechain") is True:
+            continue
+        message, origin = obj(record.get("message")), obj(record.get("origin"))
+        if (
+            claude_prompt(record)
+            and record.get("uuid") == task.envelope.message_id
+            and origin.get("kind") == "peer"
+            and origin.get("msg_id") == task.envelope.message_id
+        ):
+            valid = (
+                origin["body"] == task.envelope.body
+                if "body" in origin
+                else contains_once(message.get("content"), task.envelope.body)
+            )
+            if not valid:
+                raise RouteError("native_body_mismatch")
+            matches.append((task.envelope.message_id, task.envelope.message_id, "queue"))
+        attachment = obj(record.get("attachment"))
+        source = obj(attachment.get("origin"))
+        if (
+            record.get("type") != "attachment"
+            or attachment.get("type") != "queued_command"
+            or attachment.get("commandMode") != "prompt"
+            or source.get("kind") != "peer"
+        ):
+            continue
+        ids = [v for v in (attachment.get("source_uuid"), source.get("msg_id")) if v is not None]
+        if not ids or not all(v == task.envelope.message_id for v in ids):
+            continue
+        if ("body" in source and source["body"] != task.envelope.body) or not contains_once(
+            attachment.get("prompt"), task.envelope.body
+        ):
+            raise RouteError("native_body_mismatch")
+        parent = index.get(str(record.get("parentUuid")))
+        seen: set[str] = set()
+        while parent and str(parent.get("uuid")) not in seen:
+            seen.add(str(parent.get("uuid")))
+            if claude_prompt(parent):
+                matches.append((str(parent["uuid"]), str(record["uuid"]), "insert"))
+                break
+            parent = index.get(str(parent.get("parentUuid")))
+    if len(matches) > 1:
+        raise RouteError("native_input_ambiguous")
+    return matches[0] if matches else None
+
+
+def codex_input(task: RouteTask, rows: tuple[Record, ...]) -> tuple[str, str, str] | None:
+    found: dict[str, str] = {}
+    for record, _ in rows:
+        data = obj(record.get("payload"))
+        if record.get("type") != "response_item" or data.get("type") != "function_call_output":
+            continue
+        output = data.get("output")
+        if not contains_once(output, task.envelope.body):
+            continue
+        if data.get("namespace") == "agent_context_hub" and data.get("name") == "peer_message":
+            if output != task.envelope.body:
+                raise RouteError("native_body_mismatch")
+        elif data.get("namespace") == "codex_app" and data.get("name") == "send_message_to_thread":
+            # Existing native-delegation records remain readable. The new adapter uses
+            # its own namespace, never a fabricated Codex source identity.
+            if not isinstance(output, str) or len(output) > 65536 or "<!" in output:
+                raise RouteError("native_input_unqualified")
+            try:
+                parsed = ET.fromstring(output)
+            except ET.ParseError:
+                raise RouteError("native_input_unqualified") from None
+            expected = task.anchor.get("native_source_id")
+            if expected is None and task.sender.endpoint == "codex":
+                expected = task.sender.actor_id
+            if (
+                parsed.tag != "codex_delegation"
+                or parsed.findtext("input") != task.envelope.body
+                or not expected
+                or parsed.findtext("source_thread_id") != expected
+            ):
+                raise RouteError("native_origin_mismatch")
+        else:
+            raise RouteError("native_input_unqualified")
+        turn = obj(data.get("internal_chat_message_metadata_passthrough")).get("turn_id")
+        uid = data.get("id")
+        if not isinstance(uid, str) or not isinstance(turn, str):
+            raise RouteError("native_input_unqualified")
+        mirrors = []
+        for other, _ in rows:
+            payload = obj(other.get("payload"))
+            item = obj(payload.get("item"))
+            if (
+                other.get("type") == "event_msg"
+                and payload.get("type") == "item_completed"
+                and item.get("id") == uid
+            ):
+                if (
+                    payload.get("thread_id") != task.receiver.actor_id
+                    or payload.get("turn_id") != turn
+                    or item.get("output") != output
+                    or item.get("type") != "FunctionCallOutput"
+                    or item.get("namespace") != data.get("namespace")
+                    or item.get("name") != data.get("name")
+                ):
+                    raise RouteError("native_input_conflict")
+                mirrors.append(other)
+        started = any(
+            obj(r.get("payload")).get("type") == "task_started"
+            and obj(r.get("payload")).get("turn_id") == turn
+            for r, _ in rows
+        )
+        if mirrors and started:
+            if uid in found and found[uid] != turn:
+                raise RouteError("native_input_conflict")
+            found[uid] = turn
+    if len(found) > 1:
+        raise RouteError("native_input_ambiguous")
+    return (next(iter(found.values())), next(iter(found)), "queue") if found else None
+
+
+def claude_final(
+    rows: tuple[Record, ...], root: str
+) -> tuple[str, str, tuple[dict[str, object], ...]] | None:
+    descendants = {root}
+    pending: set[str] = set()
+    pieces: dict[str, dict[str, tuple[str, dict[str, object]]]] = {}
+    terminal: dict[str, tuple[str, dict[str, object]]] = {}
+    endings: dict[str, dict[str, object]] = {}
+    for record, evidence in rows:
+        if record.get("parentUuid") not in descendants or record.get("isSidechain") is True:
+            continue
+        if claude_prompt(record):
+            continue
+        uid = str(record.get("uuid", ""))
+        if uid:
+            descendants.add(uid)
+        if record.get("isCompactSummary") or record.get("subtype") == "compact_boundary":
+            raise RouteError("native_compaction_unknown")
+        message = obj(record.get("message"))
+        for block in items(message.get("content")):
+            part = obj(block)
+            if part.get("type") == "tool_use":
+                pending.add(str(part.get("id")))
+            elif part.get("type") == "tool_result":
+                pending.discard(str(part.get("tool_use_id")))
+        if message.get("role") == "assistant":
+            message_id = str(message.get("id", uid))
+            value = content_text(message.get("content"))
+            if value:
+                group = pieces.setdefault(message_id, {})
+                if uid in group and group[uid][0] != value:
+                    raise RouteError("native_final_conflict")
+                group.setdefault(uid, (value, evidence))
+            if message.get("stop_reason") == "end_turn":
+                terminal[message_id] = uid, evidence
+        if record.get("type") == "system" and record.get("subtype") == "stop_hook_summary":
+            if record.get("preventedContinuation") is True:
+                raise RouteError("hook_interrupted")
+            if record.get("preventedContinuation") is False:
+                endings[str(record.get("parentUuid"))] = evidence
+    if len(terminal) != 1 or pending:
+        return None
+    message_id, (uid, end_proof) = next(iter(terminal.items()))
+    parts = pieces.get(message_id, {})
+    if uid not in endings or not parts:
+        return None
+    text = "".join(value for value, _ in parts.values())
+    proof = tuple(e for _, e in parts.values()) + (end_proof, endings[uid])
+    return uid, text, proof
+
+
+def codex_final(
+    rows: tuple[Record, ...], turn: str
+) -> tuple[str, str, tuple[dict[str, object], ...]] | None:
+    finals: dict[str, tuple[str, dict[str, object]]] = {}
+    endings: list[Record] = []
+    for record, evidence in rows:
+        data = obj(record.get("payload"))
+        if (
+            record.get("type") == "response_item"
+            and data.get("type") == "message"
+            and data.get("role") == "assistant"
+            and data.get("phase") in ("final", "final_answer")
+            and obj(data.get("internal_chat_message_metadata_passthrough")).get("turn_id") == turn
+        ):
+            uid, text = data.get("id"), content_text(data.get("content"))
+            if isinstance(uid, str) and text:
+                if uid in finals and finals[uid][0] != text:
+                    raise RouteError("native_final_conflict")
+                finals[uid] = text, evidence
+        if (
+            record.get("type") == "event_msg"
+            and data.get("turn_id") == turn
+            and data.get("type") == "task_complete"
+        ):
+            endings.append((data, evidence))
+    if len(finals) != 1 or not endings:
+        return None
+    uid, (text, proof) = next(iter(finals.items()))
+    if any(data.get("last_agent_message") not in (None, text) for data, _ in endings):
+        raise RouteError("native_final_conflict")
+    return uid, text, (proof, endings[-1][1])
+
+
+def claude_input_count(rows: tuple[Record, ...], root: str) -> int:
+    index = {str(r["uuid"]): r for r, _ in rows if isinstance(r.get("uuid"), str)}
+    found = {root}
+    for record, _ in rows:
+        attachment = obj(record.get("attachment"))
+        if attachment.get("type") != "queued_command":
+            continue
+        parent = str(record.get("parentUuid"))
+        seen: set[str] = set()
+        while parent in index and parent not in seen:
+            if parent == root:
+                found.add(str(attachment.get("source_uuid", record.get("uuid"))))
+                break
+            seen.add(parent)
+            parent = str(index[parent].get("parentUuid"))
+    return len(found)
+
+
+def observe_rounds(
+    tasks: tuple[RouteTask, ...], rows: tuple[Record, ...], now: float
+) -> tuple[RouteObservation, ...]:
+    if not tasks:
+        return ()
+    matches: dict[str, tuple[str, str, str]] = {}
+    failures: dict[str, str] = {}
+    for task in tasks:
+        try:
+            found = (claude_input if task.receiver.endpoint == "claude" else codex_input)(
+                task, rows
+            )
+            if found:
+                matches[task.request_id] = found
+        except RouteError as exc:
+            failures[task.request_id] = exc.code
+    result = []
+    for task in tasks:
+        if task.request_id in failures:
+            result.append(RouteObservation(task.request_id, "unknown", failures[task.request_id]))
+            continue
+        found = matches.get(task.request_id)
+        if found is None:
+            result.append(
+                RouteObservation(task.request_id, task.state, task.reason or "native_input_pending")
+            )
+            continue
+        root, native_input, mode = found
+        members = tuple(
+            t.request_id for t in tasks if matches.get(t.request_id, (None,))[0] == root
+        )
+        if task.receiver.endpoint == "codex":
+            # Native record order determines insertion, not the requested mode.
+            order = {str(obj(r.get("payload")).get("id")): i for i, (r, _) in enumerate(rows)}
+            first = min(members, key=lambda rid: order.get(matches[rid][1], 2**63))
+            mode = "queue" if first == task.request_id else "insert"
+            native_inputs = {
+                str(obj(r.get("payload")).get("id")): i
+                for i, (r, _) in enumerate(rows)
+                if r.get("type") == "response_item"
+                and obj(
+                    obj(r.get("payload")).get("internal_chat_message_metadata_passthrough")
+                ).get("turn_id")
+                == root
+                and (
+                    (
+                        obj(r.get("payload")).get("type") == "message"
+                        and obj(r.get("payload")).get("role") == "user"
+                    )
+                    or (
+                        obj(r.get("payload")).get("type") == "function_call_output"
+                        and obj(r.get("payload")).get("name")
+                        in ("peer_message", "send_message_to_thread")
+                    )
+                )
+            }
+            if native_inputs and native_input != min(native_inputs, key=native_inputs.__getitem__):
+                mode = "insert"
+            input_count = max(len(members), len(native_inputs))
+        else:
+            input_count = max(len(members), claude_input_count(rows, root))
+        try:
+            final = (claude_final if task.receiver.endpoint == "claude" else codex_final)(
+                rows, root
+            )
+        except RouteError as exc:
+            result.append(
+                RouteObservation(task.request_id, "unknown", exc.code, root, native_input, mode)
+            )
+            continue
+        if final is None:
+            result.append(
+                RouteObservation(
+                    task.request_id,
+                    "awaiting_reply",
+                    "native_end_pending",
+                    root,
+                    native_input,
+                    mode,
+                )
+            )
+            continue
+        uid, text, proof = final
+        key = digest(
+            json.dumps(
+                [task.receiver.session_id, task.receiver.generation, root, uid],
+                separators=(",", ":"),
+            ).encode()
+        )
+        group = ReplyGroup(
+            key,
+            task.receiver.session_id,
+            task.receiver.generation,
+            root,
+            uid,
+            text,
+            digest(text.encode()),
+            members,
+            proof,
+            now,
+            input_count,
+        )
+        result.append(
+            RouteObservation(
+                task.request_id,
+                "reply_received",
+                "native_mode_changed" if mode != task.mode else None,
+                root,
+                native_input,
+                mode,
+                group,
+            )
+        )
+    return tuple(result)
+
+
+def peer_reference(text: object) -> tuple[str, str, str] | None:
+    value = decode_peer(text)
+    if value is None or not isinstance(text, str):
+        return None
+    start = text.index(PREFIX)
+    end = text.index(SUFFIX) + len(SUFFIX)
+    body_hash = hashlib.sha256(text[start:end].encode()).hexdigest()
+    kind = value.get("kind")
+    rid = value.get("request_id" if kind == "task" else "notification_id")
+    if kind not in ("task", "reply_ready") or not isinstance(rid, str):
+        return None
+    return ("peer" if kind == "task" else "notification", rid, body_hash)
+
+
+def claude_caller(
+    session: RouteSession,
+    rows: tuple[Record, ...],
+    tool: str,
+    arguments: dict[str, object],
+) -> CallerOrigin:
+    index = {str(r["uuid"]): r for r, _ in rows if isinstance(r.get("uuid"), str)}
+    resolved = {
+        str(obj(b).get("tool_use_id"))
+        for r, _ in rows
+        for b in items(obj(r.get("message")).get("content"))
+        if obj(b).get("type") == "tool_result"
+    }
+    calls = []
+    for record, _ in rows:
+        if record.get("sessionId") != session.native_id or record.get("isSidechain") is True:
+            continue
+        for value in items(obj(record.get("message")).get("content")):
+            block = obj(value)
+            name = block.get("name")
+            if (
+                block.get("type") == "tool_use"
+                and isinstance(name, str)
+                and name.endswith("__" + tool)
+                and str(block.get("id")) not in resolved
+                and arguments_match(tool, obj(block.get("input")), arguments)
+            ):
+                calls.append((record, block))
+    if len(calls) != 1:
+        raise RouteError("caller_context_unverified")
+    current, block = calls[0]
+    seen: set[str] = set()
+    peers: list[tuple[str, str, str]] = []
+    root_id = ""
+    kind = "unknown"
+    while current and str(current.get("uuid")) not in seen:
+        seen.add(str(current.get("uuid")))
+        attachment = obj(current.get("attachment"))
+        if attachment.get("type") == "queued_command":
+            peer = peer_reference(attachment.get("prompt"))
+            if obj(attachment.get("origin")).get("kind") == "peer":
+                if peer is None:
+                    raise RouteError("origin_chain_unverified")
+                peers.append(peer)
+        if claude_prompt(current):
+            root_id = str(current.get("uuid"))
+            origin = obj(current.get("origin"))
+            if origin.get("kind") == "peer":
+                peer = peer_reference(obj(current.get("message")).get("content"))
+                if peer is None:
+                    raise RouteError("origin_chain_unverified")
+                peers.append(peer)
+            elif (
+                origin
+                or current.get("isMeta") is True
+                or any(
+                    current.get(k) not in (None, "human", "user")
+                    for k in ("promptSource", "turnOrigin")
+                )
+            ):
+                raise RouteError("origin_chain_unverified")
+            else:
+                kind = "human"
+            break
+        current = index.get(str(current.get("parentUuid")), {})
+    if not root_id:
+        raise RouteError("caller_context_unverified")
+    if peers:
+        kinds = {p[0] for p in peers}
+        if len(kinds) != 1:
+            raise RouteError("origin_chain_ambiguous", tuple(p[1] for p in peers))
+        kind = next(iter(kinds))
+    if kind not in ("human", "peer", "notification"):
+        raise RouteError("caller_context_unverified")
+    return CallerOrigin(
+        session,
+        str(block.get("id")),
+        root_id,
+        cast(OriginKind, kind),
+        tuple(p[1] for p in peers),
+        tuple(p[2] for p in peers),
+    )
+
+
+def arguments_match(tool: str, recorded: dict[str, object], actual: dict[str, object]) -> bool:
+    defaults: dict[str, object] = {
+        "query": None,
+        "endpoint": None,
+        "project_key": None,
+        "runtime_status": None,
+        "cursor": None,
+        "limit": 20,
+        "delivery_mode": "queue",
+        "wait_seconds": 0,
+        "context_refs": [],
+        "seconds": 40,
+        "last_turns": 10,
+        "max_bytes": 16384,
+        "include_offline": True,
+    }
+    if tool == "read_reply":
+        defaults["limit"] = 16384
+    left, right = {**defaults, **recorded}, {**defaults, **actual}
+    if left.get("context_refs") is None:
+        left["context_refs"] = []
+    if right.get("context_refs") is None:
+        right["context_refs"] = []
+    return left == right
+
+
+def codex_caller(session: RouteSession, turn: str, rows: tuple[Record, ...]) -> CallerOrigin:
+    starts = [
+        obj(r.get("payload"))
+        for r, _ in rows
+        if obj(r.get("payload")).get("type") == "task_started"
+        and obj(r.get("payload")).get("turn_id") == turn
+    ]
+    if not starts:
+        raise RouteError("caller_context_unverified")
+    peers: dict[str, tuple[str, str, str]] = {}
+    humans: list[str] = []
+    for record, _ in rows:
+        data = obj(record.get("payload"))
+        if record.get("type") != "response_item":
+            continue
+        metadata = obj(data.get("internal_chat_message_metadata_passthrough"))
+        if metadata.get("turn_id") != turn:
+            continue
+        if data.get("type") == "message" and data.get("role") == "user":
+            kinds = metadata.get("content_item_kinds")
+            if kinds is None or any(
+                isinstance(k, str) and k.startswith("user.") for k in items(kinds)
+            ):
+                humans.append(str(data.get("id", turn)))
+        if data.get("type") == "function_call_output" and data.get("namespace") in (
+            "codex_app",
+            "agent_context_hub",
+        ):
+            if data.get("name") not in ("peer_message", "send_message_to_thread"):
+                continue
+            value = peer_reference(data.get("output"))
+            if value is None:
+                raise RouteError("origin_chain_unverified")
+            peers[str(data.get("id"))] = value
+    if peers:
+        kinds = {v[0] for v in peers.values()}
+        if len(kinds) != 1:
+            raise RouteError("origin_chain_ambiguous", tuple(v[1] for v in peers.values()))
+        return CallerOrigin(
+            session,
+            turn,
+            turn,
+            cast(OriginKind, next(iter(kinds))),
+            tuple(v[1] for v in peers.values()),
+            tuple(v[2] for v in peers.values()),
+        )
+    if humans and all(
+        obj(s.get("turn_attribution")).get("turn_trigger") == "composer"
+        and obj(s.get("turn_attribution")).get("parent_turn_id") is None
+        for s in starts
+    ):
+        return CallerOrigin(session, turn, humans[0], "human")
+    raise RouteError("caller_context_unverified")

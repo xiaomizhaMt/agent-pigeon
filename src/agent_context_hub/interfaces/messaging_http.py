@@ -1,11 +1,12 @@
 """B enrollment API. Decisions require the existing browser-only authorization."""
 
+import json
 from collections.abc import Callable
 from dataclasses import asdict
 from typing import Annotated, Literal, Protocol
 
-from fastapi import FastAPI, Request
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import FastAPI, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agent_context_hub.application.controls import ControlService
 from agent_context_hub.application.messaging import MessagingService
@@ -384,6 +385,26 @@ def task_routes(
     async def receipt(request_id: str, data: CallerInput, request: Request) -> dict[str, object]:
         return asdict(await tasks.receipt(await caller(data, request), request_id))
 
+    @app.get("/v1/messaging/tasks/{request_id}/receipt")
+    async def historical_receipt(request_id: str, request: Request) -> dict[str, object]:
+        authorize(request)
+        return asdict(await tasks.historical_receipt(request_id))
+
+    @app.get("/v1/messaging/tasks/{request_id}/reply")
+    async def historical_reply(
+        request_id: str,
+        request: Request,
+        cursor: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=16384)] = 16384,
+    ) -> dict[str, object]:
+        authorize(request)
+        try:
+            parsed = CursorInput.model_validate(json.loads(cursor)) if cursor else None
+        except ValueError, TypeError, ValidationError:
+            raise HubError(ErrorCode.INVALID_INPUT) from None
+        page_cursor = ReplyCursor(**parsed.model_dump()) if parsed else None
+        return asdict(await tasks.historical_reply(request_id, page_cursor, limit))
+
     @app.post("/v1/messaging/tasks/{request_id}/await")
     async def wait(request_id: str, data: WaitInput, request: Request) -> dict[str, object]:
         who = await caller(data, request)
@@ -401,17 +422,7 @@ def task_routes(
         cursor = ReplyCursor(**data.cursor.model_dump()) if data.cursor else None
         who = await caller(data, request)
         value = asdict(await tasks.read_reply(who, request_id, cursor, data.limit))
-        return await returned(
-            request,
-            "read_reply",
-            {
-                "request_id": request_id,
-                "cursor": data.cursor.model_dump() if data.cursor else None,
-                "limit": data.limit,
-            },
-            who,
-            value,
-        )
+        return {**value, "_ach_caller": asdict(who), "validation_scope": tasks.validation_scope}
 
     @app.get("/v1/messaging/tasks")
     async def pending(request: Request) -> dict[str, object]:

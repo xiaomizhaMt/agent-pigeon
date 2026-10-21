@@ -14,6 +14,7 @@ from agent_context_hub.adapters.controls import NativeControls
 from agent_context_hub.adapters.inheritance import NativeInheritance
 from agent_context_hub.adapters.message_tasks import MessageTaskCodec
 from agent_context_hub.adapters.receipts import NativeReceipts
+from agent_context_hub.adapters.route_envelope import MessageRouteCodec
 from agent_context_hub.adapters.runtime_identity import ClaudeProbeCodec
 from agent_context_hub.adapters.search import NativeTextFields
 from agent_context_hub.adapters.sync_context import ContextCodec
@@ -32,6 +33,7 @@ from agent_context_hub.application.read_copies import ReadCopyService
 from agent_context_hub.application.recovery import RecoveryService
 from agent_context_hub.application.runtime_identity import RuntimeIdentityService
 from agent_context_hub.application.service import HubService
+from agent_context_hub.application.session_messaging import SessionMessaging
 from agent_context_hub.application.sync import SyncService
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.messaging import CompletionMethod, ObserverCapabilities
@@ -51,6 +53,7 @@ from agent_context_hub.infrastructure.runtime.message_acceptance import (
     AcceptancePolicy,
     load_acceptance,
 )
+from agent_context_hub.infrastructure.runtime.message_contexts import MessageContexts
 from agent_context_hub.infrastructure.runtime.message_evidence import NativeMessageEvidence
 from agent_context_hub.infrastructure.runtime.paths import StoreLayout
 from agent_context_hub.infrastructure.runtime.primitives import (
@@ -58,6 +61,10 @@ from agent_context_hub.infrastructure.runtime.primitives import (
     RandomIds,
     SystemClock,
 )
+from agent_context_hub.infrastructure.runtime.route_caller import RouteCallerVerifier
+from agent_context_hub.infrastructure.runtime.route_directory import InstalledRouteDirectory
+from agent_context_hub.infrastructure.runtime.route_profiles import RouteProfiles, load_profiles
+from agent_context_hub.infrastructure.runtime.session_transport import NativeSessionTransport
 from agent_context_hub.infrastructure.sources import LocalSources
 from agent_context_hub.infrastructure.storage.archive_catalog import SqliteArchives
 from agent_context_hub.infrastructure.storage.archive_codec import ArchiveCodec
@@ -65,6 +72,8 @@ from agent_context_hub.infrastructure.storage.controls import SqliteControls
 from agent_context_hub.infrastructure.storage.delivery_files import FileDeliveries
 from agent_context_hub.infrastructure.storage.index import FileGateIndex
 from agent_context_hub.infrastructure.storage.legacy import SqliteLegacy
+from agent_context_hub.infrastructure.storage.message_receivers import MessageReceivers
+from agent_context_hub.infrastructure.storage.message_routes import SqliteMessageRoutes
 from agent_context_hub.infrastructure.storage.messaging import SqliteMessages
 from agent_context_hub.infrastructure.storage.messaging_peers import SqliteMessagingPeers
 from agent_context_hub.infrastructure.storage.native_hooks import SqliteHooks
@@ -98,6 +107,11 @@ class Runtime:
     messaging: MessagingPeers | None = None
     peer_verifier: WindowsPeerVerifier | None = None
     message_tasks: MessagingService | None = None
+    session_messaging: SessionMessaging | None = None
+    route_verifier: RouteCallerVerifier | None = None
+    route_receivers: MessageReceivers | None = None
+    route_contexts: MessageContexts | None = None
+    route_profiles: RouteProfiles = RouteProfiles()
 
 
 def application_root() -> Path:
@@ -288,6 +302,35 @@ async def assembled(
             if messaging is not None and peer_metadata is not None
             else None
         )  # B1.4 explicitly enables dispatch only after its client-load/acceptance approval.
+        route_profiles = load_profiles(settings.messaging_profiles)
+        route_receivers = MessageReceivers(state, instance_id)
+        route_directory = (
+            InstalledRouteDirectory(current_clients, settings.messaging_projects)
+            if isinstance(current_clients, LocalCurrentClients)
+            else None
+        )
+        session_messaging = (
+            SessionMessaging(
+                route_directory,
+                SqliteMessageRoutes(state),
+                MessageRouteCodec(),
+                NativeSessionTransport(route_receivers, route_profiles, objects),
+                SystemClock(),
+                RandomIds(),
+            )
+            if route_directory is not None
+            else None
+        )
+        route_verifier = (
+            RouteCallerVerifier(peer_verifier, route_directory, instance_id)
+            if route_directory is not None and peer_verifier is not None
+            else None
+        )
+        route_contexts = (
+            MessageContexts(route_directory, state, archives)
+            if route_directory is not None
+            else None
+        )
         runtime = Runtime(
             service,
             objects,
@@ -309,14 +352,20 @@ async def assembled(
             messaging,
             peer_verifier,
             message_tasks,
+            session_messaging,
+            route_verifier,
+            route_receivers,
+            route_contexts,
+            route_profiles,
         )
         heartbeat: asyncio.Task[None] | None = None
         collector: asyncio.Task[None] | None = None
         descriptor = layout.child("runtime.json")
         try:
             await service.start()
-            if message_tasks is not None:
-                await message_tasks.start()
+            # v1 is retained only for historical receipt reads; never resumes old sending.
+            if session_messaging is not None:
+                await session_messaging.start()
             try:
                 await SqliteHooks(state).cleanup(service.clock.now())
                 await finish_io(lambda: cleanup_drafts(layout))
@@ -367,6 +416,8 @@ async def assembled(
             raise
         finally:
             service._log("service_stopping", instance_id=instance_id)
+            if session_messaging is not None:
+                await session_messaging.close()
             if heartbeat is not None:
                 heartbeat.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -428,6 +479,11 @@ async def serve(settings: Settings) -> None:
                         messaging=runtime.messaging,
                         peer_verifier=runtime.peer_verifier,
                         message_tasks=runtime.message_tasks,
+                        session_messaging=runtime.session_messaging,
+                        route_verifier=runtime.route_verifier,
+                        route_receivers=runtime.route_receivers,
+                        route_contexts=runtime.route_contexts,
+                        route_profiles=runtime.route_profiles,
                         on_shutdown=stopping.set,
                     ),
                     host="127.0.0.1",

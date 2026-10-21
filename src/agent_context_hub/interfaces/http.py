@@ -21,14 +21,20 @@ from agent_context_hub.application.native_flow import NativeFlow
 from agent_context_hub.application.native_identity import NativeIdentityService
 from agent_context_hub.application.recovery import RecoveryService
 from agent_context_hub.application.service import HubService
+from agent_context_hub.application.session_messaging import SessionMessaging
 from agent_context_hub.application.sync import SyncService
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.models import RequestId
 from agent_context_hub.infrastructure.client_projects import metadata_scope
+from agent_context_hub.infrastructure.runtime.message_contexts import MessageContexts
+from agent_context_hub.infrastructure.runtime.route_caller import RouteCallerVerifier
+from agent_context_hub.infrastructure.runtime.route_profiles import RouteProfiles
+from agent_context_hub.infrastructure.storage.message_receivers import MessageReceivers
 
 from .control_response import control_response
 from .messages import message
 from .messaging_http import PeerVerifier, messaging_routes
+from .session_messages_http import session_message_routes
 
 
 class SessionInput(BaseModel):
@@ -73,6 +79,11 @@ def create_app(
     messaging: MessagingPeers | None = None,
     peer_verifier: PeerVerifier | None = None,
     message_tasks: MessagingService | None = None,
+    session_messaging: SessionMessaging | None = None,
+    route_verifier: RouteCallerVerifier | None = None,
+    route_receivers: MessageReceivers | None = None,
+    route_contexts: MessageContexts | None = None,
+    route_profiles: RouteProfiles | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     cookie = f"ach_{instance_id.replace('-', '')}"
@@ -96,6 +107,24 @@ def create_app(
                 return JSONResponse({"code": "invalid_input"}, status_code=400)
             if length > 16_384 or request.headers.get("transfer-encoding"):
                 return JSONResponse({"code": "input_too_large"}, status_code=413)
+        legacy_parts = request.url.path.strip("/").split("/")
+        legacy_read = (
+            len(legacy_parts) == 5
+            and legacy_parts[:3] == ["v1", "messaging", "tasks"]
+            and legacy_parts[4] in ("receipt", "reply")
+        )
+        if (
+            request.method == "POST"
+            and request.url.path.startswith("/v1/messaging/")
+            and not legacy_read
+        ):
+            try:
+                authorize(request)
+            except HubError:
+                return JSONResponse({"code": "authentication"}, status_code=403)
+            return JSONResponse(
+                {"code": "retired_api", "replacement": "/v2/messaging"}, status_code=410
+            )
         with metadata_scope():
             response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
@@ -265,8 +294,8 @@ def create_app(
                 "native_hooks": native_flow is not None,
                 "search_pack": browsing is not None,
                 "native_identity": native_identity is not None,
-                "messaging_enrollment": messaging is not None and peer_verifier is not None,
-                "messaging_dispatch": message_tasks is not None and message_tasks.dispatch_enabled,
+                "messaging_enrollment": False,
+                "messaging_dispatch": session_messaging is not None,
             },
         }
         return await control_response(controls, request, "status", {}, result)
@@ -333,4 +362,15 @@ def create_app(
             controls,
         )
 
+    session_message_routes(
+        app,
+        session_messaging,
+        route_verifier,
+        route_receivers,
+        route_contexts,
+        route_profiles or RouteProfiles(),
+        authorize,
+        panel_authorize,
+        mcp_authorize,
+    )
     return app

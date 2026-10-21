@@ -1,0 +1,267 @@
+"""B session routing values. Installation is consent; native evidence is separate."""
+
+from dataclasses import asdict, dataclass, field
+from typing import Literal, cast
+
+from .errors import ErrorCode, HubError
+from .messaging import identifier, native_uuid
+
+Endpoint = Literal["codex", "claude"]
+DeliveryMode = Literal["queue", "insert"]
+OriginKind = Literal["human", "peer", "notification", "unknown"]
+MAX_MESSAGE_BYTES = 4096
+MAX_PAGE_BYTES = 16384
+CHAIN_BATCH = 12
+
+
+class RouteError(Exception):
+    def __init__(self, code: str, candidates: tuple[str, ...] = ()) -> None:
+        self.code, self.candidates = code, candidates
+        super().__init__(code)
+
+
+def session_key(endpoint: str, actor_id: str) -> str:
+    if endpoint not in ("codex", "claude") or not native_uuid(
+        actor_id, desktop=endpoint == "claude"
+    ):
+        raise HubError(ErrorCode.INVALID_INPUT)
+    return endpoint + ":" + actor_id
+
+
+def split_session(key: str) -> tuple[Endpoint, str]:
+    endpoint, separator, actor = key.partition(":")
+    if not separator or session_key(endpoint, actor) != key:
+        raise HubError(ErrorCode.INVALID_INPUT)
+    return cast(Endpoint, endpoint), actor
+
+
+@dataclass(frozen=True)
+class RouteSession:
+    session_id: str
+    endpoint: Endpoint
+    actor_id: str
+    native_id: str
+    project_key: str
+    project_directory: str
+    generation: str
+    source_path: str
+    title: str | None = None
+    last_activity: float = 0
+    runtime_status: str = "unknown"
+    observed_at: float | None = None
+    permission_mode: str | None = None
+    permission_at: float | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.session_id != session_key(self.endpoint, self.actor_id)
+            or not native_uuid(self.native_id)
+            or not all(
+                (self.project_key, self.project_directory, self.generation, self.source_path)
+            )
+        ):
+            raise HubError(ErrorCode.INVALID_INPUT)
+
+    def public(self) -> dict[str, object]:
+        return {
+            "session_id": self.session_id,
+            "endpoint": self.endpoint,
+            "title": self.title,
+            "project": {"key": self.project_key, "directory": self.project_directory},
+            "runtime_generation": self.generation,
+            "runtime_status": self.runtime_status,
+            "runtime_evidence": {"observed_at": self.observed_at},
+            "last_activity": self.last_activity,
+            "permission_observation": {
+                "mode": self.permission_mode,
+                "observed_at": self.permission_at,
+                "source": "native_record" if self.permission_at else "unknown",
+                "display_only": True,
+            },
+        }
+
+
+@dataclass(frozen=True)
+class CallerOrigin:
+    # Constructed by the verified transport/log adapter, never model parameters.
+    session: RouteSession
+    turn_id: str
+    root_id: str
+    kind: OriginKind
+    parent_ids: tuple[str, ...] = ()
+    input_hashes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RouteInput:
+    target_session_id: str
+    request_key: str
+    task_body: str
+    delivery_mode: DeliveryMode = "queue"
+    context_refs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        split_session(self.target_session_id)
+        if (
+            not identifier(self.request_key, 128)
+            or not identifier(self.task_body, MAX_MESSAGE_BYTES)
+            or len(self.task_body.encode("utf-8")) > MAX_MESSAGE_BYTES
+            or self.delivery_mode not in ("queue", "insert")
+            or len(self.context_refs) > 16
+            or any(not identifier(value, 512) for value in self.context_refs)
+        ):
+            raise HubError(ErrorCode.INVALID_INPUT)
+
+
+@dataclass(frozen=True)
+class RouteEnvelope:
+    message_id: str
+    body: str
+    body_sha256: str
+    kind: Literal["task", "reply_ready"] = "task"
+
+
+@dataclass(frozen=True)
+class RouteTask:
+    request_id: str
+    request_key: str
+    fingerprint: str
+    sender: RouteSession
+    receiver: RouteSession
+    source_turn: str
+    chain_id: str | None
+    parent_request_ids: tuple[str, ...]
+    mode: DeliveryMode
+    envelope: RouteEnvelope
+    created_at: float
+    sequence: int = 0
+    revision: int = 1
+    state: str = "queued"
+    reason: str | None = None
+    budget_reserved: bool = False
+    permit_id: str | None = None
+    permit_at: float | None = None
+    anchor: dict[str, object] = field(default_factory=dict)
+    native_round: str | None = None
+    native_input: str | None = None
+    actual_mode: str | None = None
+    reply_group_id: str | None = None
+    origin_candidates: tuple[str, ...] = ()
+    execution_owner: str | None = None
+    source_evidence: tuple[dict[str, object], ...] = ()
+
+    def public(self) -> dict[str, object]:
+        return {
+            "receipt_version": 2,
+            "request_id": self.request_id,
+            "request_key": self.request_key,
+            "revision": self.revision,
+            "sender": self.sender.public(),
+            "receiver": self.receiver.public(),
+            "origin_chain_id": self.chain_id,
+            "parent_request_ids": list(self.parent_request_ids),
+            "delivery_mode": self.mode,
+            "effective_mode": self.actual_mode,
+            "enqueue_sequence": self.sequence,
+            "state": self.state,
+            "reason": self.reason,
+            "origin_candidates": list(self.origin_candidates),
+            "native_turn_id": self.native_round,
+            "native_root_id": self.native_input,
+            "submitted_at": self.permit_at,
+            "reply_group_id": self.reply_group_id,
+            "reply_available": self.reply_group_id is not None,
+            "created_at": self.created_at,
+            "coverage": "not_asserted",
+            "independent_completion": False,
+            "source_evidence": list(self.source_evidence),
+        }
+
+
+@dataclass(frozen=True)
+class ChainOrigin:
+    chain_id: str
+    root_session: str
+    root_turn: str
+    parents: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReplyGroup:
+    reply_group_id: str
+    receiver_session_id: str
+    receiver_generation: str
+    native_round: str
+    final_item_id: str
+    text: str
+    sha256: str
+    members: tuple[str, ...]
+    source_evidence: tuple[dict[str, object], ...]
+    created_at: float
+    native_input_count: int = 1
+
+    @property
+    def shared(self) -> bool:
+        return len(self.members) > 1 or self.native_input_count > 1
+
+
+@dataclass(frozen=True)
+class RouteObservation:
+    request_id: str
+    state: str
+    reason: str | None = None
+    native_round: str | None = None
+    native_input: str | None = None
+    actual_mode: str | None = None
+    final: ReplyGroup | None = None
+    evidence: tuple[dict[str, object], ...] = ()
+
+
+@dataclass(frozen=True)
+class RouteAttempt:
+    state: Literal["not_sent", "write_unconfirmed", "unknown"]
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class NativeRoute:
+    route_id: str
+    qualification: str = "candidate"
+    reason: str | None = "native_route_unverified"
+    queue: bool = False
+    insert: bool = False
+    wake: bool = False
+    may_switch_window: bool = True
+
+    def public(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ReplyNotice:
+    notification_id: str
+    reply_group_id: str
+    recipient: RouteSession
+    request_ids: tuple[str, ...]
+    chain_ids: tuple[str, ...]
+    envelope: RouteEnvelope
+    state: str = "pending"
+    permit_id: str | None = None
+    reason: str | None = None
+    revision: int = 1
+    anchor: dict[str, object] = field(default_factory=dict)
+    permit_at: float | None = None
+    execution_owner: str | None = None
+
+
+@dataclass(frozen=True)
+class ReceiverLeaseV2:
+    session: RouteSession
+    boot_id: str
+    lease_hash: str
+    instance_id: str
+    expires_at: float
+    runtime_status: str
+    status_at: float | None
+    process_generation: str
+    versions: tuple[str, str, str]

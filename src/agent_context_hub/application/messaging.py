@@ -239,6 +239,19 @@ class MessagingService:
         owned(task, caller)
         return task_view(task)
 
+    async def historical_receipt(self, request_id: str) -> TaskView:
+        """Authenticated panel history; never renews a lease or resumes observation."""
+        return task_view(await self.ledger.get(request_id))
+
+    async def historical_reply(
+        self, request_id: str, cursor: ReplyCursor | None = None, limit: int = MAX_REPLY_PAGE_BYTES
+    ) -> ReplyPage:
+        task = await self.ledger.get(request_id)
+        if task.evidence_object is None:
+            raise HubError(E.MESSAGE_PENDING)
+        await self.evidence.verify(task.evidence_object)
+        return self.codec.page(task, cursor, limit)
+
     async def await_reply(
         self, caller: CodexCaller, request_id: str, seconds: int = 40
     ) -> TaskView:

@@ -91,6 +91,18 @@ def call(
     except urllib.error.HTTPError as exc:
         try:
             data = mapping(json.loads(exc.read(4096).decode("utf-8")))
+            if path.startswith("/v2/messaging/"):
+                from agent_context_hub.domain.message_routes import RouteError
+
+                route_code = string(data.get("code"))
+                if len(route_code) <= 100 and all(c.isalnum() or c == "_" for c in route_code):
+                    candidates = data.get("candidate_request_ids", [])
+                    values = (
+                        tuple(x for x in candidates if isinstance(x, str))
+                        if isinstance(candidates, list)
+                        else ()
+                    )
+                    raise RouteError(route_code, values) from exc
             code = ErrorCode(string(data["code"]))
         except ValueError, KeyError, TypeError, HubError:
             code = ErrorCode.SERVICE_UNAVAILABLE

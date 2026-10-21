@@ -15,6 +15,52 @@ def unverified() -> HubError:
     return HubError(ErrorCode.RUNTIME_IDENTITY_UNVERIFIED)
 
 
+def process_sid(pid: int) -> bytes:
+    """Compare local users in memory; never emit a token, account name, or SID."""
+    if os.name != "nt" or type(pid) is not int or pid <= 0:
+        raise unverified()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    security.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
+    security.OpenProcessToken.restype = w.BOOL
+    security.GetTokenInformation.argtypes = [
+        w.HANDLE,
+        w.DWORD,
+        ctypes.c_void_p,
+        w.DWORD,
+        ctypes.POINTER(w.DWORD),
+    ]
+    security.GetTokenInformation.restype = w.BOOL
+    security.GetLengthSid.argtypes = [ctypes.c_void_p]
+    security.GetLengthSid.restype = w.DWORD
+    process = kernel.OpenProcess(0x1000, False, pid)
+    if not process:
+        raise unverified()
+    token = w.HANDLE()
+    try:
+        if not security.OpenProcessToken(process, 0x0008, ctypes.byref(token)):
+            raise unverified()
+        size = w.DWORD()
+        security.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+        if not 0 < size.value <= 65536:
+            raise unverified()
+        buffer = ctypes.create_string_buffer(size.value)
+        if not security.GetTokenInformation(token, 1, buffer, size, ctypes.byref(size)):
+            raise unverified()
+        sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]
+        length = security.GetLengthSid(sid)
+        if not 0 < length <= 256:
+            raise unverified()
+        return ctypes.string_at(sid, length)
+    finally:
+        if token:
+            kernel.CloseHandle(token)
+        kernel.CloseHandle(process)
+
+
 @dataclass(frozen=True)
 class ProcessInfo:
     pid: int

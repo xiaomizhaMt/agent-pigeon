@@ -22,8 +22,17 @@ class Settings:
     native_scopes: tuple[HookScope, ...] = ()
     messaging_manifest: Path | None = None
     messaging_sha256: str | None = None
+    messaging_projects: tuple[str, ...] = ()
+    messaging_profiles: Path | None = None
 
     def __post_init__(self) -> None:
+        if any(
+            not Path(p).is_absolute() or windows_directory(p) is None
+            for p in self.messaging_projects
+        ):
+            raise HubError(ErrorCode.CONFIGURATION)
+        if self.messaging_profiles is not None and not self.messaging_profiles.is_absolute():
+            raise HubError(ErrorCode.CONFIGURATION)
         if (
             (self.messaging_manifest is None) != (self.messaging_sha256 is None)
             or self.messaging_manifest is not None
@@ -89,6 +98,8 @@ def load_settings(
                 "client_metadata",
                 "native_scopes",
                 "messaging_acceptance",
+                "messaging_projects",
+                "messaging_profiles",
             }:
                 raise HubError(ErrorCode.CONFIGURATION)
             values.update({k: v for k, v in data.items() if k != "format_version"})
@@ -158,7 +169,19 @@ def load_settings(
         manifest = Path(string(acceptance["manifest"])) if acceptance else None
         manifest_hash = string(acceptance["sha256"]) if acceptance else None
         return Settings(
-            chosen, chosen_port, roots, codex, claude, ids, tuple(scopes), manifest, manifest_hash
+            chosen,
+            chosen_port,
+            roots,
+            codex,
+            claude,
+            ids,
+            tuple(scopes),
+            manifest,
+            manifest_hash,
+            tuple(string(x) for x in sequence(values.get("messaging_projects", []))),
+            Path(string(values["messaging_profiles"]))
+            if values.get("messaging_profiles")
+            else None,
         )
     except (OSError, ValueError, KeyError, TypeError, HubError) as exc:
         raise HubError(ErrorCode.CONFIGURATION) from exc

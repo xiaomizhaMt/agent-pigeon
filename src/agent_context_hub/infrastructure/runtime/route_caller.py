@@ -1,0 +1,95 @@
+"""Hub-side OS identity and native caller origin. Model tool schemas carry neither."""
+
+import time
+
+from agent_context_hub.adapters.message_rounds import obj
+from agent_context_hub.application.message_route_ports import RouteDirectory
+from agent_context_hub.domain.message_routes import (
+    CallerOrigin,
+    ReceiverLeaseV2,
+    RouteError,
+    session_key,
+)
+
+from .claude_peer import WindowsPeerVerifier
+from .route_sources import resolve_caller
+
+
+class RouteCallerVerifier:
+    def __init__(
+        self, verifier: WindowsPeerVerifier, directory: RouteDirectory, instance_id: str
+    ) -> None:
+        self.verifier, self.directory, self.instance_id = verifier, directory, instance_id
+
+    async def caller(
+        self,
+        port: int,
+        metadata: dict[str, object],
+        tool: str,
+        arguments: dict[str, object],
+        *,
+        require_origin: bool = False,
+    ) -> CallerOrigin:
+        endpoint = metadata.get("endpoint")
+        turn: str | None = None
+        if endpoint == "codex":
+            await self.verifier.codex(port)
+            actor, turn_value = metadata.get("thread_id"), metadata.get("turn_id")
+            if not isinstance(actor, str) or not isinstance(turn_value, str):
+                raise RouteError("caller_identity_unverified")
+            turn = turn_value
+        elif endpoint == "claude":
+            registration = obj(metadata.get("registration"))
+            snapshot = await self.verifier.receiver(
+                port,
+                str(registration.get("boot_id", "")),
+                str(registration.get("desktop_id", "")),
+                str(registration.get("native_id", "")),
+                str(registration.get("registry_version", "")),
+                time.time(),
+            )
+            actor = snapshot.peer.actor_id
+        else:
+            raise RouteError("caller_identity_unverified")
+        session = await self.directory.identify(session_key(str(endpoint), actor))
+        if require_origin:
+            return await resolve_caller(session, turn, tool, arguments)
+        return CallerOrigin(session, turn or "", turn or "", "unknown")
+
+    async def presence(self, port: int, body: dict[str, object]) -> ReceiverLeaseV2:
+        now = time.time()
+        readiness = await self.verifier.readiness(
+            port,
+            str(body.get("boot_id", "")),
+            str(body.get("desktop_id", "")),
+            str(body.get("native_id", "")),
+            str(body.get("registry_version", "")),
+            now,
+        )
+        snapshot = readiness.snapshot
+        session = await self.directory.identify(session_key("claude", snapshot.peer.actor_id))
+        lease_hash = body.get("lease_sha256")
+        if (
+            not isinstance(lease_hash, str)
+            or len(lease_hash) != 64
+            or any(c not in "0123456789abcdef" for c in lease_hash)
+            or body.get("socket_matches") is not True
+            or body.get("credential_present") is not True
+        ):
+            raise RouteError("receiver_identity_unverified")
+        runtime = snapshot.runtime
+        return ReceiverLeaseV2(
+            session,
+            str(body["boot_id"]),
+            lease_hash,
+            self.instance_id,
+            now + 20,
+            "running_idle"
+            if readiness.idle is True
+            else "running_busy"
+            if readiness.idle is False
+            else "unknown",
+            readiness.status_updated_at,
+            f"{runtime.generation.pid}:{runtime.generation.started_at}:{runtime.generation.instance_id}",
+            runtime.versions,
+        )
