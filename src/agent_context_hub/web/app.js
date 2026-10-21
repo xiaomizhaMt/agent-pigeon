@@ -231,7 +231,7 @@ const CODE_TEXT = {
   invalid_cursor: "续读位置无效，已重新读取。",
   session_inventory_unavailable: "这次没能读全客户端的会话清单，结果暂时未知，不等于没有会话。稍后会自动重读。",
   retired_api: "这是旧版传话接口，已经停用。",
-  message_observer_unavailable: "后台调度这一轮出错，会自动重试；已发出的任务不会因此重发。",
+  message_observer_unavailable: "后台调度这次出错，会自动重试；已发出的任务不会因此重发。",
 };
 
 const REASONS = {
@@ -2934,7 +2934,6 @@ const TASK_REASON = {
   fifo_wait: "前面还有发给这个对话的任务，按顺序等待",
   ordering_barrier: "前面有一条结果不明的任务，后面的先不发",
   receiver_busy_queued: "对方正在处理消息，等它处理完再发",
-  insert_requires_active_round: "对方现在空闲，插入要等它正在处理消息时才发",
   waking: "正在自动唤醒对方，窗口可能会切过去",
   wake_failed: "自动唤醒没有成功，请手动打开这个对话",
   wake_unavailable: "这个对话不能自动唤醒，请手动打开它",
@@ -2973,8 +2972,8 @@ const TASK_REASON = {
   native_body_mismatch: "对方记录里的正文与发出的不一致，结果按不明处理",
   native_input_ambiguous: "对方记录里有不止一处匹配，结果按不明处理",
   native_input_conflict: "对方记录里有互相矛盾的匹配，结果按不明处理",
-  native_final_conflict: "对方这一轮的最终回复有冲突，结果按不明处理",
-  hook_interrupted: "对方这一轮被钩子中断，结果不明",
+  native_final_conflict: "对方这次处理的最终回复有冲突，结果按不明处理",
+  hook_interrupted: "对方这次处理被钩子中断，结果不明",
   native_compaction_unknown: "对方处理中途压缩了上下文，结果不明",
   observation_limit: "对方日志太大，超出观察范围，结果不明",
   native_evidence_unavailable: "读不到对方的日志证据，结果不明",
@@ -3365,7 +3364,7 @@ function chainRow(view, chain) {
 
 function queueSection(view) {
   const section = h("section", { class: "section" },
-    sectionHead("队列", "按接收方分组。默认排队，对方正忙时等它处理完再发；插入会并进对方正在处理的那一轮，回复整轮共用。结果不明的任务会挡住后面发给同一对话的任务，不会重发。"));
+    sectionHead("队列", "按接收方分组。默认排队，对方正忙时等它处理完再发。插入：对方正忙时并进它正在处理的消息，和那条消息共用一份回复；对方空闲时就直接发送。结果不明的任务会挡住后面发给同一对话的任务，不会重发。"));
   if (view.tasks.error) {
     section.append(callout("warn", "暂时读不到任务", explain(view.tasks.error)));
     return section;
@@ -3439,7 +3438,7 @@ function taskRow(view, task) {
   }
   if (task.reply_group_id) {
     const [notice, noticeTone] = NOTICE_STATE[task.reply_notice_state] || [task.reply_notice_state, "plain"];
-    main.append(h("div", { class: "row-sub" }, jumpLink(`reply-${task.reply_group_id}`, task.reply_state === "available_shared" ? "查看整轮共用回复" : "查看回复"),
+    main.append(h("div", { class: "row-sub" }, jumpLink(`reply-${task.reply_group_id}`, task.reply_state === "available_shared" ? "查看共用回复" : "查看回复"),
       " · 结果通知：", badge(notice, noticeTone)));
   }
   if (task.state === "not_sent") {
@@ -3458,7 +3457,7 @@ function jumpLink(id, label) {
 function ambiguityNote(view, task) {
   const candidates = task.origin_candidates || [];
   return callout("warn", "来源不能唯一归到一条任务链",
-    "发送方处理的那一轮里并进了来自不同任务链的消息，Hub 无法判断这条新任务该记在哪条链上，所以不会发出。不需要它时可以取消。",
+    "发送方这次处理里并进了来自不同任务链的消息，Hub 无法判断这条新任务该记在哪条链上，所以不会发出。不需要它时可以取消。",
     candidates.length ? h("ul", { class: "lines" }, candidates.map((item) => h("li", null,
       endpointChip(item.sender.endpoint), " ", sessionName(item.sender), " · 请求 ", idTag(item.request_id),
       item.chain_id ? [" · 链 ", idTag(item.chain_id)] : null))) : null);
@@ -3494,7 +3493,7 @@ function taskActions(task, row) {
 function replySection(view) {
   if (view.tasks.error) return null; // the queue section already says the tasks are unreadable
   const section = h("section", { class: "section" },
-    sectionHead("回复", "每份回复是对方处理完一轮后的最终回复；同一轮里的几条任务共用这一份。拿到回复只说明对方这一轮结束了，不代表每项任务都完成。"));
+    sectionHead("回复", "每份回复是对方处理完一次消息后的最终回复；处理过程中插进来的任务和原来那条共用这一份。拿到回复只说明对方这次处理结束了，不代表每项任务都完成。"));
   const groups = new Map();
   for (const task of view.taskList) {
     if (!task.reply_group_id) continue;
@@ -3521,11 +3520,11 @@ function replyCard(view, group) {
   const others = first.other_native_input_count || 0;
   const card = h("article", { class: "card", id: `reply-${group.id}` },
     cardHead(`回复 · ${endpointName(receiver.endpoint)}`, receiver.title || "（未命名）",
-      badge(shared ? "整轮共用" : "单条任务", shared ? "warn" : "plain"),
-      first.native_turn_id ? `对方轮次 ${shortId(first.native_turn_id)}` : null));
+      badge(shared ? "共用回复" : "单条任务", shared ? "warn" : "plain"),
+      first.native_turn_id ? `对方处理记录 ${shortId(first.native_turn_id)}` : null));
   if (shared) {
-    card.append(callout("warn", "这是一轮的共用回复，不保证每条都被回答",
-      `这一轮里有 ${ids.length} 条经 Hub 发来的任务${others ? `，另有 ${others} 条别的输入（例如用户自己发的消息）` : ""}。它们共用下面这一份最终回复；Hub 不判断每条任务是否都得到了回答。`));
+    card.append(callout("warn", "这是共用的回复，不保证每条都被回答",
+      `对方在同一次处理里收到了 ${ids.length} 条经 Hub 发来的任务${others ? `，另有 ${others} 条别的输入（例如用户自己发的消息）` : ""}。它们共用下面这一份最终回复；Hub 不判断每条任务是否都得到了回答。`));
   }
   card.append(h("ul", { class: "rows" }, ids.map((id) => replyMember(view, view.taskById.get(id) || null, id))));
   card.append(replyBody(group.id));
