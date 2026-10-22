@@ -3101,6 +3101,8 @@ async function loadMessaging({ quiet = false } = {}) {
     // A slower, older read must not overwrite what a newer read or a decision already showed.
     if (seq !== ui.messagingSeq) return;
     if (error.code === "authentication" || error.code === "network") {
+      state.messaging = { error };
+      ui.messagingFingerprint = null;
       noteFailure(error);
       return;
     }
@@ -3217,6 +3219,10 @@ function viewMessaging() {
       refreshButton(() => loadMessaging())));
   const banner = connectionBanner();
   if (banner) page.append(banner);
+  if (ui.connection !== "online") {
+    page.append(emptyState("暂时读不到传话状态", explain(ui.lastError)));
+    return page;
+  }
   const model = state.messaging;
   if (!model) {
     page.append(h("p", { class: "loading", text: "正在读取…" }));
@@ -3298,7 +3304,7 @@ function issueSection(view) {
   const issues = messagingIssues(view);
   if (!issues.length) {
     const open = view.taskList.filter((task) => !TASK_ENDED.has(task.state));
-    section.append(callout("ok", "没有发现问题", view.tasks.error ? "" : open.length
+    section.append(callout(upgrade ? "info" : "ok", upgrade ? "没有发现其他问题" : "没有发现问题", view.tasks.error ? "" : open.length
       ? `现在有 ${open.length} 条任务未结束，其中 ${open.filter((task) => TASK_SENT.has(task.state)).length} 条已发出、在等回复。`
       : "现在没有未结束的任务。"));
     return section;

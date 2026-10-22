@@ -3,12 +3,14 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 
+from agent_context_hub.domain.errors import HubError
 from agent_context_hub.domain.message_routes import RouteError
 
 TASK_SCRIPT = r"""
@@ -191,27 +193,78 @@ def same_task(actual: str, expected: str) -> bool:
         return False
 
 
+SCHEDULER_PARENT_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$p = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$parentId = [uint32]$p.parent_pid
+$service = Get-CimInstance Win32_Service -Filter "Name = 'Schedule'"
+$process = Get-CimInstance Win32_Process -Filter ('ProcessId = ' + $parentId)
+if ($null -eq $service -or $null -eq $process) { throw 'parent_unavailable' }
+@{service_name=[string]$service.Name; service_pid=[int]$service.ProcessId;
+  service_state=[string]$service.State; service_path=[string]$service.PathName;
+  process_pid=[int]$process.ProcessId; process_name=[string]$process.Name;
+  started_at=$process.CreationDate.ToFileTimeUtc()} | ConvertTo-Json -Compress
+"""
+
+
+def scheduler_service_parent(
+    evidence: dict[str, Any], parent_pid: int, own_started_at: int, system: Path
+) -> tuple[Path, int]:
+    """Only the SCM's running Schedule process can substitute for a protected parent handle."""
+    started = evidence.get("started_at")
+    command = evidence.get("service_path", "")
+    match = re.match(r'(?i)(?:"([^\"]+\.exe)"|(\S+\.exe))(?:\s|$)', str(command))
+    image = Path(match.group(1) or match.group(2)) if match else None
+    if (
+        evidence.get("service_name") != "Schedule"
+        or evidence.get("service_state") != "Running"
+        or evidence.get("service_pid") != parent_pid
+        or evidence.get("process_pid") != parent_pid
+        or str(evidence.get("process_name")).casefold() != "svchost.exe"
+        or type(started) is not int
+        or not 0 < started <= own_started_at
+        or image is None
+        or image.resolve() != (system / "svchost.exe").resolve()
+    ):
+        raise RouteError("service_origin_unverified")
+    return image, started
+
+
 def scheduler_origin() -> dict[str, object]:
     from .codex_host import image_path
     from .windows_process import process_info
 
     if os.name != "nt":
         raise RouteError("service_origin_unverified")
-    parent = Path(image_path(os.getppid()))
+    own = process_info(os.getpid())
+    parent_pid = os.getppid()
     system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    source = "process_handle"
+    try:
+        parent = Path(image_path(parent_pid))
+        ancestor_started = process_info(parent_pid).started_at
+    except RouteError, HubError:
+        # Protected system svchost may deny OpenProcess even QUERY_LIMITED_INFORMATION.
+        # Do not elevate or accept its name alone: pin the actual running Schedule service.
+        evidence = powershell_json(SCHEDULER_PARENT_SCRIPT, {"parent_pid": parent_pid})
+        parent, ancestor_started = scheduler_service_parent(
+            evidence, parent_pid, own.started_at, system
+        )
+        source = "schedule_service_cim"
     if parent.parent.resolve() != system.resolve() or parent.name.casefold() not in (
         "svchost.exe",
         "taskeng.exe",
         "taskhostw.exe",
     ):
         raise RouteError("service_origin_unverified")
-    own, ancestor = process_info(os.getpid()), process_info(os.getppid())
-    if ancestor.started_at > own.started_at:
+    if ancestor_started > own.started_at or os.getppid() != parent_pid:
         raise RouteError("service_origin_unverified")
     return {
         "pid": own.pid,
         "started_at": own.started_at,
-        "parent_pid": ancestor.pid,
+        "parent_pid": parent_pid,
+        "parent_started_at": ancestor_started,
         "parent_image": str(parent),
+        "parent_evidence": source,
         "interpreter": sys.executable,
     }
