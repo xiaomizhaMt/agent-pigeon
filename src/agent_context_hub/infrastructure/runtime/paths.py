@@ -68,4 +68,7 @@ class StoreLayout:
         if self.root.resolve() != self.root or package_cache_path(self.root.resolve()):
             raise HubError(ErrorCode.PATH_UNAVAILABLE)
         for name in ("objects", "manifests", "tmp", "backups", "logs", "drafts"):
-            self.child(name).mkdir(exist_ok=True)
+            child = self.child(name)
+            if child.is_symlink() or child.is_junction():
+                raise HubError(ErrorCode.PATH_UNAVAILABLE)
+            child.mkdir(exist_ok=True)

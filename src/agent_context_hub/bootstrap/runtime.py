@@ -6,7 +6,7 @@ import socket
 import sys
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from agent_context_hub.adapters.control_tickets import digest
@@ -44,9 +44,14 @@ from agent_context_hub.infrastructure.runtime.claude_peer import (
     LocalPeerMetadata,
     WindowsPeerVerifier,
 )
+from agent_context_hub.infrastructure.runtime.compatibility import (
+    QualificationGuard,
+    notice_callback,
+)
 from agent_context_hub.infrastructure.runtime.config import Settings, legacy_configuration
 from agent_context_hub.infrastructure.runtime.drafts import cleanup as cleanup_drafts
 from agent_context_hub.infrastructure.runtime.files import atomic_write, finish_io, json_bytes
+from agent_context_hub.infrastructure.runtime.human_observer import HumanMessageObserver
 from agent_context_hub.infrastructure.runtime.instance import StoreInstance
 from agent_context_hub.infrastructure.runtime.lease_secrets import Sha256LeaseDigests
 from agent_context_hub.infrastructure.runtime.message_acceptance import (
@@ -55,6 +60,7 @@ from agent_context_hub.infrastructure.runtime.message_acceptance import (
 )
 from agent_context_hub.infrastructure.runtime.message_contexts import MessageContexts
 from agent_context_hub.infrastructure.runtime.message_evidence import NativeMessageEvidence
+from agent_context_hub.infrastructure.runtime.native_versions import file_digest
 from agent_context_hub.infrastructure.runtime.paths import StoreLayout
 from agent_context_hub.infrastructure.runtime.primitives import (
     FileDiagnostics,
@@ -303,20 +309,36 @@ async def assembled(
             else None
         )  # B1.4 explicitly enables dispatch only after its client-load/acceptance approval.
         route_profiles = load_profiles(settings.messaging_profiles)
+        if settings.messaging_compatibility is not None:
+            route_profiles = replace(
+                route_profiles,
+                compatibility_path=str(settings.messaging_compatibility),
+                compatibility_sha256=file_digest(settings.messaging_compatibility)
+                if settings.messaging_compatibility.is_file()
+                else None,
+            )
         route_receivers = MessageReceivers(state, instance_id)
         route_directory = (
             InstalledRouteDirectory(current_clients, settings.messaging_projects)
             if isinstance(current_clients, LocalCurrentClients)
             else None
         )
+        route_ledger = SqliteMessageRoutes(state)
         session_messaging = (
             SessionMessaging(
                 route_directory,
-                SqliteMessageRoutes(state),
+                route_ledger,
                 MessageRouteCodec(),
                 NativeSessionTransport(route_receivers, route_profiles, objects),
                 SystemClock(),
                 RandomIds(),
+                human_observer=HumanMessageObserver(route_directory, route_ledger),
+                guard=QualificationGuard(
+                    layout,
+                    settings.messaging_compatibility,
+                    settings.messaging_profiles,
+                    notifier=notice_callback(layout),
+                ),
             )
             if route_directory is not None
             else None

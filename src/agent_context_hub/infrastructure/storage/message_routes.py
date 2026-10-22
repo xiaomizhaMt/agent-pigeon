@@ -3,12 +3,14 @@
 import hashlib
 import json
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 
 from pydantic import TypeAdapter, ValidationError
 
+from agent_context_hub.domain.human_messages import HumanCursor, HumanEvent
 from agent_context_hub.domain.message_routes import (
     CHAIN_BATCH,
     CallerOrigin,
@@ -20,6 +22,7 @@ from agent_context_hub.domain.message_routes import (
     RouteTask,
 )
 
+from . import human_budget
 from .sqlite import SqliteState
 
 TASK = TypeAdapter(RouteTask)
@@ -192,8 +195,8 @@ class SqliteMessageRoutes:
                         "(chain_id,root_session,root_turn,dispatch_limit) VALUES(?,?,?,?)",
                         (chain.chain_id, chain.root_session, chain.root_turn, CHAIN_BATCH),
                     )
-                    limit, reserved, used = db.execute(
-                        "SELECT dispatch_limit,reserved,used FROM messaging_chains "
+                    limit, reserved, used, epoch = db.execute(
+                        "SELECT dispatch_limit,reserved,used,budget_epoch FROM messaging_chains "
                         "WHERE chain_id=?",
                         (chain.chain_id,),
                     ).fetchone()
@@ -203,6 +206,7 @@ class SqliteMessageRoutes:
                         budget_reserved=reserve,
                         state="queued" if reserve else "budget_paused",
                         reason=None if reserve else "chain_budget_exhausted",
+                        budget_epoch=epoch,
                     )
                     if reserve:
                         self._budget(db, value, "reserve", 1)
@@ -227,36 +231,14 @@ class SqliteMessageRoutes:
                     "UPDATE messaging_tasks_v2 SET payload=? WHERE request_id=?",
                     (encode(value), value.request_id),
                 )
+                human_budget.enroll(db, value)
                 return value
 
         return await self.state._run(operation)
 
     @staticmethod
     def _budget(db: sqlite3.Connection, task: RouteTask, kind: str, amount: int) -> None:
-        if task.chain_id is None:
-            raise RouteError("origin_chain_unverified")
-        db.execute(
-            "INSERT INTO messaging_chain_events(chain_id,request_id,kind,amount) VALUES(?,?,?,?)",
-            (task.chain_id, task.request_id, kind, amount),
-        )
-        if kind == "reserve":
-            db.execute(
-                "UPDATE messaging_chains SET reserved=reserved+?,revision=revision+1 "
-                "WHERE chain_id=?",
-                (amount, task.chain_id),
-            )
-        elif kind == "consume":
-            db.execute(
-                "UPDATE messaging_chains SET reserved=reserved-1,used=used+1,"
-                "revision=revision+1 WHERE chain_id=?",
-                (task.chain_id,),
-            )
-        else:
-            db.execute(
-                "UPDATE messaging_chains SET reserved=reserved-1,revision=revision+1 "
-                "WHERE chain_id=?",
-                (task.chain_id,),
-            )
+        human_budget.budget_event(db, task, kind, amount)
 
     async def update(self, task: RouteTask) -> RouteTask:
         return await self.state._run(lambda: self._put(self.state._db(), task))
@@ -269,6 +251,13 @@ class SqliteMessageRoutes:
                 old = self._get(db, task.request_id)
                 if old.revision != task.revision:
                     raise RouteError("revision_conflict")
+                epoch = db.execute(
+                    "SELECT budget_epoch FROM messaging_chains WHERE chain_id=?", (old.chain_id,)
+                ).fetchone()
+                if epoch is None or epoch[0] != old.budget_epoch:
+                    raise RouteError("revision_conflict")
+                if old.chain_id in human_budget.blocked_chains(db):
+                    raise RouteError("human_message_scan_pending")
                 if (
                     old.permit_id is not None
                     or not old.budget_reserved
@@ -330,7 +319,8 @@ class SqliteMessageRoutes:
     @staticmethod
     def _chain(db: sqlite3.Connection, cid: str) -> dict[str, object]:
         row = db.execute(
-            "SELECT root_session,root_turn,dispatch_limit,reserved,used,revision "
+            "SELECT root_session,root_turn,dispatch_limit,reserved,used,revision,"
+            "budget_epoch,epoch_used_base,last_reset "
             "FROM messaging_chains WHERE chain_id=?",
             (cid,),
         ).fetchone()
@@ -347,7 +337,17 @@ class SqliteMessageRoutes:
         ).fetchone()[0]
         return dict(
             zip(
-                ("root_session", "root_turn", "limit", "reserved", "used", "revision"),
+                (
+                    "root_session",
+                    "root_turn",
+                    "limit",
+                    "reserved",
+                    "used",
+                    "revision",
+                    "budget_epoch",
+                    "epoch_used_base",
+                    "last_reset",
+                ),
                 row,
                 strict=True,
             ),
@@ -355,6 +355,12 @@ class SqliteMessageRoutes:
             paused_intents=paused,
             pending=pending,
             state="budget_paused" if paused else "waiting" if pending else "complete",
+            budget_mode="reset_to_12",
+            used_total=row[4],
+            used_in_epoch=row[4] - row[7],
+            remaining=max(0, row[2] - row[4]),
+            available_to_reserve=max(0, row[2] - row[4] - row[3]),
+            **{"last_reset": human_budget.reset_view(row[8])},
         )
 
     async def chains(self) -> tuple[dict[str, object], ...]:
@@ -368,36 +374,106 @@ class SqliteMessageRoutes:
     async def continue_chain(self, chain_id: str, revision: int) -> dict[str, object]:
         def operation() -> dict[str, object]:
             with transaction(self.state._db()) as db:
-                changed = db.execute(
-                    "UPDATE messaging_chains SET dispatch_limit=dispatch_limit+?,"
-                    "revision=revision+1 WHERE chain_id=? AND revision=?",
-                    (CHAIN_BATCH, chain_id, revision),
-                )
-                if changed.rowcount != 1:
+                row = db.execute(
+                    "SELECT revision FROM messaging_chains WHERE chain_id=?", (chain_id,)
+                ).fetchone()
+                if row is None or row[0] != revision:
                     raise RouteError("revision_conflict")
-                db.execute(
-                    "INSERT INTO messaging_chain_events(chain_id,kind,amount) VALUES(?,?,?)",
-                    (chain_id, "user_continue", CHAIN_BATCH),
+                human_budget.reset_budget(
+                    db,
+                    chain_id,
+                    {
+                        "kind": "panel",
+                        "at": time.time(),
+                        "source_session_id": None,
+                        "native_message_id": None,
+                        "event_key": f"panel:{revision}",
+                    },
+                    task_value,
+                    self._put,
                 )
-                self._reserve_paused(db, chain_id)
                 return self._chain(db, chain_id)
 
         return await self.state._run(operation)
 
     def _reserve_paused(self, db: sqlite3.Connection, chain_id: str) -> None:
-        limit, reserved, used = db.execute(
-            "SELECT dispatch_limit,reserved,used FROM messaging_chains WHERE chain_id=?",
+        limit, reserved, used, epoch = db.execute(
+            "SELECT dispatch_limit,reserved,used,budget_epoch "
+            "FROM messaging_chains WHERE chain_id=?",
             (chain_id,),
         ).fetchone()
         rows = db.execute(
             "SELECT payload FROM messaging_tasks_v2 WHERE chain_id=? AND "
             "state='budget_paused' ORDER BY sequence LIMIT ?",
-            (chain_id, limit - reserved - used),
+            (chain_id, max(0, limit - reserved - used)),
         )
         for row in list(rows):
-            task = task_value(row[0])
+            task = replace(task_value(row[0]), budget_epoch=epoch)
             self._budget(db, task, "reserve", 1)
             self._put(db, replace(task, state="queued", reason=None, budget_reserved=True))
+
+    async def human_cursors(self) -> tuple[tuple[RouteSession, HumanCursor], ...]:
+        return await self.state._run(lambda: human_budget.cursor_rows(self.state._db()))
+
+    async def uninitialized_members(self) -> tuple[RouteSession, ...]:
+        return await self.state._run(
+            lambda: tuple(
+                human_budget.SESSION.validate_json(r[0], strict=True)
+                for r in self.state._db().execute(
+                    "SELECT DISTINCT session_json FROM messaging_chain_members "
+                    "WHERE joined_offset<0"
+                )
+            )
+        )
+
+    async def initialize_human_cursor(self, session: RouteSession, cursor: HumanCursor) -> None:
+        def operation() -> None:
+            with transaction(self.state._db()) as db:
+                db.execute(
+                    "INSERT OR IGNORE INTO messaging_human_cursors VALUES(?,?,?,?,NULL)",
+                    (
+                        session.session_id,
+                        session.generation,
+                        json.dumps(asdict(session)),
+                        json.dumps(asdict(cursor)),
+                    ),
+                )
+                db.execute(
+                    "UPDATE messaging_chain_members SET joined_offset=? "
+                    "WHERE session_id=? AND generation=? AND joined_offset<0",
+                    (cursor.offset, session.session_id, session.generation),
+                )
+
+        await self.state._run(operation)
+
+    async def apply_human_events(
+        self,
+        session: RouteSession,
+        before: HumanCursor,
+        after: HumanCursor,
+        events: tuple[HumanEvent, ...],
+    ) -> None:
+        def operation() -> None:
+            with transaction(self.state._db()) as db:
+                human_budget.commit_events(
+                    db, session, before, after, events, task_value, self._put
+                )
+
+        await self.state._run(operation)
+
+    async def human_error(self, session: RouteSession, code: str) -> None:
+        await self.state._run(
+            lambda: self.state._db().execute(
+                "UPDATE messaging_human_cursors SET error=? WHERE session_id=? AND generation=?",
+                (code, session.session_id, session.generation),
+            )
+        )
+
+    async def human_blocked(self) -> set[str]:
+        return await self.state._run(lambda: human_budget.blocked_chains(self.state._db()))
+
+    async def human_issues(self) -> list[dict[str, object]]:
+        return await self.state._run(lambda: human_budget.scan_issues(self.state._db()))
 
     async def publish(self, group: ReplyGroup, notices: tuple[ReplyNotice, ...]) -> ReplyGroup:
         if hashlib.sha256(group.text.encode("utf-8")).hexdigest() != group.sha256:

@@ -149,6 +149,8 @@ class RouteTask:
     origin_candidates: tuple[str, ...] = ()
     execution_owner: str | None = None
     source_evidence: tuple[dict[str, object], ...] = ()
+    budget_epoch: int = 0
+    member_anchors: tuple[dict[str, object], ...] = ()
 
     def public(self) -> dict[str, object]:
         return {

@@ -372,5 +372,6 @@ def create_app(
         authorize,
         panel_authorize,
         mcp_authorize,
+        instance_id=instance_id,
     )
     return app

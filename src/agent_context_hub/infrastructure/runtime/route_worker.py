@@ -26,6 +26,7 @@ from agent_context_hub.domain.messaging import native_uuid
 from .claude_message_worker import WindowsMessagePipe
 from .claude_peer import claude_chain
 from .codex_host import DesktopPipe, verify_profile
+from .compatibility import verify_worker_qualification
 from .json_fields import JsonFields
 from .route_directory import codex_round_status
 from .route_profiles import RouteProfiles, verify_claude_profile
@@ -113,6 +114,7 @@ def claude_send(
         if value.permit_at is None or not 0 <= time.time() - value.permit_at <= 3:
             raise RouteError("permit_expired")
         verify_instance(instance)
+        verify_worker_qualification(profile.compatibility_path, profile.compatibility_sha256)
         attempted = True
         pipe.write(encoded)
         return {"state": "write_unconfirmed", "reason": None}
@@ -156,6 +158,8 @@ def execute(packet: dict[str, object], secrets: dict[str, str]) -> dict[str, obj
         json.dumps(packet.get("session")), strict=True, extra="forbid"
     )
     action = packet.get("action")
+    if action in ("send", "wake"):
+        verify_worker_qualification(profile.compatibility_path, profile.compatibility_sha256)
     if action == "wake":
         qualified = (
             profile.codex_qualified if session.endpoint == "codex" else profile.claude_qualified
@@ -174,6 +178,7 @@ def execute(packet: dict[str, object], secrets: dict[str, str]) -> dict[str, obj
         else:
             verify_claude_profile(profile)
         verify_instance(packet)
+        verify_worker_qualification(profile.compatibility_path, profile.compatibility_sha256)
         os.startfile(uri)
         return {"state": "waking", "reason": None}
     value: RouteTask | ReplyNotice | None = None
@@ -218,6 +223,7 @@ def execute(packet: dict[str, object], secrets: dict[str, str]) -> dict[str, obj
         if value.permit_at is None or not 0 <= time.time() - value.permit_at <= 3:
             raise RouteError("permit_expired")
         verify_instance(packet)
+        verify_worker_qualification(profile.compatibility_path, profile.compatibility_sha256)
         protocol.send(session.actor_id, value.envelope, mode, owner)
         return {"state": "write_unconfirmed", "reason": None}
     except RouteError as error:

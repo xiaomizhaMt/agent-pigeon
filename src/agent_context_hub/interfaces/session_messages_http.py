@@ -18,6 +18,7 @@ from agent_context_hub.domain.message_routes import (
     RouteError,
     RouteInput,
 )
+from agent_context_hub.infrastructure.runtime.compatibility import installation_view
 from agent_context_hub.infrastructure.runtime.message_contexts import (
     MessageContexts,
     cursor_decode,
@@ -98,6 +99,7 @@ def session_message_routes(
     authorize: Callable[[Request], None],
     panel_authorize: Callable[[Request], None],
     mcp_authorize: Callable[[Request], None],
+    instance_id: str = "",
 ) -> None:
     def available() -> SessionMessaging:
         if service is None:
@@ -220,6 +222,37 @@ def session_message_routes(
             ),
             "warnings": [engine.last_error] if engine.last_error else [],
             "wake_may_switch_window": True,
+            "budget_policy": {"mode": "reset_to_12", "batch": 12, "human_scope": "chain_members"},
+            "human_message_scan": engine.human_observer.view()
+            if engine.human_observer
+            else {
+                "state": "unconfigured",
+                "last_scan_at": None,
+                "issues": [],
+            },
+            "installation": installation_view(receivers.state.layout)
+            if receivers
+            else {
+                "state": "unmanaged",
+                "parts": {"service": False, "codex": False, "claude": False},
+            },
+            "service": {
+                "state": "running",
+                "instance_id": instance_id,
+            },
+            "upgrade": engine.guard.view()
+            if engine.guard
+            else {
+                "state": "unconfigured",
+                "sending_paused": True,
+                "reason": None,
+                "event_id": None,
+                "observed_at": None,
+                "summary": "尚未配置正式资格。",
+                "recheck_command": "agent-context-hub b upgrade inspect --json",
+                "baseline": [],
+                "current": [],
+            },
         }
 
     @app.get("/v2/messaging/sessions")
@@ -425,13 +458,24 @@ def session_message_routes(
         engine = available()
         if verifier is None or receivers is None or request.client is None:
             raise RouteError("receiver_identity_unverified")
-        lease = await verifier.presence(request.client.port, data.model_dump())
+        try:
+            lease = await verifier.presence(request.client.port, data.model_dump())
+        except RouteError as error:
+            if error.code != "outside_installed_project":
+                raise
+            return {
+                "state": "outside_installed_project",
+                "instance_id": receivers.instance_id,
+                "sending_enabled": False,
+                "retry_after": 60,
+            }
         await receivers.put(lease)
         capability = await engine.transport.capability(lease.session)
         return {
             "state": "online",
             "instance_id": lease.instance_id,
-            "sending_enabled": capability.qualification == "verified",
+            "sending_enabled": capability.qualification == "verified"
+            and (engine.guard is None or await engine.guard.check()),
             "profile": asdict(profiles),
         }
 

@@ -28,6 +28,14 @@ def items(value: object) -> list[object]:
     return cast(list[object], value) if isinstance(value, list) else []
 
 
+def manual_attribution(value: dict[str, object]) -> bool:
+    return (
+        value.get("turn_trigger") in ("composer", "queue", "edit_user_message")
+        and value.get("parent_turn_id") is None
+        and value.get("initiating_agent_path") is None
+    )
+
+
 def content_text(value: object) -> str:
     if isinstance(value, str):
         return value
@@ -538,9 +546,7 @@ def codex_caller(session: RouteSession, turn: str, rows: tuple[Record, ...]) -> 
             continue
         if data.get("type") == "message" and data.get("role") == "user":
             kinds = metadata.get("content_item_kinds")
-            if kinds is None or any(
-                isinstance(k, str) and k.startswith("user.") for k in items(kinds)
-            ):
+            if any(isinstance(k, str) and k.startswith("user.") for k in items(kinds)):
                 humans.append(str(data.get("id", turn)))
         if data.get("type") == "function_call_output" and data.get("namespace") in (
             "codex_app",
@@ -564,10 +570,6 @@ def codex_caller(session: RouteSession, turn: str, rows: tuple[Record, ...]) -> 
             tuple(v[1] for v in peers.values()),
             tuple(v[2] for v in peers.values()),
         )
-    if humans and all(
-        obj(s.get("turn_attribution")).get("turn_trigger") == "composer"
-        and obj(s.get("turn_attribution")).get("parent_turn_id") is None
-        for s in starts
-    ):
+    if humans and all(manual_attribution(obj(s.get("turn_attribution"))) for s in starts):
         return CallerOrigin(session, turn, humans[0], "human")
     raise RouteError("caller_context_unverified")

@@ -19,6 +19,8 @@ class RouteProfiles:
     claude_qualified: bool = False
     claude_desktop_path: str | None = None
     claude_cli_path: str | None = None
+    compatibility_path: str | None = None
+    compatibility_sha256: str | None = None
 
 
 def verify_claude_profile(profile: RouteProfiles) -> None:

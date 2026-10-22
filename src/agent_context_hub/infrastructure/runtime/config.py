@@ -24,6 +24,7 @@ class Settings:
     messaging_sha256: str | None = None
     messaging_projects: tuple[str, ...] = ()
     messaging_profiles: Path | None = None
+    messaging_compatibility: Path | None = None
 
     def __post_init__(self) -> None:
         if any(
@@ -32,6 +33,11 @@ class Settings:
         ):
             raise HubError(ErrorCode.CONFIGURATION)
         if self.messaging_profiles is not None and not self.messaging_profiles.is_absolute():
+            raise HubError(ErrorCode.CONFIGURATION)
+        if (
+            self.messaging_compatibility is not None
+            and not self.messaging_compatibility.is_absolute()
+        ):
             raise HubError(ErrorCode.CONFIGURATION)
         if (
             (self.messaging_manifest is None) != (self.messaging_sha256 is None)
@@ -100,6 +106,7 @@ def load_settings(
                 "messaging_acceptance",
                 "messaging_projects",
                 "messaging_profiles",
+                "messaging_compatibility",
             }:
                 raise HubError(ErrorCode.CONFIGURATION)
             values.update({k: v for k, v in data.items() if k != "format_version"})
@@ -181,6 +188,9 @@ def load_settings(
             tuple(string(x) for x in sequence(values.get("messaging_projects", []))),
             Path(string(values["messaging_profiles"]))
             if values.get("messaging_profiles")
+            else None,
+            Path(string(values["messaging_compatibility"]))
+            if values.get("messaging_compatibility")
             else None,
         )
     except (OSError, ValueError, KeyError, TypeError, HubError) as exc:

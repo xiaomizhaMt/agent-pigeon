@@ -5,6 +5,7 @@ from pathlib import Path
 
 from agent_context_hub import __version__
 from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.domain.message_routes import RouteError
 from agent_context_hub.infrastructure.runtime.config import Settings, load_settings
 from agent_context_hub.infrastructure.runtime.files import json_bytes
 from agent_context_hub.infrastructure.runtime.paths import StoreLayout
@@ -30,6 +31,9 @@ def _main() -> int:
     parser.add_argument("--store", type=Path)
     parser.add_argument("--config", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
+    from .b_cli import add_parser as add_b_parser
+
+    add_b_parser(commands)
     server = commands.add_parser("serve", help="启动本机服务；不安装客户端 hook")
     server.add_argument("--port", type=int)
     commands.add_parser("status", help="查看本地服务状态")
@@ -161,6 +165,10 @@ def _main() -> int:
     observe_identity.add_argument("probe_id")
     args = parser.parse_args()
     try:
+        if args.command == "b":
+            from .b_cli import dispatch as dispatch_b
+
+            return dispatch_b(args)
         package_file = Path(__file__).resolve()
         app_root = (
             package_file.parents[3] if package_file.parents[2].name == "src" else Path(sys.prefix)
@@ -286,6 +294,9 @@ def _main() -> int:
         return 0
     except KeyboardInterrupt:
         return 130
+    except RouteError as exc:
+        sys.stderr.buffer.write(json_bytes({"state": "blocked", "code": exc.code}))
+        return 1
     except HubError as exc:
         if args.command in ("hook", "native-hook"):
             if args.command == "native-hook" or args.enabled_scope:

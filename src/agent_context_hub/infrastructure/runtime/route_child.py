@@ -19,11 +19,14 @@ async def run_route_child(
         "import runpy,sys;sys.path.insert(0,sys.argv[1]);"
         "runpy.run_module('agent_context_hub.infrastructure.runtime.route_worker',run_name='__main__')"
     )
+    executable = sys.executable
+    if Path(executable).name.casefold() == "pythonw.exe":
+        executable = str(Path(executable).with_name("python.exe"))
     args = (
         (sys.executable, "message-route-worker")
         if getattr(sys, "frozen", False)
         else (
-            sys.executable,
+            executable,
             "-B",
             "-X",
             "utf8",

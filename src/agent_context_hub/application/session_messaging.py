@@ -15,7 +15,14 @@ from agent_context_hub.domain.message_routes import (
     RouteTask,
 )
 
-from .message_route_ports import RouteCodec, RouteDirectory, RouteLedger, RouteTransport
+from .message_route_ports import (
+    HumanMaintenance,
+    RouteCodec,
+    RouteDirectory,
+    RouteGuard,
+    RouteLedger,
+    RouteTransport,
+)
 from .ports import Clock, Identifiers
 
 TERMINAL = frozenset({"reply_received", "cancelled", "abandoned", "not_sent"})
@@ -53,6 +60,8 @@ class SessionMessaging:
         ids: Identifiers,
         *,
         poll_seconds: float = 2,
+        human_observer: HumanMaintenance | None = None,
+        guard: RouteGuard | None = None,
     ) -> None:
         self.directory, self.ledger, self.codec = directory, ledger, codec
         self.transport, self.clock, self.ids = transport, clock, ids
@@ -61,6 +70,8 @@ class SessionMessaging:
         self._lock = asyncio.Lock()
         self._waiters: set[str] = set()
         self.last_error: str | None = None
+        self.human_observer, self.guard = human_observer, guard
+        self.human_blocked: set[str] = set()
 
     async def current(self, session: RouteSession) -> RouteSession:
         now = await self.directory.identify(session.session_id)
@@ -102,6 +113,9 @@ class SessionMessaging:
             envelope,
             self.clock.now(),
             origin_candidates=candidates,
+            member_anchors=await self.human_observer.anchors((caller.session, receiver))
+            if self.human_observer is not None and chain is not None
+            else (),
         )
         return await self.task_view(await self.ledger.admit(task, chain))
 
@@ -356,8 +370,13 @@ class SessionMessaging:
         if self._lock.locked():
             return
         async with self._lock:
+            if self.human_observer is not None:
+                self.human_blocked = await self.human_observer.scan()
             tasks = await self.ledger.tasks()
             await self._observe(tasks)
+            if self.guard is not None and not await self.guard.check():
+                await self._notices(allow_new=False)
+                return
             tasks = await self.ledger.tasks()
             transmitted: set[str] = set()
             for task in tasks:
@@ -365,6 +384,7 @@ class SessionMessaging:
                     task.state not in ("queued", "blocked", "waking")
                     or task.permit_id is not None
                     or not task.budget_reserved
+                    or task.chain_id in self.human_blocked
                     or task.receiver.session_id in transmitted
                 ):
                     continue
@@ -390,6 +410,8 @@ class SessionMessaging:
                     if self.transport.is_pull(task.receiver):
                         continue
                     anchor = await self.transport.capture(task.receiver)
+                    if self.guard is not None and not await self.guard.check():
+                        break
                     permit = await self.ledger.permit(
                         task, str(self.ids.new()), self.clock.now(), anchor
                     )
@@ -418,7 +440,7 @@ class SessionMessaging:
                         )
             await self._notices()
 
-    async def _notices(self) -> None:
+    async def _notices(self, *, allow_new: bool = True) -> None:
         for notice in await self.ledger.notices():
             if notice.state == "issued" and notice.permit_id is not None:
                 try:
@@ -435,7 +457,11 @@ class SessionMessaging:
                         replace(notice, state="unknown", reason="notification_delivery_unconfirmed")
                     )
                 continue
-            if notice.permit_id is not None or notice.state not in ("pending", "blocked"):
+            if (
+                not allow_new
+                or notice.permit_id is not None
+                or notice.state not in ("pending", "blocked")
+            ):
                 continue
             if any(rid in self._waiters for rid in notice.request_ids):
                 continue
@@ -450,6 +476,8 @@ class SessionMessaging:
                 if self.transport.is_pull(notice.recipient):
                     continue
                 anchor = await self.transport.capture(notice.recipient)
+                if self.guard is not None and not await self.guard.check():
+                    return
                 permit = await self.ledger.notice_permit(notice, str(self.ids.new()), anchor)
                 permit = await self.ledger.notice_update(
                     replace(permit, permit_at=self.clock.now())
@@ -483,12 +511,17 @@ class SessionMessaging:
         """Issue a permit only when the verified receiver can spawn its own child now."""
         async with self._lock:
             await self.current(receiver)
+            if self.human_observer is not None:
+                self.human_blocked = await self.human_observer.scan()
+            if self.guard is not None and not await self.guard.check():
+                return None
             tasks = await self.ledger.tasks()
             for task in tasks:
                 if (
                     task.receiver.session_id != receiver.session_id
                     or task.permit_id is not None
                     or not task.budget_reserved
+                    or task.chain_id in self.human_blocked
                     or task.state not in ("queued", "blocked", "waking")
                 ):
                     continue
@@ -498,6 +531,8 @@ class SessionMessaging:
                 ready, _ = await self._ready(receiver, mode=task.mode)
                 if not ready:
                     continue
+                if self.guard is not None and not await self.guard.check():
+                    return None
                 permitted = await self.ledger.permit(
                     task,
                     str(self.ids.new()),
@@ -515,6 +550,8 @@ class SessionMessaging:
                     continue
                 ready, _ = await self._ready(receiver, mode="queue")
                 if not ready:
+                    return None
+                if self.guard is not None and not await self.guard.check():
                     return None
                 permitted_notice = await self.ledger.notice_permit(
                     notice, str(self.ids.new()), await self.transport.capture(receiver)

@@ -1,0 +1,66 @@
+# B 安装、服务与停用
+
+这些命令属于产品，不依赖实验目录或维护者的测试对话。目标为 Windows 的本地 Codex/Claude 桌面对话。先按 [环境说明](environment.md) 选择兼容的 Python 环境；命令不会安装或升级依赖。
+
+## 预览与分端安装
+
+源码用户在仓库中使用所选解释器；`$ProjectPython` 表示该解释器的绝对路径，不能替换成未经核对的全局 Python。已正常安装本包的用户可将命令前缀替换成 `agent-context-hub`。
+
+首次预览或升级核对时，两端桌面应用各保留一个正在运行的本地代码对话，以便读取实际使用的 CLI 和桌面程序。命令不会代为打开应用；没有唯一观察到程序时会报告 `binary_not_uniquely_observed`，不猜安装版本。
+
+```powershell
+& $ProjectPython -B -X utf8 scripts/run_hub.py b plan --project . --part service --json
+& $ProjectPython -B -X utf8 scripts/run_hub.py b plan --project . --part codex --json
+& $ProjectPython -B -X utf8 scripts/run_hub.py b plan --project . --part claude --json
+```
+
+plan 只读查看当前程序、代码和配置，返回组件的 `plan_sha256`、自有条目、计划任务 XML、文件前后哈希和目录创建清单。显式 `--out FILE` 可保存评审结果，文件必须尚不存在。不要把包含本机路径的计划提交到 Git。
+
+安装需先批准计划。各端协调者只执行自己获准的组件；服务由负责本机安装的操作者处理：
+
+```powershell
+& $ProjectPython -B -X utf8 scripts/run_hub.py b enable --project . --part service --expect-plan $ServicePlanHash --apply
+& $ProjectPython -B -X utf8 scripts/run_hub.py b enable --project . --part codex --expect-plan $CodexPlanHash --apply
+& $ProjectPython -B -X utf8 scripts/run_hub.py b enable --project . --part claude --expect-plan $ClaudePlanHash --apply
+```
+
+每个 hash 对应自己的组件。`--claude-scope local` 和 `--notifications off` 等选项在 plan 与 enable 时必须一致。客户端更新的无关使用统计不改变自有条目计划，但实际写入仍采用新读到的完整文件、独占锁和比较写入，保留其他字段。自有条目或关键环境变化会拒绝应用。
+
+服务首次安装使用 disabled 原生资格。两端安装完成后，按[升级复查流程](messaging-upgrades.md)核对并应用当前组合的正式资格；不能仅改一个 qualified=true 跳过核对。各端 MCP 配置均完成后，只需正常退出并重开两端一次。用状态核对加载、接收端和独立服务，不必发测试任务、粘贴准备标记或新建对话。
+
+## 配置与数据
+
+默认复用 `~/.agent-context-hub`。可在 `b` 前显式传入 `--store` 指定其他仓库外目录；全程使用同一个 store。配置、资格、安装状态都是该目录内的产品文件，运行只使用 objects/manifests/tmp/backups/logs/drafts 等标准目录，不扫描其下的开发资料。
+
+代码直接来自当前仓库或正常安装的包，不复制到用户数据目录。日志、原文快照、数据库和备份不放进 Git。CLI 不写项目的 `.mcp.json` 或 `.codex/config.toml`。
+
+Codex 自有条目写入用户级 config.toml；Claude 默认写入用户级 ~/.claude.json。可选择 local，只在该项目配置段添加条目，但其他工作目录/工作树可能不会加载。Hub 始终按真实项目元数据限定互发范围，用户级可见工具不等于跨项目授权。
+
+若同名条目/计划任务不属于当前安装，命令停止并报告冲突，不覆盖。部分安装使用 b-installation.json 记录步骤、期望值和备份，不会因一个永久认领文件而阻止后续核对恢复。
+
+## 独立后台服务
+
+服务由当前用户的 Task Scheduler 登录任务启动，InteractiveToken、LeastPrivilege，不存密码、不提权。使用同环境 pythonw 进入服务专用命令，先接好日志标准流；MCP 和需要管道输出的 worker 仍使用 python.exe。服务来源检查不允许它作为 Codex/Claude 子进程直接后台运行。
+
+```powershell
+& $ProjectPython -B -X utf8 scripts/run_hub.py b status --json
+& $ProjectPython -B -X utf8 scripts/run_hub.py b check --project . --json
+& $ProjectPython -B -X utf8 scripts/run_hub.py b service status
+& $ProjectPython -B -X utf8 scripts/run_hub.py b service restart
+```
+
+文件存在、组件 installed、服务 running 和目标在线是不同状态。第一次重开两端时应确认 Hub 的 instance_id/进程创建时间未随应用退出，当前用户任务来源正确。没有控制台窗口不证明它已经独立。
+
+服务崩溃后可由自己的任务有限重启；账本将已领取但结果不明的任务/通知记为 unknown，不自动重发。代码文件变化会暂停新投递；文档和私有测试资料不属于运行代码指纹。移动仓库或改变所选 Python 后，需要重新预览启动路径。
+
+## 停用与回退
+
+```powershell
+& $ProjectPython -B -X utf8 scripts/run_hub.py b disable --project . --part codex --apply
+& $ProjectPython -B -X utf8 scripts/run_hub.py b disable --project . --part claude --apply
+& $ProjectPython -B -X utf8 scripts/run_hub.py b disable --project . --part service --apply
+```
+
+独立操作者也可用 `--part all`，但协调 Agent 不能借它修改未获授权的另一端。关闭最后一个项目时先停止投递/服务，再移除自有条目和计划任务。多个项目共用服务时保留其他项目所需的组件。
+
+数据、回执、原文和备份保留。不会恢复整个旧客户端文件覆盖它后来新增的字段，不会删除开发资料或终止客户端应用。配置并发更新、自有条目被改过或权限不足时报告具体状态；先查看 status 和备份，再继续同一个安装/回退过程。

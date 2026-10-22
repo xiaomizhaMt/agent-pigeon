@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import os
 import secrets
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -33,6 +34,7 @@ class SessionClaudeReceiver:
         self._instance: str | None = None
         self._task: asyncio.Task[None] | None = None
         self._state: dict[str, object] = {"state": "starting", "sending_enabled": False}
+        self._retry_after = 0.0
 
     def registration(self) -> dict[str, object]:
         own = self._own.observe()
@@ -47,11 +49,14 @@ class SessionClaudeReceiver:
         return dict(self._state)
 
     async def tick(self) -> None:
-        registration = await asyncio.to_thread(self.registration)
         target = await asyncio.to_thread(connection, self.layout)
         if self._instance != target.instance_id:
             self._instance = target.instance_id
             self._lease = secrets.token_bytes(32)
+            self._retry_after = 0.0
+        if time.monotonic() < self._retry_after:
+            return
+        registration = await asyncio.to_thread(self.registration)
         body = {
             **registration,
             "lease_sha256": hashlib.sha256(self._lease).hexdigest(),
@@ -77,6 +82,10 @@ class SessionClaudeReceiver:
         presence = await request("/v2/messaging/receiver/presence", body)
         if presence.get("instance_id") != target.instance_id:
             raise RouteError("service_instance_changed")
+        if presence.get("state") == "outside_installed_project":
+            self._state = {"state": "outside_installed_project", "sending_enabled": False}
+            self._retry_after = time.monotonic() + 60
+            return
         self._state = {
             "state": "online",
             "sending_enabled": presence.get("sending_enabled") is True,
