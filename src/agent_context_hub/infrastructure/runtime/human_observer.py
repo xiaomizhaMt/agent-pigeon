@@ -13,6 +13,7 @@ from agent_context_hub.domain.human_messages import HumanCursor, HumanEvent
 from agent_context_hub.domain.message_routes import RouteError, RouteSession
 from agent_context_hub.infrastructure.storage.message_routes import SqliteMessageRoutes
 
+from .human_source import resumed_cursor, skip_snapshot, source_time
 from .route_directory import InstalledRouteDirectory
 from .route_sources import source_path
 
@@ -74,7 +75,13 @@ def read_human_batch(
         while offset < upper and offset - cursor.offset < CHUNK:
             raw = stream.readline(min(MAX_LINE + 1, upper - offset))
             if len(raw) > MAX_LINE:
-                raise RouteError("human_record_limit")
+                if session.endpoint != "codex":
+                    raise RouteError("human_record_limit")
+                skipped = skip_snapshot(stream, raw, upper - offset)
+                if skipped is None:
+                    break
+                offset += skipped
+                continue
             if not raw.endswith(b"\n"):
                 break
             try:
@@ -86,14 +93,19 @@ def read_human_batch(
             event = human_event(
                 session, record, turns, offset, offset + len(raw), hashlib.sha256(raw).hexdigest()
             )
-            if event:
+            if event and (
+                cursor.not_before is None
+                or source_time(event.timestamp) >= source_time(cursor.not_before)
+            ):
                 events.append(event)
             offset += len(raw)
         stream.seek(max(0, offset - 2048))
         tail = hashlib.sha256(stream.read(min(offset, 2048))).hexdigest()
         if path.stat().st_ino != stat.st_ino or os.fstat(stream.fileno()).st_size < upper:
             raise RouteError("human_source_changed")
-    return HumanCursor(stat.st_ino, offset, tail, turns, offset == upper), tuple(events)
+    return HumanCursor(
+        stat.st_ino, offset, tail, turns, offset == upper, cursor.not_before
+    ), tuple(events)
 
 
 class HumanMessageObserver:
@@ -116,18 +128,20 @@ class HumanMessageObserver:
             values.append({"session_id": session.session_id, "cursor": asdict(cursor)})
         return tuple(values)
 
-    async def _current(self, session: RouteSession) -> None:
+    async def _current(self, session: RouteSession) -> RouteSession:
         current = (
             await self.directory.identify(session.session_id, _include_permission=False)
             if isinstance(self.directory, InstalledRouteDirectory)
             else await self.directory.identify(session.session_id)
         )
-        if (current.generation, current.project_key, current.source_path) != (
+        if (current.generation, current.project_key) != (
             session.generation,
             session.project_key,
-            session.source_path,
         ):
             raise RouteError("human_source_changed")
+        if current.source_path != session.source_path and session.endpoint != "codex":
+            raise RouteError("human_source_changed")
+        return current
 
     async def scan(self) -> set[str]:
         pending_issues: list[dict[str, object]] = []
@@ -142,9 +156,18 @@ class HumanMessageObserver:
                 )
         for session, before in await self.ledger.human_cursors():
             try:
-                await self._current(session)
+                current = await self._current(session)
                 after, events = await asyncio.to_thread(read_human_batch, session, before)
                 await self.ledger.apply_human_events(session, before, after, events)
+                if current.source_path != session.source_path and after.caught_up:
+                    cursor = await asyncio.to_thread(resumed_cursor, session, current)
+                    if (await self._current(current)).source_path != current.source_path:
+                        raise RouteError("human_source_changed")
+                    confirmed, late = await asyncio.to_thread(read_human_batch, session, after)
+                    if confirmed != after:
+                        await self.ledger.apply_human_events(session, after, confirmed, late)
+                        continue
+                    await self.ledger.resume_human_source(session, current, after, cursor)
             except RouteError as error:
                 if error.code != "revision_conflict":
                     await self.ledger.human_error(session, error.code)

@@ -21,3 +21,5 @@ class HumanCursor:
     tail_hash: str
     turns: dict[str, dict[str, object]] = field(default_factory=dict)
     caught_up: bool = True
+    # On a verified Codex log switch, copied history cannot replenish a live chain.
+    not_before: str | None = None

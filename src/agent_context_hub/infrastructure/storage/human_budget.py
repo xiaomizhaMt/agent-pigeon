@@ -143,8 +143,9 @@ def commit_events(
         )
         members = db.execute(
             "SELECT chain_id FROM messaging_chain_members WHERE session_id=? AND generation=? "
-            "AND joined_offset>=0 AND joined_offset<=?",
-            (session.session_id, session.generation, event.start),
+            "AND joined_offset>=0 AND joined_offset<=? "
+            "AND json_extract(session_json,'$.source_path')=?",
+            (session.session_id, session.generation, event.start, session.source_path),
         ).fetchall()
         key = json.dumps(
             [session.session_id, session.generation, event.message_id], separators=(",", ":")
@@ -171,6 +172,63 @@ def commit_events(
             None if after.caught_up else "human_log_catching_up",
             session.session_id,
             session.generation,
+        ),
+    )
+
+
+def resume_source(
+    db: sqlite3.Connection,
+    previous: RouteSession,
+    current: RouteSession,
+    before: HumanCursor,
+    after: HumanCursor,
+) -> None:
+    """Switch one verified native session atomically; task/permit records stay untouched."""
+    row = db.execute(
+        "SELECT session_json,cursor_json FROM messaging_human_cursors "
+        "WHERE session_id=? AND generation=?",
+        (previous.session_id, previous.generation),
+    ).fetchone()
+    if (
+        row is None
+        or SESSION.validate_json(row[0], strict=True) != previous
+        or CURSOR.validate_json(row[1], strict=True) != before
+        or not before.caught_up
+        or current.session_id != previous.session_id
+        or current.generation != previous.generation
+        or after.not_before is None
+    ):
+        raise RouteError("revision_conflict")
+    members = db.execute(
+        "SELECT chain_id,joined_offset,session_json FROM messaging_chain_members "
+        "WHERE session_id=? AND generation=?",
+        (previous.session_id, previous.generation),
+    ).fetchall()
+    raw = json.dumps(asdict(current), ensure_ascii=False)
+    for cid, offset, member_raw in members:
+        member = SESSION.validate_json(member_raw, strict=True)
+        if member.source_path not in (previous.source_path, current.source_path) or offset < 0:
+            raise RouteError("human_source_changed")
+        db.execute(
+            "UPDATE messaging_chain_members SET joined_offset=?,session_json=? "
+            "WHERE chain_id=? AND session_id=? AND generation=?",
+            (
+                offset if member.source_path == current.source_path else 0,
+                raw,
+                cid,
+                previous.session_id,
+                previous.generation,
+            ),
+        )
+    db.execute(
+        "UPDATE messaging_human_cursors SET session_json=?,cursor_json=?,error=? "
+        "WHERE session_id=? AND generation=?",
+        (
+            raw,
+            json.dumps(asdict(after)),
+            "human_log_catching_up",
+            previous.session_id,
+            previous.generation,
         ),
     )
 

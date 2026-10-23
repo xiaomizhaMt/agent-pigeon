@@ -469,6 +469,19 @@ class SqliteMessageRoutes:
             )
         )
 
+    async def resume_human_source(
+        self,
+        previous: RouteSession,
+        current: RouteSession,
+        before: HumanCursor,
+        after: HumanCursor,
+    ) -> None:
+        def operation() -> None:
+            with transaction(self.state._db()) as db:
+                human_budget.resume_source(db, previous, current, before, after)
+
+        await self.state._run(operation)
+
     async def human_blocked(self) -> set[str]:
         return await self.state._run(lambda: human_budget.blocked_chains(self.state._db()))
 
