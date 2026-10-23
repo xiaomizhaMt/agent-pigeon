@@ -1,0 +1,60 @@
+"""Readable peer messages with a bounded, exact-body correlation footer."""
+
+import re
+
+from agent_context_hub.domain.message_routes import MAX_MESSAGE_BYTES, RouteSession
+
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+FOOTER = re.compile(
+    rf"\[ACH/3 (?P<kind>task|reply)=(?P<id>{UUID})"
+    rf"(?: for=(?P<request>{UUID}))? n=(?P<size>[1-9][0-9]{{0,3}})\]"
+)
+
+
+def source_label(session: RouteSession) -> str:
+    title = " ".join((session.title or "未命名对话").split())[:80]
+    scope = {"projectless": "（无项目）", "unknown": "（项目未知）"}.get(session.project_kind, "")
+    endpoint = "Codex" if session.endpoint == "codex" else "Claude"
+    return f"来自 {endpoint}「{title}」{scope}"
+
+
+def wrap(payload: str, kind: str, message_id: str, request: str | None = None) -> str:
+    # n counts Unicode characters in the exact preceding payload, including its separators.
+    # Native clients may add their own prefix/suffix. No start banner or JSON is needed.
+    payload += "\n\n"
+    reference = f" for={request}" if request is not None else ""
+    return f"{payload}[ACH/3 {kind}={message_id}{reference} n={len(payload)}]"
+
+
+def spans(text: str) -> list[tuple[int, int, dict[str, object]]]:
+    result = []
+    for match in FOOTER.finditer(text):
+        count = int(match["size"])
+        start, end = match.start() - count, match.end()
+        if (
+            start < 0
+            or count > MAX_MESSAGE_BYTES
+            or not text.startswith("来自 ", start)
+            or not text[start:match.start()].endswith("\n\n")
+            or len(text[start:end].encode("utf-8")) > MAX_MESSAGE_BYTES
+            or (match["kind"] == "reply") != (match["request"] is not None)
+        ):
+            continue
+        data: dict[str, object] = {
+            "format": "ach.peer/3",
+            "kind": "task" if match["kind"] == "task" else "reply_ready",
+        }
+        if match["kind"] == "task":
+            data["request_id"] = match["id"]
+        else:
+            data["notification_id"] = match["id"]
+            data["request_ids"] = [match["request"]]
+        result.append((start, end, data))
+    return result
+
+
+def preview(text: str, max_bytes: int = 768) -> tuple[str, bool]:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text, True
+    return raw[:max_bytes].decode("utf-8", errors="ignore"), False

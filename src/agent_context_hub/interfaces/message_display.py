@@ -1,0 +1,91 @@
+"""Small MCP views; the ledger and diagnostic HTTP views retain full evidence."""
+
+import ntpath
+
+from agent_context_hub.adapters.message_rounds import items, obj
+
+
+def reply_view(page: dict[str, object]) -> dict[str, object]:
+    result = {
+        "request_id": page["request_id"],
+        "text": page["text"],
+        "complete": page.get("next_cursor") is None,
+    }
+    if page.get("next_cursor") is not None:
+        result["next_cursor"] = page["next_cursor"]
+    if page.get("whole_reply_shared"):
+        result["shared"] = True
+        result["note"] = "共用回复，不保证每条消息都得到回答。"
+    return result
+
+
+def task_view(
+    result: dict[str, object], *, upgrade_paused: bool = False, human_blocked: bool = False,
+    upgrade_reason: object = None,
+) -> dict[str, object]:
+    task = obj(result.get("task"))
+    state = str(task["state"])
+    delivered = bool(task.get("native_root_id"))
+    labels = {
+        "queued": "已排队",
+        "waking": "正在唤醒对方",
+        "budget_paused": "额度用完，已暂停",
+        "blocked": "暂时受阻",
+        "not_sent": "未发出",
+        "unknown": "结果不明",
+        "cancelled": "已取消",
+        "abandoned": "已放弃观察",
+        "reply_received": "已回复",
+        "delivering": "发送中",
+        "delivered": "已送达",
+        "awaiting_reply": "已送达，等待回复" if delivered else "等待送达确认",
+    }
+    view: dict[str, object] = {
+        "request_id": task["request_id"],
+        "state": state,
+        "status": labels.get(state, state),
+        "can_resubmit": state == "not_sent",
+    }
+    mode = task.get("effective_mode")
+    if mode is not None:
+        view["delivery_mode"] = mode
+        if mode == "insert" and state in ("awaiting_reply", "delivered"):
+            view["status"] = "已插入，等待共用回复"
+    reason = task.get("reason")
+    if reason not in (None, "native_end_pending", "native_mode_changed"):
+        view["reason"] = reason
+    if state in ("queued", "waking", "blocked", "budget_paused"):
+        if upgrade_paused:
+            view.update(paused="upgrade", status="升级暂停", reason=upgrade_reason)
+        elif human_blocked:
+            view.update(paused="human_scan", status="人工消息读取受阻")
+        if task.get("queue_position") is not None:
+            view["queue_position"] = task["queue_position"]
+    if result.get("wait_reason") == "wait_timeout_task_retained":
+        view["timed_out"] = True
+    page = obj(result.get("reply_page"))
+    if page:
+        view.update(reply_view(page))
+    return view
+
+
+def peers_view(result: dict[str, object]) -> dict[str, object]:
+    peers = []
+    for item in items(result.get("sessions")):
+        session = obj(item)
+        project, route = obj(session.get("project")), obj(session.get("native_route"))
+        kind = project.get("kind")
+        label = {"projectless": "无项目", "unknown": "项目未知"}.get(str(kind))
+        label = label or ntpath.basename(str(project.get("directory", "")).rstrip("\\/"))
+        peer = {
+            "session_id": session["session_id"],
+            "endpoint": session["endpoint"],
+            "title": session.get("title"),
+            "project": label,
+            "runtime_status": session.get("runtime_status"),
+            "route": route.get("qualification"),
+        }
+        if route.get("reason") is not None:
+            peer["reason"] = route["reason"]
+        peers.append(peer)
+    return {"sessions": peers, "next_cursor": result.get("next_cursor")}

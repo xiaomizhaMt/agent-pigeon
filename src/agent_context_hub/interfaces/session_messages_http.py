@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from agent_context_hub.adapters.route_envelope import canonical, digest
 from agent_context_hub.application.session_messaging import SessionMessaging
 from agent_context_hub.domain.message_routes import (
+    RECEIVER_CLAIM_SECONDS,
     ReceiverLeaseV2,
     ReplyNotice,
     RouteError,
@@ -27,6 +28,8 @@ from agent_context_hub.infrastructure.runtime.message_contexts import (
 from agent_context_hub.infrastructure.runtime.route_caller import RouteCallerVerifier
 from agent_context_hub.infrastructure.runtime.route_profiles import RouteProfiles
 from agent_context_hub.infrastructure.storage.message_receivers import MessageReceivers
+
+from .message_display import peers_view, reply_view, task_view
 
 
 class Input(BaseModel):
@@ -381,9 +384,27 @@ def session_message_routes(
             data.arguments,
             require_origin=tool == "dispatch_task",
         )
-        args = data.arguments
+        detail = data.arguments.get("detail", False)
+        if type(detail) is not bool:
+            raise RouteError("invalid_input")
+        args = {k: v for k, v in data.arguments.items() if k != "detail"}
+
+        def display_task(result: dict[str, object]) -> dict[str, object]:
+            if detail:
+                return result
+            task = result.get("task")
+            chain = task.get("origin_chain_id") if isinstance(task, dict) else None
+            upgrade = engine.guard.view() if engine.guard else {}
+            return task_view(
+                result,
+                upgrade_paused=upgrade.get("sending_paused") is True,
+                upgrade_reason=upgrade.get("reason"),
+                human_blocked=isinstance(chain, str) and chain in engine.human_blocked,
+            )
+
         if tool == "list_message_peers":
-            return await sessions_page(args)
+            result = await sessions_page(args)
+            return result if detail else peers_view(result)
         if tool == "dispatch_task":
             seconds = args.get("wait_seconds", 0)
             if type(seconds) is not int or not 0 <= seconds <= 40:
@@ -396,18 +417,19 @@ def session_message_routes(
             except ValidationError, ValueError, TypeError:
                 raise RouteError("invalid_input") from None
             task = await engine.dispatch(caller, value)
-            return await engine.wait(caller, str(task["request_id"]), seconds)
+            return display_task(await engine.wait(caller, str(task["request_id"]), seconds))
         if tool == "await_reply":
             seconds = args.get("seconds", 40)
             if type(seconds) is not int:
                 raise RouteError("invalid_input")
-            return await engine.wait(caller, str(args.get("request_id", "")), seconds)
+            return display_task(await engine.wait(caller, str(args.get("request_id", "")), seconds))
         if tool == "read_reply":
             size = args.get("limit", 16384)
             cursor = args.get("cursor")
             if type(size) is not int or cursor is not None and not isinstance(cursor, str):
                 raise RouteError("invalid_input")
-            return await engine.read_reply(caller, str(args.get("request_id", "")), cursor, size)
+            result = await engine.read_reply(caller, str(args.get("request_id", "")), cursor, size)
+            return result if detail else reply_view(result)
         if contexts is None:
             raise RouteError("service_unavailable")
         cursor = args.get("cursor")
@@ -483,11 +505,16 @@ def session_message_routes(
 
     @app.post("/v2/messaging/receiver/claim")
     async def claim(data: ReceiverInput, request: Request) -> dict[str, object]:
+        deadline = time.monotonic() + RECEIVER_CLAIM_SECONDS  # Client HTTP timeout is 3s.
         lease = await authenticated_receiver(request, data.model_dump())
-        item = await available().claim_receiver(lease.session, lease.boot_id)
+        item = await available().claim_receiver(
+            lease.session, lease.boot_id, deadline=deadline, disconnected=request.is_disconnected
+        )
         return {
             "claim": asdict(item) if item else None,
             "notification": isinstance(item, ReplyNotice),
+            "reason": "receiver_claim_expired"
+            if item is None and time.monotonic() >= deadline else None,
         }
 
     @app.post("/v2/messaging/receiver/result")

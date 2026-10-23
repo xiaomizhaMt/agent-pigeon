@@ -12,6 +12,7 @@ OriginKind = Literal["human", "peer", "notification", "unknown"]
 MAX_MESSAGE_BYTES = 4096
 MAX_PAGE_BYTES = 16384
 CHAIN_BATCH = 12
+RECEIVER_CLAIM_SECONDS = 2.0
 
 
 class RouteError(Exception):
@@ -157,6 +158,7 @@ class RouteTask:
     source_evidence: tuple[dict[str, object], ...] = ()
     budget_epoch: int = 0
     member_anchors: tuple[dict[str, object], ...] = ()
+    receiver_result: tuple[str, str | None] | None = None
 
     def public(self) -> dict[str, object]:
         return {
@@ -183,6 +185,7 @@ class RouteTask:
             "coverage": "not_asserted",
             "independent_completion": False,
             "source_evidence": list(self.source_evidence),
+            "receiver_result": self.receiver_result,
         }
 
 
@@ -260,6 +263,7 @@ class ReplyNotice:
     anchor: dict[str, object] = field(default_factory=dict)
     permit_at: float | None = None
     execution_owner: str | None = None
+    receiver_result: tuple[str, str | None] | None = None
 
 
 @dataclass(frozen=True)

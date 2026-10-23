@@ -15,7 +15,7 @@ from agent_context_hub.domain.message_routes import (
     RouteTask,
 )
 
-from .route_envelope import PREFIX, SUFFIX, decode_peer, digest
+from .route_envelope import digest, extract_peer
 
 Record = tuple[dict[str, object], dict[str, object]]
 
@@ -403,12 +403,11 @@ def observe_rounds(
 
 
 def peer_reference(text: object) -> tuple[str, str, str] | None:
-    value = decode_peer(text)
-    if value is None or not isinstance(text, str):
+    parsed = extract_peer(text)
+    if parsed is None:
         return None
-    start = text.index(PREFIX)
-    end = text.index(SUFFIX) + len(SUFFIX)
-    body_hash = hashlib.sha256(text[start:end].encode()).hexdigest()
+    value, body = parsed
+    body_hash = hashlib.sha256(body.encode()).hexdigest()
     kind = value.get("kind")
     rid = value.get("request_id" if kind == "task" else "notification_id")
     if kind not in ("task", "reply_ready") or not isinstance(rid, str):
@@ -515,6 +514,7 @@ def arguments_match(tool: str, recorded: dict[str, object], actual: dict[str, ob
         "last_turns": 10,
         "max_bytes": 16384,
         "include_offline": True,
+        "detail": False,
     }
     if tool == "read_reply":
         defaults["limit"] = 16384

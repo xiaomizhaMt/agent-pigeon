@@ -244,7 +244,8 @@ class SqliteMessageRoutes:
         return await self.state._run(lambda: self._put(self.state._db(), task))
 
     async def permit(
-        self, task: RouteTask, permit_id: str, now: float, anchor: dict[str, object]
+        self, task: RouteTask, permit_id: str, now: float, anchor: dict[str, object],
+        *, deadline: float | None = None, execution_owner: str | None = None,
     ) -> RouteTask:
         def operation() -> RouteTask:
             with transaction(self.state._db()) as db:
@@ -269,6 +270,8 @@ class SqliteMessageRoutes:
                     (old.receiver.session_id,),
                 ).fetchone():
                     raise RouteError("receiver_writing")
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise RouteError("receiver_claim_expired")
                 self._budget(db, old, "consume", 1)
                 return self._put(
                     db,
@@ -280,6 +283,7 @@ class SqliteMessageRoutes:
                         reason=None,
                         anchor=anchor,
                         budget_reserved=False,
+                        execution_owner=execution_owner,
                     ),
                 )
 
@@ -624,7 +628,9 @@ class SqliteMessageRoutes:
         return await self.state._run(lambda: self._notice_put(self.state._db(), notice))
 
     async def notice_permit(
-        self, notice: ReplyNotice, permit_id: str, anchor: dict[str, object]
+        self, notice: ReplyNotice, permit_id: str, anchor: dict[str, object],
+        *, deadline: float | None = None, execution_owner: str | None = None,
+        now: float | None = None,
     ) -> ReplyNotice:
         def operation() -> ReplyNotice:
             with transaction(self.state._db()) as db:
@@ -637,12 +643,74 @@ class SqliteMessageRoutes:
                 old = NOTICE.validate_json(row[0], strict=True, extra="forbid")
                 if old.revision != notice.revision or old.permit_id is not None:
                     raise RouteError("permit_unavailable")
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise RouteError("receiver_claim_expired")
                 return self._notice_put(
                     db,
-                    replace(old, state="issued", permit_id=permit_id, anchor=anchor, reason=None),
+                    replace(
+                        old, state="issued", permit_id=permit_id, anchor=anchor, reason=None,
+                        execution_owner=execution_owner, permit_at=now,
+                    ),
                 )
 
         return await self.state._run(operation)
+
+    async def record_receiver_result(
+        self, receiver: RouteSession, owner: str, item_id: str, permit_id: str,
+        state: str, reason: str | None, *, notification: bool = False,
+    ) -> None:
+        if state not in ("not_sent", "write_unconfirmed", "unknown"):
+            raise RouteError("invalid_input")
+        report = state, reason
+
+        def operation() -> None:
+            with transaction(self.state._db()) as db:
+                if notification:
+                    row = db.execute(
+                        "SELECT payload FROM messaging_notifications WHERE notification_id=?",
+                        (item_id,),
+                    ).fetchone()
+                    if row is None:
+                        raise RouteError("not_found")
+                    value: RouteTask | ReplyNotice = NOTICE.validate_json(
+                        row[0], strict=True, extra="forbid"
+                    )
+                else:
+                    value = self._get(db, item_id)
+                target = value.recipient if isinstance(value, ReplyNotice) else value.receiver
+                if (
+                    (target.session_id, target.generation)
+                    != (receiver.session_id, receiver.generation)
+                    or value.execution_owner != owner
+                    or value.permit_id != permit_id
+                ):
+                    raise RouteError("permit_unavailable")
+                if value.receiver_result is not None:
+                    if value.receiver_result != report:
+                        raise RouteError("receiver_result_conflict")
+                    return  # An acknowledgement can be lost; identical reporting is idempotent.
+                if isinstance(value, ReplyNotice):
+                    updated_notice = replace(value, receiver_result=report)
+                    if value.state in ("issued", "unknown"):
+                        updated_notice = replace(
+                            updated_notice,
+                            state="issued" if state == "write_unconfirmed" else state,
+                            reason=reason,
+                        )
+                    self._notice_put(db, updated_notice)
+                else:
+                    updated_task = replace(value, receiver_result=report)
+                    if value.state in ("delivering", "unknown") and value.reply_group_id is None:
+                        # Native proof takes precedence over a late contradictory executor result.
+                        if value.native_input is None:
+                            updated_task = replace(
+                                updated_task,
+                                state="awaiting_reply" if state == "write_unconfirmed" else state,
+                                reason=reason,
+                            )
+                    self._put(db, updated_task)
+
+        await self.state._run(operation)
 
     async def wake_view(self, session: RouteSession) -> dict[str, object]:
         def operation() -> dict[str, object]:
