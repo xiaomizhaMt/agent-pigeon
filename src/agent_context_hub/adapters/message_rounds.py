@@ -236,6 +236,36 @@ def claude_final(
     return uid, text, proof
 
 
+def codex_completion_matches(text: str, summary: object) -> bool:
+    if summary is None or summary == text:
+        return True
+    opening, closing = "<oai-mem-citation>", "</oai-mem-citation>"
+    if not isinstance(summary, str) or text.count(opening) != 1 or text.count(closing) != 1:
+        return False
+    start = text.index(opening)
+    end = text.index(closing) + len(closing)
+    if end <= start or not text[:start].strip() or text[end:].strip():
+        return False
+    footer = text[start:end]
+    if len(footer) > 65536 or "<!" in footer or "<?" in footer:
+        return False
+    try:
+        root = ET.fromstring(footer)
+    except ET.ParseError:
+        return False
+    # Codex's completion summary can omit this structured trailing citation block.
+    # Compare everything else exactly; the returned reply and its evidence remain intact.
+    if (
+        root.tag != "oai-mem-citation"
+        or root.attrib
+        or (root.text or "").strip()
+        or [child.tag for child in root] != ["citation_entries", "rollout_ids"]
+        or any(child.attrib or len(child) or (child.tail or "").strip() for child in root)
+    ):
+        return False
+    return summary == text[:start] + text[end:]
+
+
 def codex_final(
     rows: tuple[Record, ...], turn: str
 ) -> tuple[str, str, tuple[dict[str, object], ...]] | None:
@@ -264,7 +294,9 @@ def codex_final(
     if len(finals) != 1 or not endings:
         return None
     uid, (text, proof) = next(iter(finals.items()))
-    if any(data.get("last_agent_message") not in (None, text) for data, _ in endings):
+    if any(
+        not codex_completion_matches(text, data.get("last_agent_message")) for data, _ in endings
+    ):
         raise RouteError("native_final_conflict")
     return uid, text, (proof, endings[-1][1])
 
