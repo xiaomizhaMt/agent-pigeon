@@ -52,7 +52,8 @@ def create_server(
             )
             + "Tool success is not a native receipt. Never claim the entire history "
             "was read when a continuation cursor remains. "
-            "Mode B: installed project conversations can communicate without joining or binding. "
+            "Mode B: verified local conversations can communicate across projects, including "
+            "projectless conversations, without joining or binding. "
             "Queue is default; inserts share a busy receiver's whole-round reply, "
             "or send directly in the same conversation if it is idle. "
             "There is no per-task coverage promise. "

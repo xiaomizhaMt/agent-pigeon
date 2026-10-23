@@ -51,14 +51,16 @@ class RouteSession:
     observed_at: float | None = None
     permission_mode: str | None = None
     permission_at: float | None = None
+    project_kind: Literal["project", "projectless", "unknown"] = "project"
 
     def __post_init__(self) -> None:
         if (
             self.session_id != session_key(self.endpoint, self.actor_id)
             or not native_uuid(self.native_id)
-            or not all(
-                (self.project_key, self.project_directory, self.generation, self.source_path)
-            )
+            or not all((self.project_key, self.generation, self.source_path))
+            or self.project_kind not in ("project", "projectless", "unknown")
+            or self.project_kind == "project"
+            and not self.project_directory
         ):
             raise HubError(ErrorCode.INVALID_INPUT)
 
@@ -67,7 +69,11 @@ class RouteSession:
             "session_id": self.session_id,
             "endpoint": self.endpoint,
             "title": self.title,
-            "project": {"key": self.project_key, "directory": self.project_directory},
+            "project": {
+                "key": self.project_key,
+                "directory": self.project_directory if self.project_kind == "project" else None,
+                "kind": self.project_kind,
+            },
             "runtime_generation": self.generation,
             "runtime_status": self.runtime_status,
             "runtime_evidence": {"observed_at": self.observed_at},

@@ -26,6 +26,7 @@ from agent_context_hub.domain.messaging_peers import (
 )
 
 from .json_fields import JsonFields
+from .source_files import native_read_path
 from .windows_process import ProcessInfo, ancestry, connection_owner, process_info, unverified
 
 
@@ -136,6 +137,7 @@ def last_permission(home: Path, cwd: str, native_id: str, now: float) -> Permiss
     name = re.sub(r"[^a-zA-Z0-9]", "-", cwd)
     path = home / ".claude" / "projects" / name / (native_id + ".jsonl")
     try:
+        path = native_read_path(path)
         checked_path(path)
         with path.open("rb") as stream:
             stream.seek(0, 2)

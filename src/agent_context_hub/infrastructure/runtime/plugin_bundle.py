@@ -34,11 +34,11 @@ Keep current business input intact. Do not ask another model to run it automatic
 
 MESSAGE_SKILL = """---
 name: context-hub
-description: Message native conversations in an installed project and retrieve original replies.
+description: Message local native conversations across projects and retrieve original replies.
 ---
 
-Use the project's agent_context_hub_b MCP server. Installing B for a project allows its present
-and future conversations to exchange tasks, forward work and receive result notifications.
+Use the agent_context_hub_b MCP server. Installing B allows verified local conversations,
+including different projects and projectless chats, to exchange tasks and receive replies.
 There is no enrollment or pair binding. list_message_peers finds names; dispatch_task requires
 the exact session_id. Never guess between duplicate names. Use one stable request_key per task.
 Queue is the default; insert shares a busy receiver's current round and its final reply.
@@ -135,7 +135,7 @@ def preview(
     manifest = {
         "name": OWNER + "-b" if messaging else OWNER,
         "version": "0.1.0",
-        "description": "安装项目内双向传话、排队、原文与整轮回复；无需加入或绑定。"
+        "description": "本机对话跨项目双向传话、排队、原文与整轮回复；支持无项目对话。"
         if messaging
         else "本机原文归档与有证据的顺序接续。用户选择在本机面板完成。",
     }

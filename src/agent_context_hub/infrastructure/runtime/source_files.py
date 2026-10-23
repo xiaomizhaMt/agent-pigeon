@@ -3,6 +3,7 @@
 import asyncio
 import ctypes
 import hashlib
+import ntpath
 import os
 import stat
 from collections.abc import AsyncIterator
@@ -16,6 +17,26 @@ from agent_context_hub.domain.errors import ErrorCode, HubError
 from .files import finish_io
 
 CHUNK_BYTES = 1024 * 1024
+
+
+def native_read_path(path: Path) -> Path:
+    """Use Windows long-path I/O for an already resolved local path, without changing its key."""
+    raw = str(path)
+    if os.name != "nt" or len(raw.encode("utf-16-le", "surrogatepass")) // 2 < 260:
+        return path
+    if (
+        len(path.drive) != 2
+        or path.drive[1] != ":"
+        or not path.drive[0].isascii()
+        or not path.drive[0].isalpha()
+        or path.root != "\\"
+        or any(part in (".", "..") for part in path.parts)
+        or ntpath.isreserved(raw)
+        or ntpath.normpath(raw) != raw
+        or any(0xD800 <= ord(c) <= 0xDFFF for c in raw)
+    ):
+        raise HubError(ErrorCode.PATH_UNAVAILABLE)
+    return Path("\\\\?\\" + raw)
 
 
 def shared_read(path: Path) -> BinaryIO:
@@ -36,7 +57,7 @@ def shared_read(path: Path) -> BinaryIO:
         wintypes.HANDLE,
     )
     create.restype = wintypes.HANDLE
-    handle = create(str(path), 0x80000000, 7, None, 3, 0x08000000, None)
+    handle = create(str(native_read_path(path)), 0x80000000, 7, None, 3, 0x08000000, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -102,7 +123,7 @@ class BoundedReader:
                 previous.update(data[: max(0, previous_end - position)])
             position += len(data)
         current = observation(os.fstat(self.stream.fileno()))
-        located = observation(self.path.stat())
+        located = observation(native_read_path(self.path).stat())
         if (
             digest.digest() != self.digest.digest()
             or current.file_id != self.observation.file_id
@@ -150,6 +171,6 @@ async def open_bounded(locator: str) -> AsyncIterator[BoundedReader]:
 
 async def observe_file(locator: str) -> FileObservation:
     try:
-        return await asyncio.to_thread(lambda: observation(Path(locator).stat()))
+        return await asyncio.to_thread(lambda: observation(native_read_path(Path(locator)).stat()))
     except OSError as exc:
         raise HubError(ErrorCode.PATH_UNAVAILABLE) from exc

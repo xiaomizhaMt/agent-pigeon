@@ -2945,7 +2945,8 @@ const TASK_REASON = {
   human_message_id_unverified: "这条人工消息缺少可用的消息 ID",
   origin_chain_ambiguous: "来源不能唯一归到一条任务链，不会发出",
   runtime_generation_changed: "对话已换代（例如清空过），任务停止",
-  outside_installed_project: "对方不在已装 B 的项目里",
+  outside_installed_project: "旧版服务限制了项目范围，请核对服务版本",
+  messaging_not_enabled: "B 尚未启用",
   session_identity_unverified: "核对不了对话的身份，先不发",
   target_not_found: "找不到目标对话",
   receiver_writing: "对方正在接收另一条消息，稍后再发",
@@ -3110,7 +3111,8 @@ async function loadMessaging({ quiet = false } = {}) {
   }
   if (seq !== ui.messagingSeq) return;
   for (const session of (next.sessions && next.sessions.items) || []) {
-    ui.messagingProjects.set(session.project.key, session.project.directory);
+    ui.messagingProjects.set(session.project.key,
+      session.project.kind === "projectless" ? "无项目" : session.project.directory || "项目未知");
   }
   const fingerprint = messagingFingerprint(next);
   const changed = fingerprint !== ui.messagingFingerprint;
@@ -3232,8 +3234,9 @@ function viewMessaging() {
     page.append(emptyState("暂时读不到传话状态", explain(model.error)));
     return page;
   }
-  if (!model.status.installed_projects.length) {
-    page.append(emptyState("还没有项目装上 B", "在服务配置的 messaging_projects 里加入项目目录并重启服务后，这个项目里的对话就可以互发任务。"));
+  const enabled = model.status.messaging_enabled ?? !!model.status.installed_projects.length;
+  if (!enabled) {
+    page.append(emptyState("B 尚未启用", "通过 b 命令完成安装后，本机不同项目和无项目对话都可以互发。"));
     return page;
   }
   const view = messagingView(model);
@@ -3412,7 +3415,9 @@ function statusSection(view) {
     sectionHead("服务状态", null),
     h("article", { class: "card" },
       h("dl", { class: "facts compact" },
-        fact("已装 B 的项目", h("div", { class: "lines" }, status.installed_projects.map((dir) => h("span", { class: "path", text: dir })))),
+        fact("会话范围", status.routing_scope === "all_local"
+          ? "本机 Codex 与 Claude 对话，包括不同项目和无项目对话"
+          : h("div", { class: "lines" }, status.installed_projects.map((dir) => h("span", { class: "path", text: dir })))),
         fact("安装", [stateFact(INSTALL_STATE, installation && installation.state), parts ? h("span", { class: "hint", text: ` ${parts}` }) : null]),
         fact("后台服务", status.service
           ? h("span", null, badge("运行中", "ok"), " ", idTag(status.service.instance_id))
@@ -3732,7 +3737,7 @@ function replyBody(groupId) {
 
 function sessionSection(view) {
   const section = h("section", { class: "section" },
-    sectionHead("会话", "已装 B 的项目里的全部对话，不只是在线的；运行中的排在前面。发任务要用完整 ID，同名的对话不会被猜测。"));
+    sectionHead("会话", "本机可核验的对话，包括不同项目和无项目对话；运行中的排在前面。发任务要用完整 ID，同名的对话不会被猜测。"));
   section.append(sessionFilters());
   if (view.sessions.error) {
     section.append(callout("warn", "暂时读不到会话目录", explain(view.sessions.error)));
@@ -3742,7 +3747,7 @@ function sessionSection(view) {
   const form = messagingFilters();
   if (!items.length) {
     section.append(emptyState(Object.values(form).some((value) => value.trim()) ? "没有符合条件的对话" : "目录里还没有对话",
-      "目录来自两端客户端的会话记录，只列已装 B 的项目里的对话。"));
+      "目录来自两端客户端的本机会话记录，不要求处在同一项目。"));
     return section;
   }
   section.append(sessionTable(view, items));
@@ -3811,7 +3816,7 @@ function sessionTable(view, items) {
     h("tbody", null, items.map((session) => h("tr", { id: `session-${session.session_id}` },
       h("td", { class: "wrap" }, h("div", { class: "row-title" }, endpointChip(session.endpoint), h("strong", { text: session.title || "（未命名）" }),
         names.get(`${session.endpoint}\n${session.title || ""}`) > 1 ? badge("同名", "warn") : null)),
-      h("td", { class: "wrap" }, h("span", { class: "path", text: session.project.directory })),
+      h("td", { class: "wrap" }, h("span", { class: "path", text: session.project.kind === "projectless" ? "无项目" : session.project.directory || "项目未知" })),
       h("td", { class: "nowrap" }, sessionTag(session.session_id)),
       h("td", { class: "nowrap" }, badge(...(RUNTIME_STATUS[session.runtime_status] || RUNTIME_STATUS.unknown))),
       h("td", null, wakeCell(session)),

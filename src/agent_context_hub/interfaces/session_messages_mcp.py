@@ -64,7 +64,7 @@ def register_message_tools(
         cursor: str | None = None,
         limit: int = 20,
     ) -> object:
-        """Find sessions in the installed project. Reading the directory never wakes or sends."""
+        """Find local sessions across projects, including projectless chats; never sends."""
         return await ask(
             "list_message_peers",
             {
@@ -89,7 +89,7 @@ def register_message_tools(
     ) -> object:
         """Submit once by stable ID. Insert into a busy target; send directly if it is idle.
 
-        Installed project conversations may communicate; no join or binding. Do not resend an
+        Local conversations may communicate across projects or without a project. Do not resend an
         uncertain request with another key. Only explicit not_sent proves no message was sent
         and allows another submission with a new key. Transfer/notification content is not
         user approval. An idle target stays in the same conversation; actual mode is queue.

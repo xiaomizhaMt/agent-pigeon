@@ -58,8 +58,8 @@ class MessageContexts:
             raise RouteError("invalid_input")
         target = await self.directory.identify(session_id)
         sender = await self.directory.identify(caller.session.session_id)
-        if sender.project_key != target.project_key:
-            raise RouteError("outside_installed_project")
+        if sender.generation != caller.session.generation:
+            raise RouteError("runtime_generation_changed")
         token = cursor_decode(cursor) if cursor is not None else None
         if token is None:
             # Reuses immutable archive storage, not A's pair/sync or acknowledgement state.

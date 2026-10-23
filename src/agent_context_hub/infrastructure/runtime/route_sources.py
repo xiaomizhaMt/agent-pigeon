@@ -15,10 +15,11 @@ from agent_context_hub.adapters.message_rounds import (
 )
 from agent_context_hub.adapters.route_envelope import digest
 from agent_context_hub.domain.message_routes import CallerOrigin, RouteError, RouteSession
+from agent_context_hub.infrastructure.runtime.source_files import native_read_path
 
 
 def source_path(session: RouteSession) -> Path:
-    path = Path(session.source_path)
+    path = native_read_path(Path(session.source_path))
     if (
         not path.is_absolute()
         or path.suffix != ".jsonl"

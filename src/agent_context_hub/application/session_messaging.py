@@ -88,8 +88,6 @@ class SessionMessaging:
         receiver = await self.directory.identify(value.target_session_id)
         if receiver.session_id == caller.session.session_id:
             raise RouteError("self_target")
-        if receiver.project_key != caller.session.project_key:
-            raise RouteError("outside_installed_project")
         chain: ChainOrigin | None
         candidates: tuple[str, ...] = ()
         try:

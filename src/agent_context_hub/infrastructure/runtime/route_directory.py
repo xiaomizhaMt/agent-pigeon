@@ -1,4 +1,4 @@
-"""Native metadata directory limited by installed projects, without membership decisions."""
+"""Verified local native conversations. Installation records do not restrict project membership."""
 
 import asyncio
 import os
@@ -6,8 +6,13 @@ import re
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal, cast
 
-from agent_context_hub.adapters.projects import windows_directory
+from agent_context_hub.adapters.projects import (
+    logical_claude_path,
+    windows_directory,
+    workspace_key,
+)
 from agent_context_hub.domain.errors import HubError
 from agent_context_hub.domain.message_routes import (
     RouteError,
@@ -21,7 +26,7 @@ from agent_context_hub.infrastructure.client_projects import LocalClientProjects
 from agent_context_hub.infrastructure.native_clients import LocalCurrentClients
 from agent_context_hub.infrastructure.runtime.claude_peer import last_permission
 from agent_context_hub.infrastructure.runtime.native_paths import transcript_locator
-from agent_context_hub.infrastructure.runtime.route_sources import records
+from agent_context_hub.infrastructure.runtime.route_sources import records, source_path
 
 
 class InstalledRouteDirectory:
@@ -36,8 +41,7 @@ class InstalledRouteDirectory:
         self.metadata: LocalClientProjects = clients.projects
         self.projects = tuple(sorted(set(projects)))
         self.home = home or Path.home()
-        self._installed = {windows_directory(p) for p in self.projects}
-        if None in self._installed:
+        if any(windows_directory(p) is None for p in self.projects):
             raise RouteError("configuration")
 
     def installed_projects(self) -> tuple[str, ...]:
@@ -51,6 +55,8 @@ class InstalledRouteDirectory:
         _include_permission: bool = True,
     ) -> RouteSession:
         endpoint, actor = split_session(key)
+        if not self.projects:
+            raise RouteError("messaging_not_enabled")
         try:
             if _metadata is None:
                 with metadata_scope():
@@ -58,32 +64,43 @@ class InstalledRouteDirectory:
             else:
                 current = _metadata
             directory = current.project.directory
-            if current.project.kind != "project" or directory not in self._installed:
-                raise RouteError("outside_installed_project")
-            assert directory is not None
+            if current.identity.endpoint != endpoint:
+                raise RouteError("session_identity_unverified")
+            kind = cast(Literal["project", "projectless", "unknown"], current.project.kind)
             native = current.identity.session_id
             if endpoint == "codex":
-                path, activity = await asyncio.to_thread(self._codex_source, actor, directory)
+                await asyncio.to_thread(self._codex_local, actor)
+                path, activity = await asyncio.to_thread(self._codex_source, actor, directory or "")
+                working = current.project.display_directory or directory or ""
             else:
-                encoded = re.sub(
-                    r"[^a-zA-Z0-9]", "-", current.project.display_directory or directory
+                working, scratch = await asyncio.to_thread(
+                    self._claude_workspace, actor, native, current
                 )
+                if scratch:
+                    kind = "projectless"
+                encoded = re.sub(r"[^a-zA-Z0-9]", "-", working)
                 path = str(self.home / ".claude/projects" / encoded / (native + ".jsonl"))
-                activity = await asyncio.to_thread(
-                    lambda: Path(path).stat().st_mtime if Path(path).exists() else 0.0
-                )
+                activity = 0.0
             value = RouteSession(
                 key,
                 endpoint,
                 actor,
                 native,
-                "client-folder:" + directory,
-                current.project.display_directory or directory,
+                "client-folder:" + str(directory)
+                if kind == "project"
+                else ("client-projectless" if kind == "projectless" else "client-project-unknown"),
+                working,
                 native,
                 path,
                 current.title,
                 activity,
+                project_kind=kind,
             )
+            if not await asyncio.to_thread(lambda: source_path(value).is_file()):
+                raise RouteError("source_unverified")
+            if endpoint == "claude":
+                activity = await asyncio.to_thread(lambda: source_path(value).stat().st_mtime)
+                value = replace(value, last_activity=activity)
             if endpoint == "claude" and _include_permission:
                 import time
 
@@ -99,14 +116,84 @@ class InstalledRouteDirectory:
         except OSError, ValueError, sqlite3.Error, HubError:
             raise RouteError("session_identity_unverified") from None
 
+    def _claude_workspace(
+        self, actor: str, native: str, current: CurrentClient
+    ) -> tuple[str, bool]:
+        # Source identity is separate from A's stricter project-classification rules.
+        # Only a unique local desktop mapping can select a log under .claude/projects.
+        matches: list[tuple[str, bool]] = []
+        seen: set[Path] = set()
+        roots = self.metadata._roots()
+        for root in roots:
+            folder = root / "claude-code-sessions"
+            for path in self.clients._matching(folder, actor):
+                resolved = path.resolve()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                if not resolved.is_relative_to(folder.resolve()):
+                    raise RouteError("source_unverified")
+                data = self.metadata._read(path)
+                raw = data.get("originCwd")
+                normalized = windows_directory(raw)
+                if (
+                    data.get("sessionId") != actor
+                    or data.get("cliSessionId") != native
+                    or not isinstance(raw, str)
+                    or normalized is None
+                    or windows_directory(data.get("cwd")) != normalized
+                    or data.child("isRemote") is not None
+                    and data.get("isRemote") is not False
+                    or current.project.workspace_key is not None
+                    and (
+                        workspace_key(logical_claude_path(normalized))
+                        != current.project.workspace_key
+                    )
+                ):
+                    raise RouteError("source_unverified")
+                scratch_roots = [
+                    logical_claude_path(str(p).replace("/", "\\").lower())
+                    for candidate in roots
+                    for p in [
+                        candidate
+                        / "scratch-workspaces"
+                        / path.parent.parent.name
+                        / path.parent.name
+                    ]
+                ]
+                origin = logical_claude_path(normalized)
+                realpath = windows_directory(data.get("gitAnchorsFolderRealpath"))
+                scratch = (
+                    any(origin.startswith(p.rstrip("\\") + "\\") for p in scratch_roots)
+                    and realpath is not None
+                    and logical_claude_path(realpath) == origin
+                    and data.child("gitAnchors") is None
+                    and data.child("scratchPromptRecents") is not None
+                )
+                matches.append((raw, scratch))
+        if len(matches) != 1:
+            raise RouteError("source_unverified")
+        return matches[0]
+
+    def _codex_local(self, actor: str) -> None:
+        data = self.metadata._read(self.metadata.codex_state)
+        hosts = data.child("thread-project-membership-host-ids")
+        host = hosts.get(actor) if hosts is not None else None
+        assignments = data.child("thread-project-assignments")
+        assignment = assignments.child(actor) if assignments is not None else None
+        if host not in (None, "local") or (
+            assignment is not None and assignment.get("projectKind") != "local"
+        ):
+            raise RouteError("session_identity_unverified")
+
     def _codex_source(self, actor: str, directory: str) -> tuple[str, float]:
         database = self.metadata.codex_state.with_name("state_5.sqlite")
         with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
             row = db.execute(
                 "SELECT cwd,rollout_path,updated_at FROM threads WHERE id=?", (actor,)
             ).fetchone()
-        # Project membership came from native project metadata above; a managed
-        # worktree can legitimately have a different cwd from its saved project root.
+        # A local native thread ID and bounded native transcript root locate the source.
+        # cwd is not required to equal a saved project or installation directory.
         if row is None or not isinstance(row[0], str) or windows_directory(row[0]) is None:
             raise RouteError("session_identity_unverified")
         path = Path(transcript_locator(row[1]))
@@ -121,19 +208,17 @@ class InstalledRouteDirectory:
         if not self.projects:
             return ()
         with metadata_scope():
-            inventory = await LocalInventory(self.metadata).inventory(timeout=2)
+            return await self._sessions()
+
+    async def _sessions(self) -> tuple[RouteSession, ...]:
+        inventory = await LocalInventory(self.metadata).inventory(timeout=2)
         if not any(c.complete for c in inventory.coverage):
             raise RouteError("session_inventory_unavailable")
         if "duplicate_inventory_identity" in inventory.issues:
             raise RouteError("session_inventory_unavailable")
         output = []
         for member in inventory.members:
-            if (
-                member.actor is None
-                or member.identity is None
-                or not member.fields_trusted
-                or member.project.directory not in self._installed
-            ):
+            if member.actor is None or member.identity is None or not member.fields_trusted:
                 continue
             try:
                 current = CurrentClient(

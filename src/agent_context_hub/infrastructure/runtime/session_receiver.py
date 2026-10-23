@@ -82,8 +82,8 @@ class SessionClaudeReceiver:
         presence = await request("/v2/messaging/receiver/presence", body)
         if presence.get("instance_id") != target.instance_id:
             raise RouteError("service_instance_changed")
-        if presence.get("state") == "outside_installed_project":
-            self._state = {"state": "outside_installed_project", "sending_enabled": False}
+        if presence.get("state") in ("outside_installed_project", "messaging_not_enabled"):
+            self._state = {"state": presence["state"], "sending_enabled": False}
             self._retry_after = time.monotonic() + 60
             return
         self._state = {

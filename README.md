@@ -1,7 +1,7 @@
 # agent-context-hub
 
 **B 双向传话已完成当前版本组合的真实客户端验收；正式安装仍需先预览并核对本机资格。**
-项目内直接寻址、队列、共用回复和配置说明见 [B 传话说明](docs/messaging.md)。
+本机跨项目及无项目对话的直接寻址、队列、共用回复和配置说明见 [B 传话说明](docs/messaging.md)。
 启用、核对、停用见 [B 安装与服务](docs/messaging-setup.md)，客户端更新后见
 [B 升级适配](docs/messaging-upgrades.md)。产品命令不依赖维护者的私有测试包。
 以下配对与接续说明属于既有 A 路线，B 不需要加入或绑定。

@@ -116,6 +116,7 @@ def session_message_routes(
         elif error.code in (
             "receipt_not_owned",
             "outside_installed_project",
+            "messaging_not_enabled",
             "receiver_lease_unverified",
         ):
             status = 403
@@ -211,7 +212,9 @@ def session_message_routes(
         engine = available()
         return {
             "installed_projects": list(engine.directory.installed_projects()),
-            "consent": "installed_project",
+            "consent": "local_installation",
+            "routing_scope": "all_local",
+            "messaging_enabled": bool(engine.directory.installed_projects()),
             "requires_confirmation": False,
             "qualification_configured": {
                 "codex": profiles.codex_qualified,
@@ -380,7 +383,6 @@ def session_message_routes(
         )
         args = data.arguments
         if tool == "list_message_peers":
-            args = {**args, "project_key": caller.session.project_key}
             return await sessions_page(args)
         if tool == "dispatch_task":
             seconds = args.get("wait_seconds", 0)
@@ -461,10 +463,10 @@ def session_message_routes(
         try:
             lease = await verifier.presence(request.client.port, data.model_dump())
         except RouteError as error:
-            if error.code != "outside_installed_project":
+            if error.code != "messaging_not_enabled":
                 raise
             return {
-                "state": "outside_installed_project",
+                "state": "messaging_not_enabled",
                 "instance_id": receivers.instance_id,
                 "sending_enabled": False,
                 "retry_after": 60,
