@@ -30,7 +30,8 @@ def items(value: object) -> list[object]:
 
 def manual_attribution(value: dict[str, object]) -> bool:
     return (
-        value.get("turn_trigger") in ("composer", "queue", "edit_user_message")
+        value.get("turn_trigger")
+        in ("composer", "queue", "edit_user_message", "send_user_message_async_question")
         and value.get("parent_turn_id") is None
         and value.get("initiating_agent_path") is None
     )

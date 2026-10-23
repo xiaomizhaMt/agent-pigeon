@@ -74,6 +74,12 @@ def submission(target_id: str, envelope: RouteEnvelope, mode: str) -> tuple[str,
             "input": [],
             "toolOutput": output,
             "clientUserMessageId": envelope.message_id,
+            # The native steer handler reads restoreMessage.context even for tool output.
+            # Omit workspace, model and permission fields so the target retains its settings.
+            "restoreMessage": {
+                "id": envelope.message_id,
+                "context": {"turnTrigger": "agent_context_hub_message"},
+            },
         }
     raise RouteError("delivery_mode_unavailable")
 
