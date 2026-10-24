@@ -15,6 +15,7 @@ from agent_context_hub.domain.message_routes import (
     RouteTask,
 )
 
+from .codex_delegation import unbubble
 from .compact_peer import memory_citation_span
 from .route_envelope import digest, extract_peer
 
@@ -149,27 +150,32 @@ def codex_input(task: RouteTask, rows: tuple[Record, ...]) -> tuple[str, str, st
         if not contains_once(output, task.envelope.body):
             continue
         if data.get("namespace") == "agent_context_hub" and data.get("name") == "peer_message":
-            if output != task.envelope.body:
+            if output != task.envelope.body or unbubble(task.envelope.body) is not None:
                 raise RouteError("native_body_mismatch")
         elif data.get("namespace") == "codex_app" and data.get("name") == "send_message_to_thread":
-            # Existing native-delegation records remain readable. The new adapter uses
-            # its own namespace, never a fabricated Codex source identity.
             if not isinstance(output, str) or len(output) > 65536 or "<!" in output:
                 raise RouteError("native_input_unqualified")
-            try:
-                parsed = ET.fromstring(output)
-            except ET.ParseError:
-                raise RouteError("native_input_unqualified") from None
-            expected = task.anchor.get("native_source_id")
-            if expected is None and task.sender.endpoint == "codex":
-                expected = task.sender.actor_id
-            if (
-                parsed.tag != "codex_delegation"
-                or parsed.findtext("input") != task.envelope.body
-                or not expected
-                or parsed.findtext("source_thread_id") != expected
-            ):
-                raise RouteError("native_origin_mismatch")
+            bridge = unbubble(task.envelope.body)
+            if bridge is not None:
+                # This link is the receiver's UI anchor, not the real sender identity.
+                if output != task.envelope.body or bridge[0] != task.receiver.actor_id:
+                    raise RouteError("native_origin_mismatch")
+            else:
+                # Preserve old native-delegation sample receipts and their source check.
+                try:
+                    parsed = ET.fromstring(output)
+                except ET.ParseError:
+                    raise RouteError("native_input_unqualified") from None
+                expected = task.anchor.get("native_source_id")
+                if expected is None and task.sender.endpoint == "codex":
+                    expected = task.sender.actor_id
+                if (
+                    parsed.tag != "codex_delegation"
+                    or parsed.findtext("input") != task.envelope.body
+                    or not expected
+                    or parsed.findtext("source_thread_id") != expected
+                ):
+                    raise RouteError("native_origin_mismatch")
         else:
             raise RouteError("native_input_unqualified")
         turn = obj(data.get("internal_chat_message_metadata_passthrough")).get("turn_id")
@@ -453,6 +459,57 @@ def peer_reference(text: object) -> tuple[str, str, str] | None:
     return ("peer" if kind == "task" else "notification", rid, body_hash)
 
 
+def companion_human_root(
+    record: dict[str, object], index: dict[str, dict[str, object]], session: RouteSession
+) -> dict[str, object] | None:
+    """Cross only a native image companion and its same-session attachment chain."""
+    prompt = record.get("promptId")
+    if (
+        record.get("isMeta") is not True
+        or record.get("turnCompanion") is not True
+        or "origin" in record
+        or not isinstance(prompt, str)
+        or not prompt
+        or record.get("sessionId") != session.native_id
+        or record.get("isSidechain") is True
+        or record.get("isCompactSummary") is True
+        or record.get("promptSource") is not None
+        or record.get("turnOrigin") is not None
+    ):
+        return None
+    parent = str(record.get("parentUuid"))
+    seen = {str(record.get("uuid"))}
+    for _ in range(32):
+        current = index.get(parent)
+        if current is None or parent in seen:
+            return None
+        seen.add(parent)
+        if current.get("sessionId") != session.native_id or current.get("isSidechain") is True:
+            return None
+        if claude_prompt(current):
+            return current if (
+                current.get("promptId") == prompt
+                and obj(current.get("origin")).get("kind") == "human"
+                and current.get("isMeta") in (None, False)
+                and current.get("isCompactSummary") is not True
+                and current.get("promptSource") in ("sdk", "human", "user")
+                and current.get("turnOrigin") in ("human", "user")
+                and bool(items(current.get("imagePasteIds")))
+                and any(
+                    obj(b).get("type") == "image"
+                    for b in items(obj(current.get("message")).get("content"))
+                )
+            ) else None
+        if (
+            current.get("type") != "attachment"
+            or obj(current.get("attachment")).get("type") == "queued_command"
+            or current.get("promptId") not in (None, prompt)
+        ):
+            return None
+        parent = str(current.get("parentUuid"))
+    return None
+
+
 def claude_caller(
     session: RouteSession,
     rows: tuple[Record, ...],
@@ -498,6 +555,12 @@ def claude_caller(
                     raise RouteError("origin_chain_unverified")
                 peers.append(peer)
         if claude_prompt(current):
+            if current.get("isMeta") is True and current.get("turnCompanion") is True:
+                root = companion_human_root(current, index, session)
+                if root is None:
+                    raise RouteError("origin_chain_unverified")
+                current = root
+                continue
             root_id = str(current.get("uuid"))
             origin = obj(current.get("origin"))
             if origin.get("kind") == "peer":
@@ -596,6 +659,13 @@ def codex_caller(session: RouteSession, turn: str, rows: tuple[Record, ...]) -> 
         ):
             if data.get("name") not in ("peer_message", "send_message_to_thread"):
                 continue
+            bridge = unbubble(data.get("output"))
+            if bridge is not None and (
+                bridge[0] != session.actor_id
+                or data.get("namespace") != "codex_app"
+                or data.get("name") != "send_message_to_thread"
+            ):
+                raise RouteError("origin_chain_unverified")
             value = peer_reference(data.get("output"))
             if value is None:
                 raise RouteError("origin_chain_unverified")

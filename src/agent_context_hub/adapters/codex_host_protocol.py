@@ -7,6 +7,8 @@ from uuid import uuid4
 
 from agent_context_hub.domain.message_routes import MAX_MESSAGE_BYTES, RouteEnvelope, RouteError
 
+from .codex_delegation import unbubble
+
 
 def obj(value: object) -> dict[str, object]:
     return cast(dict[str, object], value) if isinstance(value, dict) else {}
@@ -48,9 +50,18 @@ def read_frame(channel: HostChannel) -> dict[str, object]:
 
 
 def submission(target_id: str, envelope: RouteEnvelope, mode: str) -> tuple[str, dict[str, object]]:
+    bridge = unbubble(envelope.body)
+    if (
+        bridge is None
+        and envelope.body.startswith("<codex_delegation>")
+        and "<ach_bridge" in envelope.body
+    ):
+        raise RouteError("native_input_unqualified")
+    if bridge is not None and bridge[0] != target_id:
+        raise RouteError("native_origin_mismatch")
     output = {
-        "namespace": "agent_context_hub",
-        "name": "peer_message",
+        "namespace": "codex_app" if bridge is not None else "agent_context_hub",
+        "name": "send_message_to_thread" if bridge is not None else "peer_message",
         "output": envelope.body,
         "retain": True,
     }

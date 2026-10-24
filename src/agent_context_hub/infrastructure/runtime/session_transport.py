@@ -1,6 +1,7 @@
 """Native transport composition. Qualification defaults off; installation grants no bypass."""
 
 import asyncio
+import os
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -154,11 +155,20 @@ class NativeSessionTransport:
         return RouteAttempt(state, reason if isinstance(reason, str) else None)
 
     async def observe(self, tasks: tuple[RouteTask, ...]) -> tuple[RouteObservation, ...]:
-        by_receiver: dict[str, list[RouteTask]] = {}
+        by_source: dict[tuple[str, str, str, int | None], list[RouteTask]] = {}
         for task in tasks:
-            by_receiver.setdefault(task.receiver.session_id, []).append(task)
+            # A conversation can rotate logs without changing its ID. Byte offsets and
+            # anchors from different physical sources must never be compared or shared.
+            receiver, inode = task.receiver, task.anchor.get("inode")
+            key = (
+                receiver.session_id,
+                receiver.generation,
+                os.path.normcase(receiver.source_path),
+                inode if type(inode) is int else None,
+            )
+            by_source.setdefault(key, []).append(task)
         results = []
-        for group in by_receiver.values():
+        for group in by_source.values():
             try:
                 if (await self.capability(group[0].receiver)).qualification != "verified":
                     raise RouteError("native_route_unverified")

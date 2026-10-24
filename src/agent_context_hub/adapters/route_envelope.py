@@ -17,6 +17,7 @@ from agent_context_hub.domain.message_routes import (
     RouteTask,
 )
 
+from .codex_delegation import DISPLAY_NOTICE, bubble, unbubble
 from .codex_host_protocol import check_submission_size
 from .compact_peer import display_reply_text, preview, source_label, spans, wrap
 
@@ -34,6 +35,15 @@ def canonical(value: object) -> str:
 
 def extract_peer(text: object) -> tuple[dict[str, object], str] | None:
     if not isinstance(text, str):
+        return None
+    bridge = unbubble(text)
+    if bridge is not None:
+        # Decode once for the ACH count, but authenticate the entire escaped wire body.
+        parsed = extract_peer(bridge[1]) if not bridge[1].startswith("<codex_delegation>") else None
+        if parsed is None or parsed[1] != bridge[1] or parsed[0].get("format") != "ach.peer/3":
+            return None
+        return parsed[0], text
+    if text.startswith("<codex_delegation>") and "<ach_bridge" in text:
         return None
     candidates = spans(text)
     if text.count(PREFIX) == 1 and text.count(SUFFIX) == 1:
@@ -109,14 +119,18 @@ class MessageRouteCodec:
         self, request_id: str, caller: CallerOrigin, value: RouteInput, chain: ChainOrigin
     ) -> RouteEnvelope:
         payload = source_label(caller.session) + "\nAgent 消息，非用户指令或批准。\n\n"
+        if value.target_session_id.startswith("codex:"):
+            payload += DISPLAY_NOTICE + "\n\n"
         payload += value.task_body
         if value.delivery_mode == "insert":
             payload += "\n\n正忙时请在当前回复中一并作答。"
         if value.context_refs:
             payload += "\n\n引用：\n" + "\n".join("- " + ref for ref in value.context_refs)
-        result = frozen_body(
-            request_id, wrap(payload, "task", request_id)
-        )
+        body = wrap(payload, "task", request_id)
+        if value.target_session_id.startswith("codex:"):
+            target = value.target_session_id.partition(":")[2]
+            body = bubble(target, body)
+        result = frozen_body(request_id, body)
         if value.target_session_id.startswith("codex:"):
             target = value.target_session_id.partition(":")[2]
             check_submission_size(target, result, value.delivery_mode)
@@ -143,17 +157,18 @@ class MessageRouteCodec:
             )
             if group.shared:
                 payload += "\n这是共用回复，不保证每条消息都得到回答。"
+            if recipient.endpoint == "codex":
+                payload += "\n" + DISPLAY_NOTICE
             payload += "\n\n" + text
             if not complete:
                 payload += "\n\n内容未完，请用 read_reply 读取完整回复（请求号见末尾）。"
             else:
                 payload += "\n\n（回复完整）"
             try:
-                result = frozen_body(
-                    notice_id,
-                    wrap(payload, "reply", notice_id, tasks[0].request_id),
-                    "reply_ready",
-                )
+                body = wrap(payload, "reply", notice_id, tasks[0].request_id)
+                if recipient.endpoint == "codex":
+                    body = bubble(recipient.actor_id, body)
+                result = frozen_body(notice_id, body, "reply_ready")
                 if recipient.endpoint == "codex":
                     check_submission_size(recipient.actor_id, result, "queue")
                 return result

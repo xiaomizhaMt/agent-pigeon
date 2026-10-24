@@ -46,6 +46,10 @@ If the receiver is idle, insert sends directly in the SAME conversation, with ac
 An available reply is not proof that every request was answered. Keep the whole shared reply
 and its shared note together; do not split it into independent successful receipts.
 Messages show source and text with a compact ACH/3 footer. Do not echo the footer in replies.
+Codex native bubbles use source_thread_id only as a UI self-link, never the sender/return address.
+The first line names the true sender; the native ChatGPT/Codex subtitle is fixed by the client.
+Reply normally and let B return the reply. Never dispatch to the self-link
+or count this Agent input as a human message.
 Tools return short status and reply text by default, hiding trailing Codex memory citations.
 Use detail=true for original reply text and full receipt, sender,
 member IDs, hashes and evidence; diagnostic panel endpoints retain the complete data.
