@@ -15,6 +15,7 @@ from agent_context_hub.domain.message_routes import (
     RouteTask,
 )
 
+from .compact_peer import memory_citation_span
 from .route_envelope import digest, extract_peer
 
 Record = tuple[dict[str, object], dict[str, object]]
@@ -34,6 +35,29 @@ def manual_attribution(value: dict[str, object]) -> bool:
         in ("composer", "queue", "edit_user_message", "send_user_message_async_question")
         and value.get("parent_turn_id") is None
         and value.get("initiating_agent_path") is None
+    )
+
+
+def unparented_resume(value: dict[str, object], turn: str) -> bool:
+    return (
+        value.get("turn_trigger") == "resume_interrupted_task"
+        and value.get("turn_id") == turn
+        and value.get("root_turn_id") == turn
+        and value.get("parent_turn_id") is None
+        and value.get("initiating_agent_path") is None
+    )
+
+
+def explicit_user_provenance(metadata: dict[str, object]) -> bool:
+    kinds = items(metadata.get("content_item_kinds"))
+    sources = items(metadata.get("content_item_metadata"))
+    if not kinds or len(kinds) != len(sources) or metadata.get("source") not in (None, "user"):
+        return False
+    return any(
+        isinstance(kind, str)
+        and kind.startswith("user.")
+        and obj(obj(source).get("provenance")).get("type") == "user"
+        for kind, source in zip(kinds, sources, strict=True)
     )
 
 
@@ -239,31 +263,12 @@ def claude_final(
 def codex_completion_matches(text: str, summary: object) -> bool:
     if summary is None or summary == text:
         return True
-    opening, closing = "<oai-mem-citation>", "</oai-mem-citation>"
-    if not isinstance(summary, str) or text.count(opening) != 1 or text.count(closing) != 1:
-        return False
-    start = text.index(opening)
-    end = text.index(closing) + len(closing)
-    if end <= start or not text[:start].strip() or text[end:].strip():
-        return False
-    footer = text[start:end]
-    if len(footer) > 65536 or "<!" in footer or "<?" in footer:
-        return False
-    try:
-        root = ET.fromstring(footer)
-    except ET.ParseError:
-        return False
-    # Codex's completion summary can omit this structured trailing citation block.
-    # Compare everything else exactly; the returned reply and its evidence remain intact.
-    if (
-        root.tag != "oai-mem-citation"
-        or root.attrib
-        or (root.text or "").strip()
-        or [child.tag for child in root] != ["citation_entries", "rollout_ids"]
-        or any(child.attrib or len(child) or (child.tail or "").strip() for child in root)
-    ):
-        return False
-    return summary == text[:start] + text[end:]
+    span = memory_citation_span(text)
+    return (
+        isinstance(summary, str)
+        and span is not None
+        and summary == text[:span[0]] + text[span[1]:]
+    )
 
 
 def codex_final(
@@ -570,6 +575,7 @@ def codex_caller(session: RouteSession, turn: str, rows: tuple[Record, ...]) -> 
         raise RouteError("caller_context_unverified")
     peers: dict[str, tuple[str, str, str]] = {}
     humans: list[str] = []
+    explicit_humans: list[str] = []
     for record, _ in rows:
         data = obj(record.get("payload"))
         if record.get("type") != "response_item":
@@ -581,6 +587,9 @@ def codex_caller(session: RouteSession, turn: str, rows: tuple[Record, ...]) -> 
             kinds = metadata.get("content_item_kinds")
             if any(isinstance(k, str) and k.startswith("user.") for k in items(kinds)):
                 humans.append(str(data.get("id", turn)))
+                uid = data.get("id")
+                if isinstance(uid, str) and uid and explicit_user_provenance(metadata):
+                    explicit_humans.append(uid)
         if data.get("type") == "function_call_output" and data.get("namespace") in (
             "codex_app",
             "agent_context_hub",
@@ -605,4 +614,9 @@ def codex_caller(session: RouteSession, turn: str, rows: tuple[Record, ...]) -> 
         )
     if humans and all(manual_attribution(obj(s.get("turn_attribution"))) for s in starts):
         return CallerOrigin(session, turn, humans[0], "human")
+    # Resuming is automatic; only a separate, explicitly user-provenanced input qualifies.
+    if explicit_humans and all(
+        unparented_resume(obj(s.get("turn_attribution")), turn) for s in starts
+    ):
+        return CallerOrigin(session, turn, explicit_humans[0], "human")
     raise RouteError("caller_context_unverified")

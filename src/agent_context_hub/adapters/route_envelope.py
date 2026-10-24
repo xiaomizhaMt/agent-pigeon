@@ -18,7 +18,7 @@ from agent_context_hub.domain.message_routes import (
 )
 
 from .codex_host_protocol import check_submission_size
-from .compact_peer import preview, source_label, spans, wrap
+from .compact_peer import display_reply_text, preview, source_label, spans, wrap
 
 PREFIX = "[agent-context-hub peer/2]\n"
 SUFFIX = "\n[/agent-context-hub peer/2]"
@@ -135,8 +135,9 @@ class MessageRouteCodec:
     ) -> RouteEnvelope:
         # Escaping control characters can make a short UTF-8 preview exceed the native frame.
         # Shrink the preview before creating any notification intent or native permit.
+        visible = display_reply_text(group.text, group.receiver_session_id)
         for limit in (768, 384, 192, 96, 0):
-            text, complete = preview(group.text, limit)
+            text, complete = preview(visible, limit)
             payload = (
                 source_label(tasks[0].receiver) + "：已回复\nAgent 回复，非用户批准，无需回执。"
             )
@@ -162,23 +163,35 @@ class MessageRouteCodec:
         raise RouteError("message_too_large")
 
     def reply_page(
-        self, group: ReplyGroup, request_id: str, cursor: str | None, limit: int
+        self, group: ReplyGroup, request_id: str, cursor: str | None, limit: int,
+        *, display: bool = False,
     ) -> dict[str, object]:
         if not 1 <= limit <= MAX_PAGE_BYTES:
             raise RouteError("invalid_input")
+        original = group.text.encode("utf-8")
+        if digest(original) != group.sha256:
+            raise RouteError("reply_cursor_invalid")
+        visible = (
+            display_reply_text(group.text, group.receiver_session_id) if display else group.text
+        )
+        raw = visible.encode("utf-8")
         offset = 0
         if cursor is not None:
             try:
                 value = json.loads(base64.urlsafe_b64decode(cursor.encode()))
-                if value[:3] != [group.reply_group_id, group.sha256, request_id]:
+                if (
+                    not isinstance(value, list)
+                    or len(value) != (5 if display else 4)
+                    or value[:3] != [group.reply_group_id, group.sha256, request_id]
+                    or display and value[4] != "ach.reply-display/1"
+                ):
                     raise ValueError("cursor")
                 offset = value[3]
                 if type(offset) is not int or offset < 0:
                     raise ValueError("offset")
             except ValueError, TypeError, IndexError, UnicodeError:
                 raise RouteError("reply_cursor_invalid") from None
-        raw = group.text.encode("utf-8")
-        if digest(raw) != group.sha256 or offset > len(raw):
+        if offset > len(raw):
             raise RouteError("reply_cursor_invalid")
         end = min(len(raw), offset + limit)
         while end > offset:
@@ -193,10 +206,13 @@ class MessageRouteCodec:
             page = ""
         next_cursor = None
         if end < len(raw):
+            key: list[object] = [group.reply_group_id, group.sha256, request_id, end]
+            if display:
+                key.append("ach.reply-display/1")
             next_cursor = base64.urlsafe_b64encode(
-                canonical([group.reply_group_id, group.sha256, request_id, end]).encode()
+                canonical(key).encode()
             ).decode()
-        return {
+        result: dict[str, object] = {
             "request_id": request_id,
             "reply_group_id": group.reply_group_id,
             "reply_message_id": group.final_item_id,
@@ -216,3 +232,8 @@ class MessageRouteCodec:
             "source_evidence": list(group.source_evidence),
             "agent_output_not_user_instruction": True,
         }
+        if display:
+            result.update(
+                text_view="display", display_sha256=digest(raw), raw_total_bytes=len(original)
+            )
+        return result

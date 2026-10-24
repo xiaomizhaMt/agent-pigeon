@@ -417,18 +417,26 @@ def session_message_routes(
             except ValidationError, ValueError, TypeError:
                 raise RouteError("invalid_input") from None
             task = await engine.dispatch(caller, value)
-            return display_task(await engine.wait(caller, str(task["request_id"]), seconds))
+            return display_task(
+                await engine.wait(caller, str(task["request_id"]), seconds, display=not detail)
+            )
         if tool == "await_reply":
             seconds = args.get("seconds", 40)
             if type(seconds) is not int:
                 raise RouteError("invalid_input")
-            return display_task(await engine.wait(caller, str(args.get("request_id", "")), seconds))
+            return display_task(
+                await engine.wait(
+                    caller, str(args.get("request_id", "")), seconds, display=not detail
+                )
+            )
         if tool == "read_reply":
             size = args.get("limit", 16384)
             cursor = args.get("cursor")
             if type(size) is not int or cursor is not None and not isinstance(cursor, str):
                 raise RouteError("invalid_input")
-            result = await engine.read_reply(caller, str(args.get("request_id", "")), cursor, size)
+            result = await engine.read_reply(
+                caller, str(args.get("request_id", "")), cursor, size, display=not detail
+            )
             return result if detail else reply_view(result)
         if contexts is None:
             raise RouteError("service_unavailable")

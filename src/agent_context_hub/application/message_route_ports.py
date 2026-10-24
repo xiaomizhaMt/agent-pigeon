@@ -50,7 +50,8 @@ class RouteCodec(Protocol):
         tasks: tuple[RouteTask, ...],
     ) -> RouteEnvelope: ...
     def reply_page(
-        self, group: ReplyGroup, request_id: str, cursor: str | None, limit: int
+        self, group: ReplyGroup, request_id: str, cursor: str | None, limit: int,
+        *, display: bool = False,
     ) -> dict[str, object]: ...
 
 

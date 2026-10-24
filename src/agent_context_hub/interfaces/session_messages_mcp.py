@@ -109,7 +109,7 @@ def register_message_tools(
     async def await_reply(
         request_id: str, ctx: Context[None, Any], seconds: int = 40, detail: bool = False
     ) -> object:
-        """Wait on the same receipt, up to 40 seconds. detail adds receipt/sender diagnostics."""
+        """Wait on the same receipt. detail returns raw reply text and receipt diagnostics."""
         return await ask(
             "await_reply", {"request_id": request_id, "seconds": seconds, "detail": detail}, ctx
         )
@@ -119,7 +119,11 @@ def register_message_tools(
         request_id: str, ctx: Context[None, Any], cursor: str | None = None, limit: int = 16384,
         detail: bool = False,
     ) -> object:
-        """Read the whole shared reply. Follow next_cursor until complete; detail adds evidence."""
+        """Read shared reply text; default hides trailing Codex memory citations.
+
+        detail=true returns the original text and evidence. Follow next_cursor until complete.
+        Cursors are view-specific; start from cursor=null after changing detail or view version.
+        """
         return await ask(
             "read_reply",
             {"request_id": request_id, "cursor": cursor, "limit": limit, "detail": detail}, ctx

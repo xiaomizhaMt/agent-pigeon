@@ -209,12 +209,13 @@ class SessionMessaging:
         request_id: str,
         cursor: str | None = None,
         limit: int = 16384,
+        *, display: bool = False,
     ) -> dict[str, object]:
         task = await self.owned(caller, request_id)
         if task.reply_group_id is None:
             raise RouteError("reply_pending")
         group = await self.ledger.reply(task.reply_group_id)
-        result = self.codec.reply_page(group, request_id, cursor, limit)
+        result = self.codec.reply_page(group, request_id, cursor, limit, display=display)
         # An explicit read consumes this notification intent, not a new task budget.
         for notice in await self.ledger.notices():
             if (
@@ -234,6 +235,7 @@ class SessionMessaging:
         caller: CallerOrigin,
         request_id: str,
         seconds: int = 40,
+        *, display: bool = False,
     ) -> dict[str, object]:
         if type(seconds) is not int or not 0 <= seconds <= 40:
             raise RouteError("invalid_input")
@@ -246,7 +248,7 @@ class SessionMessaging:
                 if task.reply_group_id:
                     return {
                         "task": await self.task_view(task),
-                        "reply_page": await self.read_reply(caller, request_id),
+                        "reply_page": await self.read_reply(caller, request_id, display=display),
                         "wait_reason": None,
                     }
                 reason = task.reason

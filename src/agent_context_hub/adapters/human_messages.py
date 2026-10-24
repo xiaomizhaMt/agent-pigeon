@@ -6,7 +6,15 @@ import json
 from agent_context_hub.domain.human_messages import HumanEvent
 from agent_context_hub.domain.message_routes import RouteError, RouteSession
 
-from .message_rounds import claude_prompt, content_text, items, manual_attribution, obj
+from .message_rounds import (
+    claude_prompt,
+    content_text,
+    explicit_user_provenance,
+    items,
+    manual_attribution,
+    obj,
+    unparented_resume,
+)
 
 
 def _human_hash(value: object) -> str:
@@ -59,6 +67,8 @@ def human_event(
                     k: source.get(k)
                     for k in (
                         "turn_trigger",
+                        "turn_id",
+                        "root_turn_id",
                         "parent_turn_id",
                         "initiating_agent_path",
                     )
@@ -101,12 +111,16 @@ def human_event(
             return None
         if not attribution.get("turn_trigger"):
             raise RouteError("human_origin_unverified")
+        resumed_input = unparented_resume(attribution, turn)
+        if resumed_input and not explicit_user_provenance(meta):
+            return None
         # An automatic turn's initial user-shaped prompt is not personal input.
         # A later positive user.* item is a human steering message, not its peer root.
         initial_automatic = (
             bool(attribution)
             and not manual_attribution(attribution)
             and not attribution.get("input_seen")
+            and not resumed_input
         )
         turns.setdefault(turn, {})["input_seen"] = True
         if initial_automatic:

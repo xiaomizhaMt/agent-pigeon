@@ -6,6 +6,7 @@ import hashlib
 import json
 import time
 from dataclasses import asdict
+from typing import cast
 
 from agent_context_hub.adapters.human_messages import human_event
 from agent_context_hub.application.message_route_ports import RouteDirectory
@@ -15,7 +16,7 @@ from agent_context_hub.infrastructure.storage.message_routes import SqliteMessag
 
 from .human_source import resumed_cursor, skip_snapshot, source_time
 from .route_directory import InstalledRouteDirectory
-from .route_sources import source_path
+from .route_sources import records, source_path
 
 CHUNK = 256 * 1024
 MAX_LINE = 8 * 1024 * 1024
@@ -41,17 +42,16 @@ def initial_cursor(session: RouteSession) -> HumanCursor:
         turns: dict[str, dict[str, object]] = {}
         if session.endpoint == "codex":
             # Seed provenance of an already running turn, without replaying its input as events.
-            begin = max(0, offset - MAX_LINE)
-            stream.seek(begin)
-            if begin:
-                stream.readline(MAX_LINE)
-            for raw in stream.read(offset - stream.tell()).splitlines():
+            for row, proof in records(session):
+                # A concurrent append is not part of this cursor's initial snapshot.
+                if cast(int, proof["end"]) > offset:
+                    break
                 try:
-                    row = json.loads(raw)
-                    if isinstance(row, dict):
-                        human_event(session, row, turns, 0, 0, "")
-                except ValueError, RouteError, RecursionError:
+                    human_event(session, row, turns, 0, 0, "")
+                except RouteError, ValueError, RecursionError:
                     continue
+            if path.stat().st_ino != stat.st_ino or path.stat().st_size < offset:
+                raise RouteError("human_source_changed")
     return HumanCursor(stat.st_ino, offset, digest, turns)
 
 
