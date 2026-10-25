@@ -20,6 +20,7 @@ from agent_context_hub.domain.message_routes import (
 from agent_context_hub.infrastructure.storage.message_receivers import MessageReceivers
 from agent_context_hub.infrastructure.storage.objects import FileObjects
 
+from .codex_diagnostics import CodexRejectionDiagnostics
 from .codex_host import verify_profile
 from .route_child import run_route_child
 from .route_profiles import RouteProfiles
@@ -38,6 +39,22 @@ class NativeSessionTransport:
         self.objects = objects
         self._statuses: dict[str, tuple[str, float]] = {}
         self._profile_signature: tuple[int, int, int] | None = None
+        self._rejections: CodexRejectionDiagnostics | None = None
+
+    async def _record_rejection(
+        self, item_id: str, receiver: RouteSession, result: dict[str, object]
+    ) -> None:
+        if "native_rejection" not in result:
+            return
+        try:
+            if self._rejections is None:
+                self._rejections = CodexRejectionDiagnostics(self.receivers.state.layout)
+            await asyncio.wait_for(
+                asyncio.to_thread(self._rejections.record, item_id, receiver.actor_id, result), .25
+            )
+        except Exception:
+            # Logging cannot turn a rejection into success or cause another native attempt.
+            pass
 
     def is_pull(self, session: RouteSession) -> bool:
         return session.endpoint == "claude"
@@ -131,6 +148,7 @@ class NativeSessionTransport:
                 "notification": False,
             }
         )
+        await self._record_rejection(task.request_id, task.receiver, result)
         state, reason = result.get("state"), result.get("reason")
         if state not in ("not_sent", "write_unconfirmed", "unknown"):
             return RouteAttempt("unknown", "native_result_unrecognized")
@@ -149,6 +167,7 @@ class NativeSessionTransport:
                 "notification": True,
             }
         )
+        await self._record_rejection(notice.notification_id, notice.recipient, result)
         state, reason = result.get("state"), result.get("reason")
         if state not in ("not_sent", "write_unconfirmed", "unknown"):
             return RouteAttempt("unknown", "native_result_unrecognized")

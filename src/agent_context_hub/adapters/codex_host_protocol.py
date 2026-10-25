@@ -8,6 +8,7 @@ from uuid import uuid4
 from agent_context_hub.domain.message_routes import MAX_MESSAGE_BYTES, RouteEnvelope, RouteError
 
 from .codex_delegation import unbubble
+from .native_rejections import NativeRejection
 
 
 def obj(value: object) -> dict[str, object]:
@@ -158,8 +159,8 @@ class CodexHostProtocol:
                     "client-disconnected",
                     "client-cannot-handle-request",
                 ):
-                    raise RouteError("native_owner_unavailable")
-                raise RouteError("native_rejected")
+                    raise NativeRejection("native_owner_unavailable", method, code)
+                raise NativeRejection("native_rejected", method, code)
             if response.get("method") != method:
                 raise RouteError("native_response_mismatch")
             if owner is not None and response.get("handledByClientId") != owner:

@@ -13,6 +13,7 @@ from pydantic import TypeAdapter
 
 from agent_context_hub.adapters.codex_host_protocol import CodexHostProtocol
 from agent_context_hub.adapters.message_rounds import obj
+from agent_context_hub.adapters.native_rejections import NativeRejection
 from agent_context_hub.adapters.route_envelope import canonical, digest
 from agent_context_hub.domain.message_routes import (
     MAX_MESSAGE_BYTES,
@@ -229,7 +230,12 @@ def execute(packet: dict[str, object], secrets: dict[str, str]) -> dict[str, obj
     except RouteError as error:
         if action == "status" and error.code == "native_owner_unavailable":
             return {"state": "not_running", "reason": error.code}
-        return {"state": "unknown" if protocol.attempted else "not_sent", "reason": error.code}
+        result: dict[str, object] = {
+            "state": "unknown" if protocol.attempted else "not_sent", "reason": error.code,
+        }
+        if isinstance(error, NativeRejection):
+            result["native_rejection"] = error.diagnostic
+        return result
     except Exception:
         return {
             "state": "unknown" if protocol.attempted else "not_sent",
