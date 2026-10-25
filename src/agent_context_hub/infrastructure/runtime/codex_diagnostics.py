@@ -63,9 +63,12 @@ class CodexRejectionDiagnostics:
         if event is None:
             return
         # A result belongs to one attempted permit; repeated transport reporting is not a send.
-        signature = tuple(event[k] for k in ("item_id", "method", "category", "state", "reason"))
+        keys = (
+            "item_id", "method", "category", "fingerprint_kind", "fingerprint", "state", "reason",
+        )
+        signature = tuple(event.get(k) for k in keys)
         if any(
-            tuple(e[k] for k in ("item_id", "method", "category", "state", "reason")) == signature
+            tuple(e.get(k) for k in keys) == signature
             for e in self.events
         ):
             return

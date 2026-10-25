@@ -1,4 +1,7 @@
-"""Fixed-category native rejection evidence. Raw native errors are never retained."""
+"""Fixed categories and bounded error fingerprints; never retain native error text."""
+
+import hashlib
+import re
 
 from agent_context_hub.domain.message_routes import RouteError
 
@@ -27,6 +30,29 @@ EXACT = {
     "server-closed": "server_closed",
     "thread access denied": "thread_access_denied",
 }
+FINGERPRINT_KIND = "normalized-sha256-16/v1"
+UUID_PATTERN = re.compile(
+    r"(?<![0-9a-f])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9a-f])",
+    re.IGNORECASE,
+)
+
+
+def rejection_fingerprint(error: object) -> str | None:
+    """A short, stable comparison hint, never evidence that two requests are equivalent."""
+    value = error.get("message") if isinstance(error, dict) else error
+    if not isinstance(value, str) or not 0 < len(value) <= 200:
+        return None
+    value = value.removeprefix("Error: ").removeprefix("TypeError: ")
+    value = UUID_PATTERN.sub("<uuid>", value)
+    value = re.sub(r"\d+", "<n>", value)
+    value = " ".join(value.split())
+    if not value:
+        return None
+    try:
+        raw = (FINGERPRINT_KIND + "\0" + value).encode("utf-8")
+    except UnicodeError:
+        return None
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def rejection_category(error: object) -> str:
@@ -58,10 +84,21 @@ def safe_rejection(value: object) -> dict[str, str] | None:
         return None
     if not isinstance(category, str) or category not in CATEGORIES:
         return None
-    return {"method": method, "category": category}
+    result = {"method": method, "category": category}
+    fingerprint = value.get("fingerprint")
+    if (
+        category == "unclassified" and value.get("fingerprint_kind") == FINGERPRINT_KIND
+        and isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{16}", fingerprint)
+    ):
+        result.update(fingerprint=fingerprint, fingerprint_kind=FINGERPRINT_KIND)
+    return result
 
 
 class NativeRejection(RouteError):
     def __init__(self, code: str, method: str, error: object) -> None:
         super().__init__(code)
         self.diagnostic = {"method": method, "category": rejection_category(error)}
+        if self.diagnostic["category"] == "unclassified":
+            fingerprint = rejection_fingerprint(error)
+            if fingerprint is not None:
+                self.diagnostic.update(fingerprint=fingerprint, fingerprint_kind=FINGERPRINT_KIND)
