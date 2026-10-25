@@ -210,7 +210,7 @@ def execute(packet: dict[str, object], secrets: dict[str, str]) -> dict[str, obj
     try:
         protocol.initialize()
         owner = protocol.owner(session.actor_id)
-        status = codex_round_status(session)
+        status = codex_round_status(session, ended_by_restart=pipe.ended_by_restart)
         if action == "status":
             return {"state": status, "reason": None}
         assert value is not None

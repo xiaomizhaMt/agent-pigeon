@@ -72,6 +72,7 @@ def verify_profile(profile: RouteProfiles) -> None:
 class DesktopPipe(WindowsMessagePipe):
     def __init__(self, profile: RouteProfiles) -> None:
         verify_profile(profile)
+        self.profile = profile
         # This is the installed client's public local IPC router name, not a session secret.
         super().__init__(r"\\.\pipe\codex-ipc")
         self.api.GetNamedPipeServerProcessId.argtypes = [w.HANDLE, ctypes.POINTER(w.ULONG)]
@@ -116,3 +117,27 @@ class DesktopPipe(WindowsMessagePipe):
     def verify_generation(self) -> None:
         if process_info(self.owner.pid) != self.owner:
             raise RouteError("native_host_changed")
+
+    def ended_by_restart(self, turn_started_at: float) -> bool:
+        from .codex_epoch import processes_started_after
+        from .compatibility import read_document, verify_worker_qualification
+
+        path, expected = self.profile.compatibility_path, self.profile.compatibility_sha256
+        if not path or not expected:
+            return False
+        try:
+            # The CLI path is taken only from the current reviewed qualification.
+            verify_worker_qualification(path, expected)
+            data = read_document(Path(path))
+            binaries = data.get("binaries")
+            cli = binaries.get("codex_cli") if isinstance(binaries, dict) else None
+            cli_path = cli.get("path") if isinstance(cli, dict) else None
+            if not isinstance(cli_path, str) or Path(cli_path).name.lower() != "codex.exe":
+                return False
+            result = processes_started_after(self.owner, cli_path, turn_started_at)
+            if result:
+                verify_worker_qualification(path, expected)
+                self.verify_generation()
+            return result
+        except Exception:
+            return False

@@ -4,7 +4,9 @@ import asyncio
 import os
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Literal, cast
 
@@ -236,26 +238,59 @@ class InstalledRouteDirectory:
         return tuple(output)
 
 
-def codex_round_status(session: RouteSession) -> str:
+def codex_round_status(
+    session: RouteSession, *, ended_by_restart: Callable[[float], bool] | None = None
+) -> str:
     from agent_context_hub.adapters.message_rounds import obj
 
     data = records(session)
-    active: set[str] = set()
-    recognized = False
+    latest: str | None = None
+    started_at: float | None = None
+    busy = False
+    ended: set[str] = set()
+    starts: set[str] = set()
+    latest_known_time = 0.0
+    restart_eligible = False
     for row, _ in data:
+        if row.get("type") != "event_msg":
+            continue
         value = obj(row.get("payload"))
         turn = value.get("turn_id")
-        if not isinstance(turn, str):
+        if not isinstance(turn, str) or not turn:
             continue
         if value.get("type") == "task_started":
-            active.add(turn)
-            recognized = True
+            if turn in starts or turn in ended:
+                continue  # Duplicate starts do not reopen a completed processing.
+            starts.add(turn)
+            stamp = row.get("timestamp")
+            when = None
+            if isinstance(stamp, str):
+                try:
+                    parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    if parsed.tzinfo is not None and parsed.timestamp() > 0:
+                        when = parsed.timestamp()
+                except (ValueError, OverflowError, OSError):
+                    pass
+            # New native IDs remain active even if the clock moved backwards. In
+            # that case timestamps cannot prove a restart, so do not use that path.
+            restart_eligible = when is not None and when >= latest_known_time
+            if when is not None:
+                latest_known_time = max(latest_known_time, when)
+            latest, started_at, busy = turn, when, True
         elif value.get("type") in ("task_complete", "turn_aborted"):
-            active.discard(turn)
-            recognized = True
-    if active:
+            ended.add(turn)
+            if latest is None or latest == turn:
+                latest, busy = turn, False
+            # An old turn ending late cannot mark the newest active turn idle.
+    if busy:
+        if restart_eligible and started_at is not None and ended_by_restart is not None:
+            try:
+                if ended_by_restart(started_at):
+                    return "running_idle"
+            except Exception:
+                pass  # Missing restart evidence never means idle.
         return "running_busy"
-    return "running_idle" if recognized else "unknown"
+    return "running_idle" if latest is not None else "unknown"
 
 
 def project_installations(values: tuple[str, ...]) -> tuple[str, ...]:
