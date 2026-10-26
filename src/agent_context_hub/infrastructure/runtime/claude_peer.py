@@ -234,15 +234,14 @@ class WindowsPeerVerifier:
 
         await asyncio.to_thread(check)
 
-    async def receiver(
+    async def claude_runtime(
         self,
         client_port: int,
         boot_id: str,
         desktop_id: str,
         native_id: str,
         registry_version: str,
-        now: float,
-    ) -> ReceiverSnapshot:
+    ) -> ReceiverRuntime:
         def check() -> ReceiverRuntime:
             owner = connection_owner(client_port, self.server_port)
             process, cli, desktop = claude_chain(ancestry(owner))
@@ -263,7 +262,20 @@ class WindowsPeerVerifier:
                 (registry_version, cli.version, desktop.version),
             )
 
-        runtime = await asyncio.to_thread(check)
+        return await asyncio.to_thread(check)
+
+    async def receiver(
+        self,
+        client_port: int,
+        boot_id: str,
+        desktop_id: str,
+        native_id: str,
+        registry_version: str,
+        now: float,
+    ) -> ReceiverSnapshot:
+        runtime = await self.claude_runtime(
+            client_port, boot_id, desktop_id, native_id, registry_version
+        )
         peer = await self.metadata.identify("claude", desktop_id)
         if peer.native_id != native_id:
             raise HubError(ErrorCode.RUNTIME_IDENTITY_CHANGED)
@@ -275,21 +287,15 @@ class WindowsPeerVerifier:
             )
         return ReceiverSnapshot(peer, runtime, permission)
 
-    async def readiness(
+    async def claude_status(
         self,
-        client_port: int,
-        boot_id: str,
+        runtime: ReceiverRuntime,
         desktop_id: str,
         native_id: str,
-        registry_version: str,
         now: float,
-    ) -> ReceiverReadiness:
-        snapshot = await self.receiver(
-            client_port, boot_id, desktop_id, native_id, registry_version, now
-        )
-
+    ) -> tuple[bool | None, float | None]:
         def check() -> tuple[bool | None, float | None]:
-            path = checked_path(self.home / ".claude/sessions" / f"{snapshot.runtime.cli_pid}.json")
+            path = checked_path(self.home / ".claude/sessions" / f"{runtime.cli_pid}.json")
             try:
                 with path.open("rb") as stream:
                     raw = stream.read(65537)
@@ -309,5 +315,19 @@ class WindowsPeerVerifier:
             except (OSError, ValueError, TypeError, RecursionError) as exc:
                 raise unverified() from exc
 
-        idle, updated = await asyncio.to_thread(check)
+        return await asyncio.to_thread(check)
+
+    async def readiness(
+        self,
+        client_port: int,
+        boot_id: str,
+        desktop_id: str,
+        native_id: str,
+        registry_version: str,
+        now: float,
+    ) -> ReceiverReadiness:
+        snapshot = await self.receiver(
+            client_port, boot_id, desktop_id, native_id, registry_version, now
+        )
+        idle, updated = await self.claude_status(snapshot.runtime, desktop_id, native_id, now)
         return ReceiverReadiness(snapshot, idle, now, updated)

@@ -27,7 +27,7 @@ def task_view(
     state = str(task["state"])
     delivered = bool(task.get("native_root_id"))
     labels = {
-        "queued": "已排队",
+        "queued": "已受理，等待送达",
         "waking": "正在唤醒对方",
         "budget_paused": "额度用完，已暂停",
         "blocked": "暂时受阻",
@@ -45,15 +45,35 @@ def task_view(
         "state": state,
         "status": labels.get(state, state),
         "can_resubmit": state == "not_sent",
+        "resubmit_policy": "deliberate_new_request" if state == "not_sent"
+        else "explicit_new_user_request" if state == "cancelled"
+        and task.get("reason") == "user_cancelled"
+        else "do_not_replace" if state in ("abandoned", "reply_received")
+        else "follow_original",
     }
+    if view["resubmit_policy"] == "explicit_new_user_request":
+        view["note"] = (
+            "原任务已在许可前取消；只有用户明确重新提出请求时才用新键。"
+            "原键保持取消，不自动补发。"
+        )
     mode = task.get("effective_mode")
     if mode is not None:
         view["delivery_mode"] = mode
         if mode == "insert" and state in ("awaiting_reply", "delivered"):
             view["status"] = "已插入，等待共用回复"
     reason = task.get("reason")
+    if state == "abandoned" and reason == "sender_abandoned":
+        view["status"] = "发送方已放弃"
+        view["note"] = "这条任务不再阻挡后续消息；不撤回、不退还次数，也不重发原消息。"
     if reason not in (None, "native_end_pending", "native_mode_changed"):
         view["reason"] = reason
+    barrier = task.get("ordering_barrier")
+    if isinstance(barrier, str) and barrier and state not in (
+        "reply_received", "not_sent", "cancelled", "abandoned"
+    ):
+        view["ordering_barrier"] = barrier
+        view["barrier_reason"] = task.get("ordering_barrier_reason") or "unknown"
+        view["status"] = "等待前一条结果：" + barrier + "（结果不明）"
     if state in ("queued", "waking", "blocked", "budget_paused"):
         if upgrade_paused:
             view.update(paused="upgrade", status="升级暂停", reason=upgrade_reason)

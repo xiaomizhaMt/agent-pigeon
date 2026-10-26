@@ -9,7 +9,6 @@ from typing import cast
 
 from agent_context_hub.adapters.message_rounds import (
     Record,
-    claude_caller,
     claude_prompt,
     codex_caller,
     obj,
@@ -167,6 +166,10 @@ async def resolve_caller(
     deadline = time.monotonic() + 1
     while True:
         try:
+            if session.endpoint == "claude":
+                from .claude_origin_source import resolve_claude_origin
+
+                return await asyncio.to_thread(resolve_claude_origin, session, tool, arguments)
             data = await asyncio.to_thread(records, session)
             if session.endpoint == "codex":
                 if not turn_id:
@@ -178,7 +181,7 @@ async def resolve_caller(
                 ):
                     data = await asyncio.to_thread(records, session, full_codex=True)
                 return codex_caller(session, turn_id, data)
-            return claude_caller(session, data, tool, arguments)
+            raise RouteError("caller_identity_unverified")
         except RouteError as error:
             if error.code != "caller_context_unverified" or time.monotonic() >= deadline:
                 raise

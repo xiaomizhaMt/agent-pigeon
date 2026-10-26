@@ -109,6 +109,12 @@ class MessageRouteCodec:
         )
 
     def human_chain(self, caller: CallerOrigin) -> str:
+        # Keep existing human chain IDs. Namespace new automatic roots separately;
+        # repeat calls in one native root share its 12-dispatch budget.
+        if caller.kind == "automatic":
+            return digest(canonical([
+                "automatic", caller.session.session_id, caller.session.generation, caller.root_id,
+            ]).encode())
         return digest(
             canonical(
                 [caller.session.session_id, caller.session.generation, caller.root_id]

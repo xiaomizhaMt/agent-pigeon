@@ -119,7 +119,9 @@ class SqliteMessageRoutes:
     async def chain_origin(self, caller: CallerOrigin, human_id: str) -> ChainOrigin:
         def operation() -> ChainOrigin:
             db = self.state._db()
-            if caller.kind == "human" and not caller.parent_ids:
+            if caller.kind in ("human", "automatic") and not caller.parent_ids:
+                if not caller.root_id or caller.input_hashes:
+                    raise RouteError("origin_chain_unverified")
                 return ChainOrigin(human_id, caller.session.session_id, caller.root_id)
             chains: set[str] = set()
             parents: list[str] = []
@@ -317,6 +319,24 @@ class SqliteMessageRoutes:
                 ):
                     raise RouteError("invalid_action")
                 return self._put(db, replace(value, state="abandoned", reason="user_abandoned"))
+
+        return await self.state._run(operation)
+
+    async def abandon_sender(self, sender: RouteSession, request_id: str) -> RouteTask:
+        def operation() -> RouteTask:
+            with transaction(self.state._db()) as db:
+                value = self._get(db, request_id)
+                if value.sender.session_id != sender.session_id:
+                    raise RouteError("receipt_not_owned")
+                if value.state == "abandoned" and value.reason == "sender_abandoned":
+                    return value  # A lost HTTP response never repeats the action.
+                if (
+                    value.state != "unknown" or value.permit_id is None
+                    or value.reply_group_id is not None
+                ):
+                    raise RouteError("sender_abandon_requires_unknown")
+                # Keep the original permit, evidence, request key and consumed quota.
+                return self._put(db, replace(value, state="abandoned", reason="sender_abandoned"))
 
         return await self.state._run(operation)
 

@@ -102,7 +102,16 @@ def call(
                         if isinstance(candidates, list)
                         else ()
                     )
-                    raise RouteError(route_code, values) from exc
+                    error = RouteError(route_code, values)
+                    # Only fixed, public inventory categories survive the MCP proxy.
+                    diagnostic = data.get("diagnostic")
+                    if diagnostic == "inventory_timeout":
+                        error.inventory_diagnostic = "inventory_timeout"
+                    elif diagnostic == "inventory_incomplete":
+                        error.inventory_diagnostic = "inventory_incomplete"
+                    elif diagnostic == "inventory_duplicate":
+                        error.inventory_diagnostic = "inventory_duplicate"
+                    raise error from exc
             code = ErrorCode(string(data["code"]))
         except ValueError, KeyError, TypeError, HubError:
             code = ErrorCode.SERVICE_UNAVAILABLE

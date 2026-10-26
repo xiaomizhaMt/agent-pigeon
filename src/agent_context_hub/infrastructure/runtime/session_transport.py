@@ -121,6 +121,11 @@ class NativeSessionTransport:
         value = self._statuses.get(session.session_id)
         return value[0] if value and time.monotonic() - value[1] <= 20 else "unknown"
 
+    def not_ready_reason(self, session: RouteSession) -> str | None:
+        if session.endpoint != "claude":
+            return None
+        return self.receivers.diagnostics.reason(session.actor_id)
+
     async def wake(self, session: RouteSession) -> str:
         result = await run_route_child(
             {

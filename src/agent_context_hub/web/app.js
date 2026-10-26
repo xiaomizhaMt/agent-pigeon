@@ -2912,7 +2912,7 @@ const RUNTIME_STATUS = {
 };
 
 const TASK_STATE = {
-  queued: ["排队中", "info"],
+  queued: ["已受理，等待送达", "info"],
   budget_paused: ["额度用完，已暂停", "warn"],
   waking: ["正在唤醒对方", "info"],
   delivering: ["正在发送", "info"],
@@ -2982,6 +2982,8 @@ const TASK_REASON = {
   native_evidence_unavailable: "读不到对方的日志证据，结果不明",
   user_cancelled: "你取消了这条任务",
   user_abandoned: "你放弃了这条任务；Hub 不再等它的回复",
+  sender_abandoned: "发送方已放弃；不撤回、不退回次数，Hub 不再等它的回复",
+  sender_abandon_requires_unknown: "发送方只能放弃自己结果不明的任务",
 };
 
 const NOTICE_STATE = {
@@ -3026,7 +3028,9 @@ const CHAIN_STATE = {
   complete: ["已结束", "plain"],
 };
 
-const reasonText = (code) => TASK_REASON[code] || codeText(code);
+const reasonText = (code) => String(code || "").startsWith("receiver_not_ready:")
+  ? `接收端尚未就绪（最近声明身份的报到被拒，仅供排查）：${codeText(String(code).slice(19))}`
+  : TASK_REASON[code] || codeText(code);
 
 function messagingFilters() {
   return formFor("messaging-sessions", { endpoint: "", runtime_status: "", project_key: "", query: "" });
@@ -3523,7 +3527,7 @@ function chainRow(view, chain) {
 
 function queueSection(view) {
   const section = h("section", { class: "section" },
-    sectionHead("队列", "按接收方分组。默认排队，对方正忙时等它处理完再发。插入：对方正忙时并进它正在处理的消息，和那条消息共用一份回复；对方空闲时就直接发送。结果不明的任务会挡住后面发给同一对话的任务，不会重发。"));
+    sectionHead("队列", "按接收方分组。默认插入；需要等对方处理完时显式选择排队。插入：对方正忙时并进它正在处理的消息，和那条消息共用一份回复；对方空闲时就直接发送。结果不明的任务会挡住后面发给同一对话的任务，不会重发。"));
   if (view.tasks.error) {
     section.append(callout("warn", "暂时读不到任务", explain(view.tasks.error)));
     return section;
@@ -3575,10 +3579,13 @@ function queueCard(view, group) {
 }
 
 function taskRow(view, task) {
-  const [label, tone] = TASK_STATE[task.state] || [task.state, "plain"];
+  const [label, tone] = task.reason === "sender_abandoned" && task.state === "abandoned"
+    ? ["发送方已放弃", "plain"] : TASK_STATE[task.state] || [task.state, "plain"];
   const sender = view.peers.get(task.sender.session_id) || task.sender;
   const sub = [
-    task.reason ? reasonText(task.reason) : null,
+    task.ordering_barrier && !TASK_ENDED.has(task.state)
+      ? `等待前一条结果：${task.ordering_barrier}（结果不明；${reasonText(task.ordering_barrier_reason || "unknown")}）`
+      : task.reason ? reasonText(task.reason) : null,
     task.queue_position ? `排第 ${task.queue_position} 位` : null,
     task.budget ? chainBudgetText(task.budget) : null,
     task.submitted_at ? `发出于 ${ago(task.submitted_at)}` : `创建于 ${ago(task.created_at)}`,
@@ -3601,7 +3608,10 @@ function taskRow(view, task) {
       " · 结果通知：", badge(notice, noticeTone)));
   }
   if (task.state === "not_sent") {
-    main.append(h("div", { class: "row-sub", text: "这条确实没有写出。需要的话，发送方可以换一个新的任务键再发。" }));
+    main.append(h("div", { class: "row-sub", text: "这条确实没有写出。需要再次提交时可用新键；Hub 不会自动重试，原记录保留。" }));
+  }
+  if (task.state === "cancelled" && task.reason === "user_cancelled") {
+    main.append(h("div", { class: "row-sub", text: "已在许可前取消。用户明确重新提出请求时，发送方可用新键建立新任务；原键保持取消，不会自动补发。" }));
   }
   const actions = taskActions(task, row);
   if (actions) row.append(actions);

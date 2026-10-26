@@ -53,6 +53,10 @@ def register_message_tools(
                 "state": "blocked",
                 "code": error.code,
                 "candidate_request_ids": list(error.candidates),
+                **(
+                    {"diagnostic": error.inventory_diagnostic}
+                    if error.inventory_diagnostic else {}
+                ),
             }
 
     @server.tool()
@@ -85,12 +89,17 @@ def register_message_tools(
         request_key: str,
         task_body: str,
         ctx: Context[None, Any],
-        delivery_mode: Literal["queue", "insert"] = "queue",
+        delivery_mode: Literal["queue", "insert"] = "insert",
         context_refs: list[str] | None = None,
         wait_seconds: int = 0,
         detail: bool = False,
     ) -> object:
-        """Submit once by stable ID. Returns short status/reply; detail adds receipt evidence."""
+        """Submit once by stable ID; insert is default, queue is explicit.
+
+        Never automatically resend a cancelled task. A new explicit user request after
+        pre-permit cancellation uses a NEW key; the old key/receipt stays cancelled.
+        Pending/unknown/abandoned are not permission to replace a possibly delivered task.
+        """
         return await ask(
             "dispatch_task",
             {
@@ -104,6 +113,17 @@ def register_message_tools(
             },
             ctx,
         )
+
+    @server.tool()
+    async def abandon_task(
+        request_id: str, ctx: Context[None, Any], detail: bool = False
+    ) -> object:
+        """Abandon only this sender's unknown task, without retracting or refunding it.
+
+        Idempotent. Unblocks later distinct tasks; never resends or authorizes replacement
+        of the abandoned task. Delivered/pending replies and other senders are not eligible.
+        """
+        return await ask("abandon_task", {"request_id": request_id, "detail": detail}, ctx)
 
     @server.tool()
     async def await_reply(

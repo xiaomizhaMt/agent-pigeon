@@ -1,5 +1,6 @@
 """Bounded receiver diagnostics, with no credentials, message text, or pipe addresses."""
 
+import os
 import re
 import time
 
@@ -29,6 +30,31 @@ class ReceiverDiagnostics:
         self.value: dict[str, object] = {
             "format": "ach.receiver.diagnostics/1", "boot_id": boot_id,
         }
+        self._early: tuple[str, str, float] | None = None
+
+    def early(
+        self, stage: str, *, error: BaseException | None = None,
+        registration: dict[str, object] | None = None,
+    ) -> None:
+        from .presence_diagnostics import error_code
+        from .windows_process import process_info
+
+        now, code = time.time(), error_code(error) if error else "presence_ok"
+        if self._early and self._early[:2] == (stage, code) and now - self._early[2] < 60:
+            return
+        self._early = (stage, code, now)
+        # Identity values here are local observations, not an accepted Hub lease.
+        early: dict[str, object] = {"pid": os.getpid(), "stage": stage, "at": now}
+        try:
+            early["started_at"] = process_info(os.getpid()).started_at
+        except Exception:
+            pass
+        for key in ("desktop_id", "native_id"):
+            value = (registration or {}).get(key)
+            if isinstance(value, str) and native_uuid(value, desktop=key == "desktop_id"):
+                early[key] = value
+        self.value["early"] = early
+        self.record(stage, error=error)
 
     def record(
         self, stage: str, *, item_id: object = None, permit_id: object = None,

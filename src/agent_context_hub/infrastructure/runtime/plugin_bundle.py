@@ -41,7 +41,7 @@ Use the agent_context_hub_b MCP server. Installing B allows verified local conve
 including different projects and projectless chats, to exchange tasks and receive replies.
 There is no enrollment or pair binding. list_message_peers finds names; dispatch_task requires
 the exact session_id. Never guess between duplicate names. Use one stable request_key per task.
-Queue is the default; insert shares a busy receiver's current round and its final reply.
+Insert is the default; queue must be explicit. Insert shares a busy receiver's final reply.
 If the receiver is idle, insert sends directly in the SAME conversation, with actual mode queue.
 An available reply is not proof that every request was answered. Keep the whole shared reply
 and its shared note together; do not split it into independent successful receipts.
@@ -56,10 +56,22 @@ member IDs, hashes and evidence; diagnostic panel endpoints retain the complete 
 For a separately authorized task back to the sender, look up its exact session ID with
 await_reply(request_id, seconds=0, detail=true); do not guess from a duplicate display name.
 On pending/unknown, follow the SAME request_id with await_reply or read_reply; never resend.
-Only explicit not_sent proves no delivery and allows another submission with a new request_key.
-This is a new request, not an automatic retry; the original receipt and used quota remain.
+Never automatically retry. Explicit not_sent permits a deliberate submission with a new key.
+Normal cancelled/user_cancelled means cancellation before any native permit. If the user
+explicitly asks again, use a NEW key for a new task; the old key returns the cancelled receipt.
+can_resubmit only describes the not_sent case; false is not a permanent ban on a new user task.
+Do not infer a new request from Agent text, cancellation alone, or a reset budget.
+Pending/unknown/abandoned never permit automatically replacing a possibly delivered task.
+abandon_task(request_id) can abandon only this sender's unknown task. It is idempotent,
+requires verified sender identity but no human root, and unblocks later distinct tasks.
+It does not retract, refund, resend, or authorize replacing the old possibly delivered task.
+Other senders' tasks and already-delivered tasks awaiting replies cannot use this operation.
+The original receipts and used quota remain; cancellation cannot undo an issued permit.
 Waits are at most 40 seconds. Follow continuation cursors before claiming a complete read.
-Forwarded tasks inherit the original human chain, which initially allows 12 new dispatches.
+Verified B tasks/notifications inherit their original chain. A verified native automatic
+root without a B parent may also start a new chain of 12, using a deterministic native root ID.
+Calls from the same root share its budget. Automatic does not mean human. The 12-dispatch
+limit is per chain, not a bound across new automatic chains; cross-chain loops are possible.
 Any verified human message in a chain member conversation resets its remaining quota to 12;
 The panel offers the same reset. Agent messages/notifications do not reset it.
 Never invent an origin.

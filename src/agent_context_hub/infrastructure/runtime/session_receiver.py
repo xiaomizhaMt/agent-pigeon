@@ -77,7 +77,11 @@ class SessionClaudeReceiver:
             self._retry_after = 0.0
         if time.monotonic() < self._retry_after:
             return
-        registration = await asyncio.to_thread(self.registration)
+        try:
+            registration = await asyncio.to_thread(self.registration)
+        except Exception as error:
+            await self._early("registration_failed", error=error)
+            raise
         body = {
             **registration,
             "lease_sha256": hashlib.sha256(self._lease).hexdigest(),
@@ -100,7 +104,11 @@ class SessionClaudeReceiver:
                 )
             )
 
-        presence = await request("/v2/messaging/receiver/presence", body)
+        try:
+            presence = await request("/v2/messaging/receiver/presence", body)
+        except Exception as error:
+            await self._early("presence_rejected", error=error, registration=registration)
+            raise
         if presence.get("instance_id") != target.instance_id:
             raise RouteError("service_instance_changed")
         if presence.get("state") in ("outside_installed_project", "messaging_not_enabled"):
@@ -111,6 +119,7 @@ class SessionClaudeReceiver:
             "state": "online",
             "sending_enabled": presence.get("sending_enabled") is True,
         }
+        await self._early("presence_ok", registration=registration)
         async def report() -> None:
             assert self._pending_result is not None
             try:
@@ -186,6 +195,17 @@ class SessionClaudeReceiver:
         }
         await self._audit("worker_result", result=result)
         await report()
+
+    async def _early(
+        self, stage: str, *, error: BaseException | None = None,
+        registration: dict[str, object] | None = None,
+    ) -> None:
+        try:
+            await asyncio.wait_for(asyncio.to_thread(
+                self._diagnostics.early, stage, error=error, registration=registration,
+            ), .25)
+        except Exception:
+            pass
 
     async def start(self) -> None:
         async def run() -> None:

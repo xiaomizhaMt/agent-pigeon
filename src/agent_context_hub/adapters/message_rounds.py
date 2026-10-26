@@ -49,6 +49,17 @@ def unparented_resume(value: dict[str, object], turn: str) -> bool:
     )
 
 
+def direct_android_turn(value: dict[str, object], turn: str) -> bool:
+    """Android is a user entry point only with separate positive user-item provenance."""
+    return (
+        value.get("turn_trigger") == "remote_android"
+        and value.get("turn_id") == turn
+        and value.get("root_turn_id") == turn
+        and value.get("parent_turn_id") is None
+        and value.get("initiating_agent_path") is None
+    )
+
+
 def explicit_user_provenance(metadata: dict[str, object]) -> bool:
     kinds = items(metadata.get("content_item_kinds"))
     sources = items(metadata.get("content_item_metadata"))
@@ -459,6 +470,22 @@ def peer_reference(text: object) -> tuple[str, str, str] | None:
     return ("peer" if kind == "task" else "notification", rid, body_hash)
 
 
+def b_origin_claim(text: object) -> bool:
+    """Malformed B traffic must not silently become a fresh automatic chain."""
+    candidate = content_text(text)
+    return any(
+        marker in candidate
+        for marker in ("[ACH/3", "[agent-context-hub peer/2]", "<ach_bridge")
+    )
+
+
+class CallerWindowIncomplete(RouteError):
+    """A uniquely matched call has an ancestor outside the available record window."""
+
+    def __init__(self, code: str = "caller_context_unverified") -> None:
+        super().__init__(code)
+
+
 def companion_human_root(
     record: dict[str, object], index: dict[str, dict[str, object]], session: RouteSession
 ) -> dict[str, object] | None:
@@ -481,7 +508,9 @@ def companion_human_root(
     seen = {str(record.get("uuid"))}
     for _ in range(32):
         current = index.get(parent)
-        if current is None or parent in seen:
+        if current is None:
+            raise CallerWindowIncomplete("origin_chain_unverified")
+        if parent in seen:
             return None
         seen.add(parent)
         if current.get("sessionId") != session.native_id or current.get("isSidechain") is True:
@@ -546,14 +575,18 @@ def claude_caller(
     root_id = ""
     kind = "unknown"
     while current and str(current.get("uuid")) not in seen:
+        if current.get("sessionId") != session.native_id or current.get("isSidechain") is True:
+            raise RouteError("caller_context_unverified")
         seen.add(str(current.get("uuid")))
         attachment = obj(current.get("attachment"))
         if attachment.get("type") == "queued_command":
             peer = peer_reference(attachment.get("prompt"))
             if obj(attachment.get("origin")).get("kind") == "peer":
                 if peer is None:
-                    raise RouteError("origin_chain_unverified")
-                peers.append(peer)
+                    if b_origin_claim(attachment.get("prompt")):
+                        raise RouteError("origin_chain_unverified")
+                else:
+                    peers.append(peer)
         if claude_prompt(current):
             if current.get("isMeta") is True and current.get("turnCompanion") is True:
                 root = companion_human_root(current, index, session)
@@ -564,10 +597,14 @@ def claude_caller(
             root_id = str(current.get("uuid"))
             origin = obj(current.get("origin"))
             if origin.get("kind") == "peer":
-                peer = peer_reference(obj(current.get("message")).get("content"))
+                text = obj(current.get("message")).get("content")
+                peer = peer_reference(text)
                 if peer is None:
-                    raise RouteError("origin_chain_unverified")
-                peers.append(peer)
+                    if b_origin_claim(text):
+                        raise RouteError("origin_chain_unverified")
+                    kind = "automatic"
+                else:
+                    peers.append(peer)
             elif (
                 origin.get("kind") == "human"
                 and current.get("isMeta") in (None, False)
@@ -576,11 +613,19 @@ def claude_caller(
             ):
                 kind = "human"
             else:
-                # Missing origin is also used for compaction, command echoes and
-                # interruption records. Never turn those into a fresh 12-task chain.
-                raise RouteError("origin_chain_unverified")
+                # This native automatic root can start a chain, but is never a human
+                # quota-reset event. Its record ID groups all calls from this root.
+                if b_origin_claim(obj(current.get("message")).get("content")):
+                    raise RouteError("origin_chain_unverified")
+                kind = "automatic"
             break
-        current = index.get(str(current.get("parentUuid")), {})
+        if current.get("type") in ("system", "summary") and current.get("parentUuid") is None:
+            root_id, kind = str(current.get("uuid")), "automatic"
+            break
+        parent = current.get("parentUuid")
+        if isinstance(parent, str) and parent and parent not in index:
+            raise CallerWindowIncomplete()
+        current = index.get(str(parent), {})
     if not root_id:
         raise RouteError("caller_context_unverified")
     if peers:
@@ -588,7 +633,7 @@ def claude_caller(
         if len(kinds) != 1:
             raise RouteError("origin_chain_ambiguous", tuple(p[1] for p in peers))
         kind = next(iter(kinds))
-    if kind not in ("human", "peer", "notification"):
+    if kind not in ("human", "automatic", "peer", "notification"):
         raise RouteError("caller_context_unverified")
     return CallerOrigin(
         session,
@@ -608,7 +653,7 @@ def arguments_match(tool: str, recorded: dict[str, object], actual: dict[str, ob
         "runtime_status": None,
         "cursor": None,
         "limit": 20,
-        "delivery_mode": "queue",
+        "delivery_mode": "insert",
         "wait_seconds": 0,
         "context_refs": [],
         "seconds": 40,
@@ -619,6 +664,13 @@ def arguments_match(tool: str, recorded: dict[str, object], actual: dict[str, ob
     }
     if tool == "read_reply":
         defaults["limit"] = 16384
+    # An already-loaded old MCP inserts queue into an omitted tool argument. Accept
+    # either known proxy default only when the native call omitted this field;
+    # explicit values and every other argument must still match exactly.
+    if tool == "dispatch_task" and "delivery_mode" not in recorded:
+        mode = actual.get("delivery_mode", "insert")
+        if mode in ("queue", "insert"):
+            defaults["delivery_mode"] = mode
     left, right = {**defaults, **recorded}, {**defaults, **actual}
     if left.get("context_refs") is None:
         left["context_refs"] = []
@@ -668,7 +720,14 @@ def codex_caller(session: RouteSession, turn: str, rows: tuple[Record, ...]) -> 
                 raise RouteError("origin_chain_unverified")
             value = peer_reference(data.get("output"))
             if value is None:
-                raise RouteError("origin_chain_unverified")
+                if (
+                    data.get("namespace") == "agent_context_hub"
+                    or b_origin_claim(data.get("output"))
+                ):
+                    raise RouteError("origin_chain_unverified")
+                # Native non-B delegation remains Agent input, without inventing a
+                # Hub parent receipt. The current native turn owns its new chain.
+                continue
             peers[str(data.get("id"))] = value
     if peers:
         kinds = {v[0] for v in peers.values()}
@@ -684,9 +743,16 @@ def codex_caller(session: RouteSession, turn: str, rows: tuple[Record, ...]) -> 
         )
     if humans and all(manual_attribution(obj(s.get("turn_attribution"))) for s in starts):
         return CallerOrigin(session, turn, humans[0], "human")
-    # Resuming is automatic; only a separate, explicitly user-provenanced input qualifies.
+    # These entry points require a separately verified user item, not merely a trigger name.
     if explicit_humans and all(
-        unparented_resume(obj(s.get("turn_attribution")), turn) for s in starts
+        unparented_resume(obj(s.get("turn_attribution")), turn)
+        or direct_android_turn(obj(s.get("turn_attribution")), turn)
+        for s in starts
     ):
         return CallerOrigin(session, turn, explicit_humans[0], "human")
-    raise RouteError("caller_context_unverified")
+    if any(
+        obj(start.get("turn_attribution")).get("turn_trigger") == "agent_context_hub_message"
+        for start in starts
+    ):
+        raise RouteError("origin_chain_unverified")
+    return CallerOrigin(session, turn, turn, "automatic")

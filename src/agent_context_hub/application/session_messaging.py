@@ -143,6 +143,13 @@ class SessionMessaging:
             raise RouteError("receipt_not_owned")
         return task
 
+    async def abandon(self, caller: CallerOrigin, request_id: str) -> dict[str, object]:
+        # Identity is verified by the transport; no human-root or new-chain grant.
+        await self.current(caller.session)
+        async with self._lock:
+            task = await self.ledger.abandon_sender(caller.session, request_id)
+        return await self.task_view(task)
+
     async def task_view(self, task: RouteTask) -> dict[str, object]:
         view = task.public()
         all_tasks = await self.ledger.tasks()
@@ -170,6 +177,7 @@ class SessionMessaging:
             None,
         )
         view["ordering_barrier"] = previous.request_id if previous else None
+        view["ordering_barrier_reason"] = previous.reason if previous else None
         view["origin_candidates"] = [
             {"request_id": t.request_id, "sender": t.sender.public(), "chain_id": t.chain_id}
             for t in all_tasks
@@ -367,10 +375,10 @@ class SessionMessaging:
                 outcome = await self.transport.wake(session)
                 if outcome != "waking":
                     await self.ledger.wake_state(session, outcome)
-                    return False, outcome
+                    return False, self.transport.not_ready_reason(session) or outcome
             elif wake_state != "waking" or self.clock.now() - started >= 45:
                 await self.ledger.wake_state(session, "wake_failed")
-                return False, "wake_failed"
+                return False, self.transport.not_ready_reason(session) or "wake_failed"
             return False, "waking"
         if state == "unknown":
             return False, "runtime_status_unknown"

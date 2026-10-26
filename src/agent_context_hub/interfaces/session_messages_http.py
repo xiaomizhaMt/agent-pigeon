@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from agent_context_hub.adapters.route_envelope import canonical, digest
 from agent_context_hub.application.session_messaging import SessionMessaging
+from agent_context_hub.domain.errors import HubError
 from agent_context_hub.domain.message_routes import (
     RECEIVER_CLAIM_SECONDS,
     ReceiverLeaseV2,
@@ -19,6 +20,7 @@ from agent_context_hub.domain.message_routes import (
     RouteError,
     RouteInput,
 )
+from agent_context_hub.domain.messaging import native_uuid
 from agent_context_hub.infrastructure.runtime.compatibility import installation_view
 from agent_context_hub.infrastructure.runtime.message_contexts import (
     MessageContexts,
@@ -132,6 +134,10 @@ def session_message_routes(
                 "code": error.code,
                 "message": error.code,
                 "candidate_request_ids": list(error.candidates),
+                **(
+                    {"diagnostic": error.inventory_diagnostic}
+                    if error.inventory_diagnostic else {}
+                ),
             },
             status_code=status,
         )
@@ -370,6 +376,7 @@ def session_message_routes(
         allowed = {
             "list_message_peers",
             "dispatch_task",
+            "abandon_task",
             "await_reply",
             "read_reply",
             "read_context",
@@ -405,6 +412,11 @@ def session_message_routes(
         if tool == "list_message_peers":
             result = await sessions_page(args)
             return result if detail else peers_view(result)
+        if tool == "abandon_task":
+            rid = args.get("request_id")
+            if set(args) != {"request_id"} or not isinstance(rid, str) or not native_uuid(rid):
+                raise RouteError("invalid_input")
+            return display_task({"task": await engine.abandon(caller, rid)})
         if tool == "dispatch_task":
             seconds = args.get("wait_seconds", 0)
             if type(seconds) is not int or not 0 <= seconds <= 40:
@@ -492,8 +504,9 @@ def session_message_routes(
             raise RouteError("receiver_identity_unverified")
         try:
             lease = await verifier.presence(request.client.port, data.model_dump())
-        except RouteError as error:
+        except (RouteError, HubError) as error:
             if error.code != "messaging_not_enabled":
+                await receivers.diagnostics.record(data.desktop_id, error)
                 raise
             return {
                 "state": "messaging_not_enabled",

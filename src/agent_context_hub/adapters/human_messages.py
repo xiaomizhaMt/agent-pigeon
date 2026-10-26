@@ -9,6 +9,7 @@ from agent_context_hub.domain.message_routes import RouteError, RouteSession
 from .message_rounds import (
     claude_prompt,
     content_text,
+    direct_android_turn,
     explicit_user_provenance,
     items,
     manual_attribution,
@@ -112,6 +113,11 @@ def human_event(
         if not attribution.get("turn_trigger"):
             raise RouteError("human_origin_unverified")
         resumed_input = unparented_resume(attribution, turn)
+        android_input = direct_android_turn(attribution, turn)
+        if attribution.get("turn_trigger") == "remote_android" and (
+            not android_input or not explicit_user_provenance(meta)
+        ):
+            return None
         if resumed_input and not explicit_user_provenance(meta):
             return None
         # An automatic turn's initial user-shaped prompt is not personal input.
@@ -121,6 +127,7 @@ def human_event(
             and not manual_attribution(attribution)
             and not attribution.get("input_seen")
             and not resumed_input
+            and not android_input
         )
         turns.setdefault(turn, {})["input_seen"] = True
         if initial_automatic:

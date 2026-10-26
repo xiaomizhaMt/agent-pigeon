@@ -8,7 +8,7 @@ from .messaging import identifier, native_uuid
 
 Endpoint = Literal["codex", "claude"]
 DeliveryMode = Literal["queue", "insert"]
-OriginKind = Literal["human", "peer", "notification", "unknown"]
+OriginKind = Literal["human", "automatic", "peer", "notification", "unknown"]
 MAX_MESSAGE_BYTES = 4096
 MAX_PAGE_BYTES = 16384
 CHAIN_BATCH = 12
@@ -16,8 +16,13 @@ RECEIVER_CLAIM_SECONDS = 2.0
 
 
 class RouteError(Exception):
-    def __init__(self, code: str, candidates: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self, code: str, candidates: tuple[str, ...] = (), *,
+        diagnostic: Literal["inventory_timeout", "inventory_incomplete", "inventory_duplicate"]
+        | None = None,
+    ) -> None:
         self.code, self.candidates = code, candidates
+        self.inventory_diagnostic = diagnostic
         super().__init__(code)
 
 
@@ -104,7 +109,7 @@ class RouteInput:
     target_session_id: str
     request_key: str
     task_body: str
-    delivery_mode: DeliveryMode = "queue"
+    delivery_mode: DeliveryMode = "insert"
     context_refs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:

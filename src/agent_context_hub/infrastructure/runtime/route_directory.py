@@ -215,9 +215,12 @@ class InstalledRouteDirectory:
     async def _sessions(self) -> tuple[RouteSession, ...]:
         inventory = await LocalInventory(self.metadata).inventory(timeout=2)
         if not any(c.complete for c in inventory.coverage):
-            raise RouteError("session_inventory_unavailable")
+            raise RouteError("session_inventory_unavailable", diagnostic=(
+                "inventory_timeout" if "inventory_timeout" in inventory.issues
+                else "inventory_incomplete"
+            ))
         if "duplicate_inventory_identity" in inventory.issues:
-            raise RouteError("session_inventory_unavailable")
+            raise RouteError("session_inventory_unavailable", diagnostic="inventory_duplicate")
         output = []
         for member in inventory.members:
             if member.actor is None or member.identity is None or not member.fields_trusted:
