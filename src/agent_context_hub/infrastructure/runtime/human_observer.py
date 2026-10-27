@@ -12,6 +12,7 @@ from agent_context_hub.adapters.human_messages import human_event
 from agent_context_hub.application.message_route_ports import RouteDirectory
 from agent_context_hub.domain.human_messages import HumanCursor, HumanEvent
 from agent_context_hub.domain.message_routes import RouteError, RouteSession
+from agent_context_hub.infrastructure.client_projects import metadata_scope
 from agent_context_hub.infrastructure.storage.message_routes import SqliteMessageRoutes
 
 from .human_source import resumed_cursor, skip_snapshot, source_time
@@ -144,6 +145,10 @@ class HumanMessageObserver:
         return current
 
     async def scan(self) -> set[str]:
+        with metadata_scope():
+            return await self._scan_snapshot()
+
+    async def _scan_snapshot(self) -> set[str]:
         pending_issues: list[dict[str, object]] = []
         for session in await self.ledger.uninitialized_members():
             try:

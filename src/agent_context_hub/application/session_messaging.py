@@ -3,7 +3,7 @@
 import asyncio
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 
 from agent_context_hub.domain.message_routes import (
@@ -81,6 +81,7 @@ class SessionMessaging:
         poll_seconds: float = 2,
         human_observer: HumanMaintenance | None = None,
         guard: RouteGuard | None = None,
+        read_scope: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> None:
         self.directory, self.ledger, self.codec = directory, ledger, codec
         self.transport, self.clock, self.ids = transport, clock, ids
@@ -90,6 +91,7 @@ class SessionMessaging:
         self._waiters: set[str] = set()
         self.last_error: str | None = None
         self.human_observer, self.guard = human_observer, guard
+        self._read_scope = read_scope
         self.human_blocked: set[str] = set()
 
     async def current(self, session: RouteSession) -> RouteSession:
@@ -394,6 +396,10 @@ class SessionMessaging:
         return True, None
 
     async def tick(self) -> None:
+        with self._read_scope():
+            await self._tick_snapshot()
+
+    async def _tick_snapshot(self) -> None:
         if self._lock.locked():
             return
         async with self._lock:
@@ -530,7 +536,39 @@ class SessionMessaging:
                             replace(notice, state="blocked", reason=error.code)
                         )
 
+    async def _has_claimable(self, receiver: RouteSession) -> bool:
+        # A negative precheck saves an idle receiver a global scan. It never grants authority.
+        if any(
+            task.receiver.session_id == receiver.session_id
+            and task.permit_id is None and task.budget_reserved
+            and task.state in ("queued", "blocked", "waking")
+            for task in await self.ledger.tasks()
+        ):
+            return True
+        return any(
+            notice.recipient.session_id == receiver.session_id
+            and notice.permit_id is None and notice.state in ("pending", "blocked")
+            and not any(rid in self._waiters for rid in notice.request_ids)
+            for notice in await self.ledger.notices()
+        )
+
     async def claim_receiver(
+        self,
+        receiver: RouteSession,
+        owner: str,
+        *,
+        deadline: float | None = None,
+        disconnected: Callable[[], Awaitable[bool]] | None = None,
+    ) -> RouteTask | ReplyNotice | None:
+        deadline = time.monotonic() + RECEIVER_CLAIM_SECONDS if deadline is None else deadline
+        if not await self._has_claimable(receiver):
+            return None
+        with self._read_scope():
+            return await self._claim_receiver(
+                receiver, owner, deadline=deadline, disconnected=disconnected,
+            )
+
+    async def _claim_receiver(
         self,
         receiver: RouteSession,
         owner: str,

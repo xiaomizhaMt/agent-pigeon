@@ -27,6 +27,9 @@ _READS: ContextVar[dict[Path, JsonField | None] | None] = ContextVar("metadata_r
 @contextmanager
 def metadata_scope() -> Iterator[None]:
     """An operation sees one metadata snapshot; nothing survives into the next request."""
+    if _READS.get() is not None:
+        yield
+        return
     token = _READS.set({})
     try:
         yield

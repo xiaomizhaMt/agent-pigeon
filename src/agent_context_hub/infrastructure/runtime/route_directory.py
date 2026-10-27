@@ -56,13 +56,24 @@ class InstalledRouteDirectory:
         _metadata: CurrentClient | None = None,
         _include_permission: bool = True,
     ) -> RouteSession:
+        with metadata_scope():
+            return await self._identify(
+                key, _metadata=_metadata, _include_permission=_include_permission,
+            )
+
+    async def _identify(
+        self,
+        key: str,
+        *,
+        _metadata: CurrentClient | None = None,
+        _include_permission: bool = True,
+    ) -> RouteSession:
         endpoint, actor = split_session(key)
         if not self.projects:
             raise RouteError("messaging_not_enabled")
         try:
             if _metadata is None:
-                with metadata_scope():
-                    current = await self.clients.identify(endpoint, actor)
+                current = await self.clients.identify(endpoint, actor)
             else:
                 current = _metadata
             directory = current.project.directory

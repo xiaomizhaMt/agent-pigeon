@@ -38,7 +38,10 @@ from agent_context_hub.application.sync import SyncService
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.messaging import CompletionMethod, ObserverCapabilities
 from agent_context_hub.infrastructure.client_inventory import LocalInventory, UnavailableInventory
-from agent_context_hub.infrastructure.client_projects import LocalClientProjects
+from agent_context_hub.infrastructure.client_projects import (
+    LocalClientProjects,
+    metadata_scope,
+)
 from agent_context_hub.infrastructure.native_clients import LocalCurrentClients
 from agent_context_hub.infrastructure.runtime.claude_peer import (
     LocalPeerMetadata,
@@ -333,6 +336,7 @@ async def assembled(
                 SystemClock(),
                 RandomIds(),
                 human_observer=HumanMessageObserver(route_directory, route_ledger),
+                read_scope=metadata_scope,
                 guard=QualificationGuard(
                     layout,
                     settings.messaging_compatibility,
