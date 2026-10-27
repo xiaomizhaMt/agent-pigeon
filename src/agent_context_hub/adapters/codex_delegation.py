@@ -5,7 +5,6 @@ import re
 from agent_context_hub.domain.message_routes import MAX_MESSAGE_BYTES, RouteError
 from agent_context_hub.domain.messaging import native_uuid
 
-DISPLAY_NOTICE = "上方链接仅返回本对话；正常回复由 B 自动回传。"
 WRAPPER = re.compile(
     r"<codex_delegation>\n  <source_thread_id>([^<\n]+)</source_thread_id>\n"
     r"  <ach_bridge>3</ach_bridge>\n  <input>([\s\S]*)</input>\n</codex_delegation>"

@@ -1,11 +1,13 @@
 """Read only the log resolved from native session metadata, with bounded evidence."""
 
 import asyncio
+import hashlib
 import json
 import os
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 
 from agent_context_hub.adapters.message_rounds import (
     Record,
@@ -72,19 +74,120 @@ def anchor(session: RouteSession) -> dict[str, object]:
     }
 
 
-def records(
-    session: RouteSession, value: dict[str, object] | None = None, *, full_codex: bool = False
+def _span_parts(stream: BinaryIO, start: int, end: int) -> Iterator[bytes]:
+    stream.seek(start)
+    while stream.tell() < end:
+        raw = stream.read(min(256 * 1024, end - stream.tell()))
+        if not raw:
+            raise RouteError("source_generation_changed")
+        yield raw
+
+
+def _verify_span(stream: BinaryIO, start: int, end: int, expected: str) -> None:
+    signature = hashlib.sha256()
+    for raw in _span_parts(stream, start, end):
+        signature.update(raw)
+    if signature.hexdigest() != expected:
+        raise RouteError("source_generation_changed")
+
+
+def _codex_window(
+    stream: BinaryIO, end: int, width: int,
+) -> tuple[tuple[Record, ...], int, str]:
+    begin = max(0, end - width)
+    stream.seek(max(0, begin - 1))
+    boundary = not begin or stream.read(1) == b"\n"
+    stream.seek(begin)
+    if not boundary:
+        # Discard only the line fragment preceding this window, never a parsed input.
+        while stream.tell() < end:
+            raw = stream.readline(min(256 * 1024, end - stream.tell()))
+            if not raw:
+                raise RouteError("source_generation_changed")
+            if raw.endswith(b"\n"):
+                break
+    start = stream.tell()
+    signature = hashlib.sha256()
+    result: list[Record] = []
+    while stream.tell() < end:
+        if len(result) >= 4096:
+            raise RouteError("observation_limit")
+        offset = stream.tell()
+        raw = stream.readline(min(MAX_RECORD + 1, end - offset))
+        if not raw:
+            raise RouteError("source_generation_changed")
+        signature.update(raw)
+        if len(raw) > MAX_RECORD:
+            from .human_source import skip_snapshot
+
+            try:
+                skipped = skip_snapshot(stream, raw, end - offset)
+            except RouteError:
+                raise RouteError("native_record_limit") from None
+            stop = stream.tell()
+            # Include skipped state bytes in the consistency hash using fixed memory.
+            for part in _span_parts(stream, offset + len(raw), stop):
+                signature.update(part)
+            if skipped is None:
+                break
+            continue
+        if not raw.endswith(b"\n"):
+            break
+        try:
+            value = json.loads(raw)
+            if not isinstance(value, dict):
+                raise ValueError("record")
+            row: dict[str, object] = {str(k): v for k, v in value.items()}
+        except ValueError, TypeError, RecursionError:
+            raise RouteError("schema_mismatch") from None
+        result.append((row, {"start": offset, "end": stream.tell(), "sha256": digest(raw)}))
+    return tuple(result), start, signature.hexdigest()
+
+
+def _codex_records(
+    path: Path, stream: BinaryIO, stat: os.stat_result, need_turn: str | None,
 ) -> tuple[Record, ...]:
+    end, width = stat.st_size, min(MAX_RECORD, CODEX_WINDOW)
+    previous: tuple[int, str] | None = None
+    while True:
+        if path.stat().st_ino != stat.st_ino or os.fstat(stream.fileno()).st_size < end:
+            raise RouteError("source_generation_changed")
+        if previous is not None:
+            _verify_span(stream, previous[0], end, previous[1])
+        rows, start, signature = _codex_window(stream, end, width)
+        found = any(
+            row.get("type") == "event_msg"
+            and obj(row.get("payload")).get("type") == "task_started"
+            and (need_turn is None or obj(row.get("payload")).get("turn_id") == need_turn)
+            for row, _ in rows
+        )
+        if found or start == 0:
+            _verify_span(stream, start, end, signature)
+            if path.stat().st_ino != stat.st_ino or os.fstat(stream.fileno()).st_size < end:
+                raise RouteError("source_generation_changed")
+            return rows
+        if width >= CODEX_WINDOW:
+            raise RouteError("observation_limit")
+        previous = start, signature
+        width = min(width * 2, CODEX_WINDOW)
+
+
+def records(
+    session: RouteSession, value: dict[str, object] | None = None, *, need_turn: str | None = None
+) -> tuple[Record, ...]:
+    if need_turn is not None and (
+        session.endpoint != "codex" or value is not None or not need_turn
+    ):
+        raise RouteError("source_unverified")
     path = source_path(session)
     offset = 0
     result: list[Record] = []
     with path.open("rb") as stream:
         stat = os.fstat(stream.fileno())
         if value is None:
-            # Tail is the fast path. A missing Codex start requires the bounded full source.
-            if full_codex and session.endpoint != "codex":
-                raise RouteError("source_unverified")
-            offset = 0 if full_codex else max(0, stat.st_size - MAX_RECORD)
+            if session.endpoint == "codex":
+                return _codex_records(path, stream, stat, need_turn)
+            offset = max(0, stat.st_size - MAX_RECORD)
             stream.seek(offset)
             if offset:
                 stream.readline(MAX_RECORD)
@@ -150,10 +253,6 @@ def records(
             offset += len(line)
         if path.stat().st_ino != stat.st_ino or os.fstat(stream.fileno()).st_size < stat.st_size:
             raise RouteError("source_generation_changed")
-    if session.endpoint == "codex" and value is None and not full_codex and not any(
-        obj(row.get("payload")).get("type") == "task_started" for row, _ in result
-    ):
-        return records(session, full_codex=True)
     return tuple(result)
 
 
@@ -170,16 +269,10 @@ async def resolve_caller(
                 from .claude_origin_source import resolve_claude_origin
 
                 return await asyncio.to_thread(resolve_claude_origin, session, tool, arguments)
-            data = await asyncio.to_thread(records, session)
             if session.endpoint == "codex":
                 if not turn_id:
                     raise RouteError("caller_identity_unverified")
-                if not any(
-                    obj(row.get("payload")).get("type") == "task_started"
-                    and obj(row.get("payload")).get("turn_id") == turn_id
-                    for row, _ in data
-                ):
-                    data = await asyncio.to_thread(records, session, full_codex=True)
+                data = await asyncio.to_thread(records, session, need_turn=turn_id)
                 return codex_caller(session, turn_id, data)
             raise RouteError("caller_identity_unverified")
         except RouteError as error:
