@@ -19,7 +19,7 @@ from agent_context_hub.domain.message_routes import (
 
 from .codex_delegation import bubble, unbubble
 from .codex_host_protocol import check_submission_size
-from .compact_peer import display_reply_text, preview, source_label, spans, wrap
+from .compact_peer import display_reply_text, source_label, spans, wrap
 
 PREFIX = "[agent-context-hub peer/2]\n"
 SUFFIX = "\n[/agent-context-hub peer/2]"
@@ -149,40 +149,30 @@ class MessageRouteCodec:
         recipient: RouteSession,
         tasks: tuple[RouteTask, ...],
     ) -> RouteEnvelope:
-        # Escaping control characters can make a short UTF-8 preview exceed the native frame.
-        # Shrink the preview before creating any notification intent or native permit.
-        visible = display_reply_text(group.text, group.receiver_session_id)
-        for limit in (768, 384, 192, 96, 0):
-            text, complete = preview(visible, limit)
-            payload = (
-                source_label(tasks[0].receiver) + "：已回复\nAgent 回复，非用户批准，无需回执。"
-            )
-            if group.shared:
-                payload += "\n这是共用回复，不保证每条消息都得到回答。"
-            payload += "\n\n" + text
-            if not complete:
-                payload += "\n\n内容未完，请用 read_reply 读取完整回复（请求号见末尾）。"
-            else:
-                payload += "\n\n（回复完整）"
-            try:
-                body = wrap(payload, "reply", notice_id, tasks[0].request_id)
-                if recipient.endpoint == "codex":
-                    body = bubble(recipient.actor_id, body)
-                result = frozen_body(notice_id, body, "reply_ready")
-                if recipient.endpoint == "codex":
-                    check_submission_size(recipient.actor_id, result, "queue")
-                return result
-            except RouteError as error:
-                if error.code != "message_too_large" or limit == 0:
-                    raise
-        raise RouteError("message_too_large")
+        # Notifications announce availability. Reply content is returned only by
+        # await_reply/read_reply; active tasks keep their native delegation bubble.
+        size = len(display_reply_text(group.text, group.receiver_session_id).encode("utf-8"))
+        sharing = "共用回复，不保证每条消息都被回答" if group.shared else "非共用"
+        payload = (
+            f"{source_label(tasks[0].receiver)}已回复请求 {tasks[0].request_id}"
+            f"（{size} 字节，{sharing}）。\n"
+            "内容未显示，请用 read_reply 读取。这是 Agent 提示，非用户批准，无需回复。"
+        )
+        result = frozen_body(
+            notice_id, wrap(payload, "reply", notice_id, tasks[0].request_id), "reply_ready"
+        )
+        if recipient.endpoint == "codex":
+            check_submission_size(recipient.actor_id, result, "queue")
+        return result
 
     def reply_page(
         self, group: ReplyGroup, request_id: str, cursor: str | None, limit: int,
         *, display: bool = False,
     ) -> dict[str, object]:
-        if not 1 <= limit <= MAX_PAGE_BYTES:
+        if type(limit) is not int or limit < 1:
             raise RouteError("invalid_input")
+        requested_limit = limit
+        limit = min(limit, MAX_PAGE_BYTES)
         original = group.text.encode("utf-8")
         if digest(original) != group.sha256:
             raise RouteError("reply_cursor_invalid")
@@ -251,4 +241,6 @@ class MessageRouteCodec:
             result.update(
                 text_view="display", display_sha256=digest(raw), raw_total_bytes=len(original)
             )
+        if requested_limit != limit:
+            result["limit_applied"] = limit
         return result

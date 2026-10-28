@@ -67,7 +67,12 @@ requires verified sender identity but no human root, and unblocks later distinct
 It does not retract, refund, resend, or authorize replacing the old possibly delivered task.
 Other senders' tasks and already-delivered tasks awaiting replies cannot use this operation.
 The original receipts and used quota remain; cancellation cannot undo an issued permit.
-Waits are at most 40 seconds. Follow continuation cursors before claiming a complete read.
+Waits are at most 40 seconds. On inbound_waiting, finish this turn to allow queued input;
+continue the original receipt afterwards without resending. Reply content is returned by
+await_reply/read_reply, not an automatic summary. Availability notices contain no reply text
+or preview. Codex notices use plain tool output; active messages keep source-labelled bubbles.
+Positive read_reply limits above 16384 are clamped and reported in limit_applied.
+Follow every next_cursor before claiming a complete read of the selected view.
 Verified B tasks/notifications inherit their original chain. A verified native automatic
 root without a B parent may also start a new chain of 12, using a deterministic native root ID.
 Calls from the same root share its budget. Automatic does not mean human. The 12-dispatch

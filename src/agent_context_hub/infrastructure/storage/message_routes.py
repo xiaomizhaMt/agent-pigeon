@@ -615,6 +615,47 @@ class SqliteMessageRoutes:
 
         return await self.state._run(operation)
 
+    async def reply_read_states(self, session_id: str) -> dict[str, tuple[bool, bool, bool]]:
+        """Return tracked/partial/complete for this sender's non-abandoned reply groups."""
+        def operation() -> dict[str, tuple[bool, bool, bool]]:
+            rows = self.state._db().execute(
+                "SELECT g.reply_group_id, g.rowid>b.group_rowid OR r.reply_group_id IS NOT NULL, "
+                "r.partial_at IS NOT NULL, r.completed_at IS NOT NULL "
+                "FROM messaging_reply_groups g CROSS JOIN messaging_reply_read_baseline b "
+                "LEFT JOIN messaging_reply_reads r "
+                "ON r.reply_group_id=g.reply_group_id AND r.session_id=? "
+                "WHERE b.id=1 AND EXISTS (SELECT 1 FROM messaging_reply_members m "
+                "JOIN messaging_tasks_v2 t ON t.request_id=m.request_id "
+                "WHERE m.reply_group_id=g.reply_group_id AND t.sender_id=? "
+                "AND t.state<>'abandoned')",
+                (session_id, session_id),
+            )
+            return {row[0]: (bool(row[1]), bool(row[2]), bool(row[3])) for row in rows}
+
+        return await self.state._run(operation)
+
+    async def record_reply_read(
+        self, reply_group_id: str, session_id: str, completed: bool, now: float,
+    ) -> None:
+        def operation() -> None:
+            # A receiver may inspect a receipt too; that must not mark a sender's copy read.
+            with transaction(self.state._db()) as db:
+                owned = db.execute(
+                    "SELECT 1 FROM messaging_reply_members m JOIN messaging_tasks_v2 t "
+                    "ON t.request_id=m.request_id WHERE m.reply_group_id=? AND t.sender_id=? "
+                    "AND t.state<>'abandoned' LIMIT 1", (reply_group_id, session_id),
+                ).fetchone()
+                if owned is None:
+                    return
+                db.execute(
+                    "INSERT INTO messaging_reply_reads VALUES(?,?,?,?) "
+                    "ON CONFLICT(reply_group_id,session_id) DO UPDATE SET "
+                    "completed_at=COALESCE(messaging_reply_reads.completed_at,excluded.completed_at)",
+                    (reply_group_id, session_id, now, now if completed else None),
+                )
+
+        await self.state._run(operation)
+
     async def notices(self) -> tuple[ReplyNotice, ...]:
         return await self.state._run(
             lambda: tuple(

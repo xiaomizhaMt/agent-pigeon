@@ -129,7 +129,12 @@ def register_message_tools(
     async def await_reply(
         request_id: str, ctx: Context[None, Any], seconds: int = 40, detail: bool = False
     ) -> object:
-        """Wait on the same receipt. detail returns raw reply text and receipt diagnostics."""
+        """Wait on the same receipt; inbound_waiting asks this turn to finish for queued input.
+
+        Reply content is a tool result, never an automatic summary. Follow every next_cursor.
+        Availability notices need no acknowledgement. detail returns raw text and diagnostics.
+        ready_replies lists up to 10 other unread groups; finish their pages to clear the list.
+        """
         return await ask(
             "await_reply", {"request_id": request_id, "seconds": seconds, "detail": detail}, ctx
         )
@@ -143,6 +148,9 @@ def register_message_tools(
 
         detail=true returns the original text and evidence. Follow next_cursor until complete.
         Cursors are view-specific; start from cursor=null after changing detail or view version.
+        A positive limit above 16384 is clamped; limit_applied reports the actual page bound.
+        Reply availability notices contain no reply preview and require no acknowledgement.
+        ready_replies lists other unread groups, shared per sender; partially_read needs more pages.
         """
         return await ask(
             "read_reply",

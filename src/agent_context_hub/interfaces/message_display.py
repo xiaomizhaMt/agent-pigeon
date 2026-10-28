@@ -5,6 +5,13 @@ import ntpath
 from agent_context_hub.adapters.message_rounds import items, obj
 
 
+def available_reply_view(value: dict[str, object]) -> dict[str, object]:
+    return {key: value[key] for key in (
+        "ready_replies", "ready_replies_total", "untracked_before",
+        "ready_replies_unavailable", "read_tracking_unavailable",
+    ) if value.get(key)}
+
+
 def reply_view(page: dict[str, object]) -> dict[str, object]:
     result = {
         "request_id": page["request_id"],
@@ -13,9 +20,12 @@ def reply_view(page: dict[str, object]) -> dict[str, object]:
     }
     if page.get("next_cursor") is not None:
         result["next_cursor"] = page["next_cursor"]
+    if "limit_applied" in page:
+        result["limit_applied"] = page["limit_applied"]
     if page.get("whole_reply_shared"):
         result["shared"] = True
         result["note"] = "共用回复，不保证每条消息都得到回答。"
+    result.update(available_reply_view(page))
     return result
 
 
@@ -83,7 +93,11 @@ def task_view(
             view["queue_position"] = task["queue_position"]
     if result.get("wait_reason") == "wait_timeout_task_retained":
         view["timed_out"] = True
+    if result.get("wait_reason") == "inbound_waiting":
+        view["wait_reason"] = "inbound_waiting"
+        view["note"] = "有排队消息等待本对话空闲；请先结束当前处理，继续跟随原回执。"
     page = obj(result.get("reply_page"))
+    view.update(available_reply_view(result))
     if page:
         view.update(reply_view(page))
     return view

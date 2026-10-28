@@ -213,6 +213,57 @@ class SessionMessaging:
         view["budget"] = chain
         return view
 
+    async def ready_replies(
+        self, caller: CallerOrigin, exclude_group: str | None, *, display: bool,
+    ) -> dict[str, object]:
+        try:
+            sid = caller.session.session_id
+            states = await self.ledger.reply_read_states(sid)
+            tasks = await self.ledger.tasks()
+            groups = []
+            untracked = 0
+            for gid, (tracked, partial, complete) in states.items():
+                if gid == exclude_group or complete:
+                    continue
+                if not tracked:
+                    untracked += 1
+                    continue
+                owned = tuple(t for t in tasks if t.sender.session_id == sid
+                              and t.reply_group_id == gid and t.state != "abandoned")
+                if not owned:
+                    continue
+                group = await self.ledger.reply(gid)
+                groups.append((group, owned, partial))
+            groups.sort(key=lambda item: (item[0].created_at, item[0].reply_group_id))
+            ready = []
+            for group, owned, partial in groups[:10]:
+                page = self.codec.reply_page(group, owned[0].request_id, None, 16384,
+                                             display=display)
+                source = owned[0].receiver
+                ready.append({
+                    "request_ids": [t.request_id for t in owned],
+                    "reply_group_id": group.reply_group_id,
+                    "reply_from": {"session_id": source.session_id, "endpoint": source.endpoint,
+                                   "title": source.title},
+                    "total_bytes": page["total_bytes"],
+                    "whole_reply_shared": group.shared,
+                    "partially_read": partial,
+                })
+            return {"ready_replies": ready, "ready_replies_total": len(groups),
+                    "untracked_before": untracked}
+        except Exception:
+            # Reading progress is advisory. Never discard a valid reply if tracking fails,
+            # and never present an unavailable list as an empty, fully-read inbox.
+            return {"ready_replies_unavailable": True}
+
+    async def _waiting_result(
+        self, caller: CallerOrigin, task: RouteTask, reason: str, *, display: bool,
+    ) -> dict[str, object]:
+        return {
+            "task": await self.task_view(task), "reply_page": None, "wait_reason": reason,
+            **await self.ready_replies(caller, task.reply_group_id, display=display),
+        }
+
     async def read_reply(
         self,
         caller: CallerOrigin,
@@ -226,6 +277,15 @@ class SessionMessaging:
             raise RouteError("reply_pending")
         group = await self.ledger.reply(task.reply_group_id)
         result = self.codec.reply_page(group, request_id, cursor, limit, display=display)
+        try:
+            # Persist only after a valid page has been produced. This records tool access,
+            # not human acknowledgement; notification delivery never marks a reply read.
+            await self.ledger.record_reply_read(
+                group.reply_group_id, caller.session.session_id,
+                result["next_cursor"] is None, self.clock.now(),
+            )
+        except Exception:
+            result["read_tracking_unavailable"] = True
         # An explicit read consumes this notification intent, not a new task budget.
         for notice in await self.ledger.notices():
             if (
@@ -238,6 +298,7 @@ class SessionMessaging:
                     await self.ledger.notice_update(
                         replace(notice, state="suppressed", reason="reply_read_requested")
                     )
+        result.update(await self.ready_replies(caller, group.reply_group_id, display=display))
         return result
 
     async def wait(
@@ -256,32 +317,37 @@ class SessionMessaging:
             while True:
                 task = await self.owned(caller, request_id)
                 if task.reply_group_id:
+                    page = await self.read_reply(caller, request_id, display=display)
                     return {
                         "task": await self.task_view(task),
-                        "reply_page": await self.read_reply(caller, request_id, display=display),
+                        "reply_page": page,
                         "wait_reason": None,
+                        **{key: value for key, value in page.items()
+                           if key.startswith("ready_replies") or key == "untracked_before"},
                     }
+                incoming = await self.ledger.tasks()
+                if any(
+                    t.receiver.session_id == caller.session.session_id and t.mode == "queue"
+                    and t.state == "blocked" and t.reason == "receiver_busy_queued"
+                    and t.permit_id is None and predecessor(incoming, t) is None
+                    for t in incoming
+                ):
+                    return await self._waiting_result(caller, task, "inbound_waiting",
+                                                      display=display)
                 reason = task.reason
                 if task.state in ("queued", "waking", "budget_paused", "blocked"):
                     # Waiting here can prevent the very round which releases the receiver.
-                    return {
-                        "task": await self.task_view(task),
-                        "reply_page": None,
-                        "wait_reason": reason or "queue_or_dependency_wait",
-                    }
+                    return await self._waiting_result(
+                        caller, task, reason or "queue_or_dependency_wait", display=display,
+                    )
                 if task.state in TERMINAL or task.state == "unknown":
-                    return {
-                        "task": await self.task_view(task),
-                        "reply_page": None,
-                        "wait_reason": reason or task.state,
-                    }
+                    return await self._waiting_result(caller, task, reason or task.state,
+                                                      display=display)
                 left = deadline - asyncio.get_running_loop().time()
                 if left <= 0:
-                    return {
-                        "task": await self.task_view(task),
-                        "reply_page": None,
-                        "wait_reason": "wait_timeout_task_retained",
-                    }
+                    return await self._waiting_result(
+                        caller, task, "wait_timeout_task_retained", display=display,
+                    )
                 await asyncio.sleep(min(0.1, left))
         finally:
             self._waiters.discard(request_id)
