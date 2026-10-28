@@ -16,13 +16,18 @@ class SqliteArchives:
         self.state = state
         self.codec = ArchiveCodec()
 
-    async def select(self, source_key: str, source: SourceSession) -> None:
+    async def select(
+        self, source_key: str, source: SourceSession, *, promote: bool = True
+    ) -> None:
+        # B reads and polling preserve an existing mode; explicit A selection promotes it.
         payload = json.dumps(asdict(source), ensure_ascii=False, allow_nan=False)
+        mode = "continuous" if promote else "on_demand"
         await self.state._run(
             lambda: self.state._db().execute(
-                "INSERT INTO archive_sources(source_key,source_json) VALUES (?,?) "
-                "ON CONFLICT(source_key) DO UPDATE SET source_json=excluded.source_json",
-                (source_key, payload),
+                "INSERT INTO archive_sources(source_key,source_json,capture_mode) VALUES (?,?,?) "
+                "ON CONFLICT(source_key) DO UPDATE SET source_json=excluded.source_json, "
+                "capture_mode=CASE WHEN ? THEN 'continuous' ELSE archive_sources.capture_mode END",
+                (source_key, payload, mode, promote),
             )
         )
 
@@ -33,7 +38,7 @@ class SqliteArchives:
                     SelectedSource(r[0], source_session(json.loads(r[1])), r[2], r[3], r[4])
                     for r in self.state._db().execute(
                         "SELECT source_key,source_json,latest_snapshot,last_checked,last_error "
-                        "FROM archive_sources ORDER BY rowid"
+                        "FROM archive_sources WHERE capture_mode='continuous' ORDER BY rowid"
                     )
                 )
             except (ValueError, KeyError, TypeError) as exc:
@@ -72,9 +77,7 @@ class SqliteArchives:
 
         return await self.state._run(read)
 
-    async def commit(self, entry: SnapshotEntry, projection: Projection) -> None:
-        payload = self.codec.encode_projection(projection)
-
+    async def commit(self, entry: SnapshotEntry) -> None:
         def write() -> None:
             db = self.state._db()
             db.execute("BEGIN IMMEDIATE")
@@ -98,9 +101,6 @@ class SqliteArchives:
                             entry.captured_at,
                             entry.complete_end,
                         ),
-                    )
-                    db.execute(
-                        "INSERT INTO archive_index VALUES (?,?)", (entry.snapshot_id, payload)
                     )
                     db.execute(
                         "UPDATE archive_sources SET latest_snapshot=?,last_checked=?,"
@@ -140,12 +140,3 @@ class SqliteArchives:
 
         return await self.state._run(read)
 
-    async def index(self, snapshot_id: str, projection: Projection) -> None:
-        payload = self.codec.encode_projection(projection)
-        await self.state._run(
-            lambda: self.state._db().execute(
-                "INSERT INTO archive_index VALUES (?,?) "
-                "ON CONFLICT(snapshot_id) DO UPDATE SET projection=excluded.projection",
-                (snapshot_id, payload),
-            )
-        )

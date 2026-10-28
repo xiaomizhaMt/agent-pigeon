@@ -63,7 +63,7 @@ class MessageContexts:
         token = cursor_decode(cursor) if cursor is not None else None
         if token is None:
             # Reuses immutable archive storage, not A's pair/sync or acknowledgement state.
-            snapshot = await self.archives.archive_selected(target.source_path)
+            snapshot = await self.archives.archive_for_read(target.source_path)
             if (snapshot.source.identity.endpoint, snapshot.source.identity.session_id) != (
                 target.endpoint,
                 target.native_id,

@@ -189,15 +189,19 @@ class ArchiveService:
     async def archive_selected(self, locator: str) -> SnapshotManifest:
         return await self._complete(self._select_and_capture(locator))
 
+    async def archive_for_read(self, locator: str) -> SnapshotManifest:
+        """Capture once for B; never promote a read to A's persistent selection."""
+        return await self._complete(self._select_and_capture(locator, promote=False))
+
     async def _select_and_capture(
-        self, locator: str, *, expected_key: str | None = None
+        self, locator: str, *, expected_key: str | None = None, promote: bool = True
     ) -> SnapshotManifest:
         async with self._lock:
             source = await self.sources.probe(locator)
             key = self.sources.source_key(source)
             if expected_key is not None and key != expected_key:
                 raise HubError(ErrorCode.TARGET_CHANGED)
-            await self.catalog.select(key, source)
+            await self.catalog.select(key, source, promote=promote)
             return await self._capture_checked(key, source)
 
     async def _chunks(self, references: tuple[ObjectRef, ...]) -> AsyncIterator[bytes]:
@@ -308,14 +312,21 @@ class ArchiveService:
             raise HubError(ErrorCode.STORAGE_UNAVAILABLE) from exc
 
     async def _projection(self, manifest: SnapshotManifest) -> Projection:
-        projection = await self.catalog.indexed(manifest.snapshot_id)
-        if (
-            projection is None
-            or self.objects.digest(self.codec.encode_projection(projection))
-            != manifest.projection.sha256
-        ):
+        try:
             projection = self.codec.decode_projection(await self.objects.read(manifest.projection))
-            await self.catalog.index(manifest.snapshot_id, projection)
+        except HubError as error:
+            if error.code not in (ErrorCode.STORAGE_CORRUPT, ErrorCode.STORAGE_UNAVAILABLE):
+                raise
+            cached = await self.catalog.indexed(manifest.snapshot_id)
+            if cached is None:
+                raise error
+            encoded = self.codec.encode_projection(cached)
+            if (
+                len(encoded) != manifest.projection.size
+                or self.objects.digest(encoded) != manifest.projection.sha256
+            ):
+                raise error
+            projection = cached
         if (
             len(projection.records) != manifest.record_count
             or (projection.records[-1].position.end if projection.records else 0)
@@ -504,7 +515,6 @@ class ArchiveService:
             SnapshotEntry(
                 manifest.snapshot_id, key, manifest_ref, manifest.captured_at, evidence.complete_end
             ),
-            projection,
         )
         self._observations[key] = (evidence.observation, self.clock.now())
         self._log(
@@ -700,7 +710,7 @@ class ArchiveService:
                     refreshed = await self.sources.probe(selected.source.source_locator)
                     if self.sources.source_key(refreshed) != selected.source_key:
                         raise HubError(ErrorCode.SOURCE_UNSTABLE)
-                    await self.catalog.select(selected.source_key, refreshed)
+                    await self.catalog.select(selected.source_key, refreshed, promote=False)
                     await self._capture_checked(selected.source_key, refreshed)
                 except (HubError, OSError) as exc:
                     code = (
