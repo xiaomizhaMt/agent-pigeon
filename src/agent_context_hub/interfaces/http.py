@@ -374,4 +374,7 @@ def create_app(
         mcp_authorize,
         instance_id=instance_id,
     )
+    from .claude_wake_http import routes as claude_wake_routes
+
+    claude_wake_routes(app, session_messaging, route_verifier, hook_authorize)
     return app

@@ -60,6 +60,17 @@ def add_parser(commands: Any) -> None:
         child = actions.add_parser(name)
         child.add_argument("--json", action="store_true")
         child.add_argument("--project", type=Path)
+    wake = actions.add_parser("wake", help="Claude 隐藏回复通知钩子的预览、安装和回退")
+    wake_actions = wake.add_subparsers(dest="wake_action", required=True)
+    for name in ("plan", "status", "enable", "disable"):
+        child = wake_actions.add_parser(name)
+        child.add_argument("--json", action="store_true")
+        if name in ("plan", "status"):
+            child.add_argument("--out", type=Path)
+        if name in ("enable", "disable"):
+            child.add_argument("--apply", action="store_true")
+        if name == "enable":
+            child.add_argument("--expect-plan", required=True)
     child = actions.add_parser("disable")
     child.add_argument("--project", type=Path, default=Path.cwd())
     child.add_argument("--part", choices=("service", "codex", "claude", "all"), required=True)
@@ -86,7 +97,20 @@ def dispatch(args: argparse.Namespace) -> int:
     if args.b_action == "service" and args.service_action == "run":
         return run_service(args)
     result: dict[str, Any]
-    if args.b_action in ("plan", "enable"):
+    if args.b_action == "wake":
+        from agent_context_hub.infrastructure.runtime import claude_wake_install as wake
+
+        if args.wake_action == "plan":
+            result = wake.plan(layout)
+        elif args.wake_action == "status":
+            result = wake.status(layout)
+        elif not args.apply:
+            raise RouteError("apply_flag_required")
+        elif args.wake_action == "enable":
+            result = wake.enable(layout, args.expect_plan)
+        else:
+            result = wake.disable(layout)
+    elif args.b_action in ("plan", "enable"):
         value = (
             life.resume_or_plan(
                 layout,

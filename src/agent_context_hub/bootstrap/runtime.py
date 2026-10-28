@@ -47,6 +47,7 @@ from agent_context_hub.infrastructure.runtime.claude_peer import (
     LocalPeerMetadata,
     WindowsPeerVerifier,
 )
+from agent_context_hub.infrastructure.runtime.claude_wake_install import available as wake_available
 from agent_context_hub.infrastructure.runtime.compatibility import (
     QualificationGuard,
     notice_callback,
@@ -337,6 +338,8 @@ async def assembled(
                 RandomIds(),
                 human_observer=HumanMessageObserver(route_directory, route_ledger),
                 read_scope=metadata_scope,
+                wake_hooks=True,
+                wake_available=lambda: wake_available(layout),
                 guard=QualificationGuard(
                     layout,
                     settings.messaging_compatibility,

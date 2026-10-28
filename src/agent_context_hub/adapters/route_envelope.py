@@ -96,6 +96,15 @@ def frozen_body(message_id: str, body: str, kind: str = "task") -> RouteEnvelope
 
 
 class MessageRouteCodec:
+    def wake_notification(
+        self, notice_id: str, permit_id: str, group: ReplyGroup, tasks: tuple[RouteTask, ...],
+    ) -> tuple[str, str]:
+        from .claude_wake import render
+
+        size = len(display_reply_text(group.text, group.receiver_session_id).encode("utf-8"))
+        return render(notice_id, permit_id, source_label(tasks[0].receiver),
+                      tasks[0].request_id, size, group.shared)
+
     def fingerprint(self, value: RouteInput) -> str:
         return digest(
             canonical(

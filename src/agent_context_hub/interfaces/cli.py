@@ -12,6 +12,10 @@ from agent_context_hub.infrastructure.runtime.paths import StoreLayout
 
 
 def main() -> int:
+    if "claude-wake-hook" in sys.argv[1:]:
+        from .claude_wake_hook import main as wake_hook
+
+        return wake_hook(sys.argv[1:])
     if len(sys.argv) == 2 and sys.argv[1] == "message-route-worker":
         from agent_context_hub.infrastructure.runtime.route_worker import main as route_worker
 

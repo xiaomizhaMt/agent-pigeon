@@ -475,7 +475,7 @@ def b_origin_claim(text: object) -> bool:
     candidate = content_text(text)
     return any(
         marker in candidate
-        for marker in ("[ACH/3", "[agent-context-hub peer/2]", "<ach_bridge")
+        for marker in ("[ACH/3", "[agent-context-hub peer/2]", "<ach_bridge", "ACH-WAKE notice=")
     )
 
 
@@ -572,6 +572,7 @@ def claude_caller(
     current, block = calls[0]
     seen: set[str] = set()
     peers: list[tuple[str, str, str]] = []
+    wake_inputs = []
     root_id = ""
     kind = "unknown"
     while current and str(current.get("uuid")) not in seen:
@@ -596,7 +597,17 @@ def claude_caller(
                 continue
             root_id = str(current.get("uuid"))
             origin = obj(current.get("origin"))
-            if origin.get("kind") == "peer":
+            if origin.get("kind") == "task-notification" and "ACH-WAKE notice=" in content_text(
+                obj(current.get("message")).get("content")
+            ):
+                from .claude_wake import reference
+
+                wake = reference(session, rows, current)
+                if wake is None:
+                    raise RouteError("origin_chain_unverified")
+                wake_inputs.append(wake)
+                peers.append(("notification", wake.notification_id, wake.body_sha256))
+            elif origin.get("kind") == "peer":
                 text = obj(current.get("message")).get("content")
                 peer = peer_reference(text)
                 if peer is None:
@@ -642,6 +653,7 @@ def claude_caller(
         cast(OriginKind, kind),
         tuple(p[1] for p in peers),
         tuple(p[2] for p in peers),
+        tuple(wake_inputs),
     )
 
 

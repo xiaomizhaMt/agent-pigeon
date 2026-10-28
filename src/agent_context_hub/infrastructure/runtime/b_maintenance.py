@@ -102,6 +102,10 @@ def disable(
             ):
                 service_action(layout, "stop", tasks)
         targets = ("codex", "claude", "service") if part == "all" else (part,)
+        if not remaining and part in ("claude", "all"):
+            from .claude_wake_install import disable as disable_wake
+
+            disable_wake(layout, lock_held=True)
         for target in targets:
             owned = parts.get(target, {})
             if not owned or owned.get("state") == "disabled":

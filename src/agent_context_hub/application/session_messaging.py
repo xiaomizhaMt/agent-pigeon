@@ -16,8 +16,10 @@ from agent_context_hub.domain.message_routes import (
     RouteInput,
     RouteSession,
     RouteTask,
+    WakeCaller,
 )
 
+from .claude_wake import CONFIRM_SECONDS, EXIT_SECONDS, HOLD_SECONDS, WakeWaiters
 from .message_route_ports import (
     HumanMaintenance,
     RouteCodec,
@@ -82,6 +84,8 @@ class SessionMessaging:
         human_observer: HumanMaintenance | None = None,
         guard: RouteGuard | None = None,
         read_scope: Callable[[], AbstractContextManager[None]] = nullcontext,
+        wake_hooks: bool = False,
+        wake_available: Callable[[], bool] | None = None,
     ) -> None:
         self.directory, self.ledger, self.codec = directory, ledger, codec
         self.transport, self.clock, self.ids = transport, clock, ids
@@ -93,6 +97,8 @@ class SessionMessaging:
         self.human_observer, self.guard = human_observer, guard
         self._read_scope = read_scope
         self.human_blocked: set[str] = set()
+        self.wake_hooks = WakeWaiters() if wake_hooks else None
+        self._wake_available = wake_available or (lambda: True)
 
     async def current(self, session: RouteSession) -> RouteSession:
         now = await self.directory.identify(session.session_id)
@@ -540,10 +546,16 @@ class SessionMessaging:
             await self._notices()
 
     async def _notices(self, *, allow_new: bool = True) -> None:
-        for notice in await self.ledger.notices():
+        notices = await self.ledger.notices()
+        if self.wake_hooks is not None:
+            self.wake_hooks.prune({n.notification_id for n in notices
+                                   if n.permit_id is None and n.state in ("pending", "blocked")})
+        for notice in notices:
             if notice.state == "issued" and notice.permit_id is not None:
                 try:
-                    delivered = await self.transport.notice_delivered(notice)
+                    delivered = False if (
+                        notice.delivery_channel == "claude_hook" and notice.exit_reported_at is None
+                    ) else await self.transport.notice_delivered(notice)
                 except RouteError as error:
                     await self.ledger.notice_update(
                         replace(notice, state="unknown", reason=error.code)
@@ -551,7 +563,16 @@ class SessionMessaging:
                     continue
                 if delivered:
                     await self.ledger.notice_update(replace(notice, state="delivered", reason=None))
-                elif notice.permit_at is not None and self.clock.now() - notice.permit_at > 40:
+                elif notice.permit_at is not None and self.clock.now() - (
+                    notice.exit_reported_at
+                    if (
+                        notice.delivery_channel == "claude_hook"
+                        and notice.exit_reported_at is not None
+                    )
+                    else notice.permit_at
+                ) > (
+                    CONFIRM_SECONDS if notice.delivery_channel == "claude_hook" else 40
+                ):
                     await self.ledger.notice_update(
                         replace(notice, state="unknown", reason="notification_delivery_unconfirmed")
                     )
@@ -564,6 +585,10 @@ class SessionMessaging:
                 continue
             if any(rid in self._waiters for rid in notice.request_ids):
                 continue
+            if self.wake_hooks is not None and self._wake_available() and self.wake_hooks.active(
+                notice.recipient
+            ):
+                continue  # A verified hook handles live Claude without requiring a receiver lease.
             try:
                 ready, reason = await self._ready(notice.recipient, mode="queue")
                 if not ready:
@@ -611,11 +636,19 @@ class SessionMessaging:
             for task in await self.ledger.tasks()
         ):
             return True
+        notices = await self.ledger.notices()
+        if any(n.recipient.session_id == receiver.session_id and n.state == "issued"
+               and n.delivery_channel == "claude_hook" for n in notices):
+            return False
         return any(
             notice.recipient.session_id == receiver.session_id
             and notice.permit_id is None and notice.state in ("pending", "blocked")
             and not any(rid in self._waiters for rid in notice.request_ids)
-            for notice in await self.ledger.notices()
+            and (
+                self.wake_hooks is None or not self._wake_available()
+                or self.wake_hooks.fallback_maybe(receiver, notice.notification_id)
+            )
+            for notice in notices
         )
 
     async def claim_receiver(
@@ -692,7 +725,11 @@ class SessionMessaging:
                     if error.code == "receiver_claim_expired":
                         return None
                     raise
-            for notice in await self.ledger.notices():
+            notices = await self.ledger.notices()
+            if any(n.recipient.session_id == receiver.session_id and n.state == "issued"
+                   and n.delivery_channel == "claude_hook" for n in notices):
+                return None
+            for notice in notices:
                 if (
                     notice.recipient.session_id != receiver.session_id
                     or notice.permit_id is not None
@@ -705,6 +742,11 @@ class SessionMessaging:
                 ready, _ = await self._ready(receiver, mode="queue")
                 if not ready:
                     return None
+                if (
+                    self.wake_hooks is not None and self._wake_available()
+                    and not self.wake_hooks.fallback_ready(receiver, notice.notification_id)
+                ):
+                    continue
                 if self.guard is not None and not await self.guard.check():
                     return None
                 anchor = await self.transport.capture(receiver)
@@ -720,6 +762,153 @@ class SessionMessaging:
                         return None
                     raise
         return None
+
+    async def wake_wait(
+        self, caller: WakeCaller, waiter_id: str,
+        refresh: Callable[[], Awaitable[WakeCaller]],
+        disconnected: Callable[[], Awaitable[bool]], *, hold_seconds: float = HOLD_SECONDS,
+    ) -> dict[str, object]:
+        hooks = self.wake_hooks
+        if hooks is None or not self._wake_available():
+            return {"state": "none"}
+        deadline = time.monotonic() + hold_seconds
+        waiter = None
+        while True:
+            async with claim_lock(self._lock, min(deadline, time.monotonic() + 2)) as acquired:
+                if acquired:
+                    if await disconnected():
+                        if waiter is not None:
+                            hooks.retire(waiter)
+                        return {"state": "none"}
+                    with self._read_scope():
+                        fresh = await refresh()
+                        if fresh.owner != caller.owner or (
+                            fresh.session.session_id, fresh.session.generation,
+                            fresh.session.native_id, fresh.session.source_path,
+                            fresh.session.project_key,
+                        ) != (
+                            caller.session.session_id, caller.session.generation,
+                            caller.session.native_id, caller.session.source_path,
+                            caller.session.project_key,
+                        ):
+                            raise RouteError("runtime_identity_unverified")
+                        if waiter is None:
+                            waiter = hooks.register(fresh, waiter_id)
+                        elif not hooks.latest(waiter):
+                            return {"state": "superseded"}
+                        elif hooks.register(fresh, waiter_id) is None:
+                            return {"state": "none"}
+                        if waiter is None:
+                            return {"state": "superseded"}
+                        await self.current(fresh.session)
+                        if not self._wake_available() or (
+                            self.guard is not None and not await self.guard.check()
+                        ):
+                            hooks.retire(waiter)
+                            return {"state": "none"}
+                        notices = await self.ledger.notices()
+                        pending = tuple(n for n in notices
+                            if n.recipient.session_id == fresh.session.session_id
+                            and n.recipient.generation == fresh.session.generation
+                            and n.state in ("pending", "blocked") and n.permit_id is None)
+                        outstanding = any(t.sender.session_id == fresh.session.session_id
+                            and t.sender.generation == fresh.session.generation
+                            and t.state not in TERMINAL and t.chain_id is not None
+                            for t in await self.ledger.tasks())
+                        if not pending and not outstanding:
+                            hooks.retire(waiter)
+                            return {"state": "none"}
+                        issued = any(n.recipient.session_id == fresh.session.session_id
+                                     and n.state == "issued" for n in notices)
+                        if fresh.idle is True and not issued and (
+                            await self.transport.capability(fresh.session)
+                        ).qualification == "verified":
+                            for notice in pending:
+                                if any(rid in self._waiters for rid in notice.request_ids):
+                                    continue
+                                await self.current(notice.recipient)
+                                group = await self.ledger.reply(notice.reply_group_id)
+                                tasks = tuple([
+                                    await self.ledger.get(r) for r in notice.request_ids
+                                ])
+                                permit_id = str(self.ids.new())
+                                text, body_hash = self.codec.wake_notification(
+                                    notice.notification_id, permit_id, group, tasks,
+                                )
+                                anchor = await self.transport.capture(fresh.session)
+                                if await disconnected() or (
+                                    self.guard is not None and not await self.guard.check()
+                                ):
+                                    hooks.retire(waiter)
+                                    return {"state": "none"}
+                                try:
+                                    permit = await self.ledger.notice_permit(
+                                        notice, permit_id, anchor, execution_owner=fresh.owner,
+                                        now=self.clock.now(), deadline=deadline,
+                                    )
+                                except RouteError as error:
+                                    if error.code == "receiver_claim_expired":
+                                        return {"state": "wait"}
+                                    if error.code in ("revision_conflict", "permit_unavailable"):
+                                        continue
+                                    raise
+                                await self.ledger.notice_update(replace(
+                                    permit, delivery_channel="claude_hook", wake_text=text,
+                                    wake_body_sha256=body_hash, wake_waiter_id=waiter_id,
+                                ))
+                                hooks.retire(waiter)
+                                return {"state": "permit", "notice_id": notice.notification_id,
+                                        "permit_id": permit_id, "text": text}
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return {"state": "wait"}
+            await asyncio.sleep(min(1.0, left))
+
+    async def wake_exit(
+        self, caller: WakeCaller, waiter_id: str, notice_id: str, permit_id: str,
+        refresh: Callable[[], Awaitable[WakeCaller]],
+    ) -> dict[str, object]:
+        hooks = self.wake_hooks
+        if hooks is None or not self._wake_available():
+            raise RouteError("permit_unavailable")
+        async with self._lock:
+            fresh = await refresh()
+            if fresh.owner != caller.owner or (
+                fresh.session.session_id, fresh.session.generation
+            ) != (caller.session.session_id, caller.session.generation):
+                raise RouteError("runtime_identity_unverified")
+            caller = fresh
+            notice = next((n for n in await self.ledger.notices()
+                           if n.notification_id == notice_id), None)
+            if (
+                notice is None
+                or notice.delivery_channel != "claude_hook"
+                or notice.recipient.session_id != caller.session.session_id
+                or notice.recipient.generation != caller.session.generation
+                or notice.wake_waiter_id != waiter_id or notice.execution_owner != caller.owner
+                or notice.permit_id != permit_id
+            ):
+                raise RouteError("permit_unavailable")
+            if notice.exit_reported_at is not None:
+                return {"state": "exit_recorded"}
+            if (
+                notice.state != "issued" or notice.permit_at is None
+                or self.clock.now() - notice.permit_at > EXIT_SECONDS or caller.idle is not True
+            ):
+                raise RouteError("permit_unavailable")
+            await self.current(caller.session)
+            if not self._wake_available() or (
+                self.guard is not None and not await self.guard.check()
+            ):
+                return {"state": "none"}
+            # These checks can perform I/O; do not accept a permit that expired during them.
+            if self.clock.now() - notice.permit_at > EXIT_SECONDS:
+                raise RouteError("permit_unavailable")
+            await self.ledger.notice_update(replace(
+                notice, exit_reported_at=self.clock.now(),
+                receiver_result=("write_unconfirmed", None),
+            ))
+            return {"state": "exit_recorded"}
 
     async def receiver_result(
         self,

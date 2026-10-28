@@ -53,6 +53,9 @@ class RouteCodec(Protocol):
         self, group: ReplyGroup, request_id: str, cursor: str | None, limit: int,
         *, display: bool = False,
     ) -> dict[str, object]: ...
+    def wake_notification(
+        self, notice_id: str, permit_id: str, group: ReplyGroup, tasks: tuple[RouteTask, ...],
+    ) -> tuple[str, str]: ...
 
 
 class RouteTransport(Protocol):

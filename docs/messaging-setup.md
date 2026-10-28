@@ -55,6 +55,25 @@ Codex 自有条目写入用户级 config.toml；Claude 默认写入用户级 ~/.
 
 服务崩溃后可由自己的任务有限重启；账本将已领取但结果不明的任务/通知记为 unknown，不自动重发。代码文件变化会暂停新投递；文档和私有测试资料不属于运行代码指纹。移动仓库或改变所选 Python 后，需要重新预览启动路径。
 
+## Claude 隐藏回复通知
+
+这是可选的客户端配置，先看预览再确认安装。它只在 `~/.claude/settings.json` 的 `hooks.Stop` 里增加 B 自己的一条 exec 钩子，不修改 MCP 条目、权限或其他钩子。`asyncRewake=true`，原生超时 1500 秒，B 客户端最多等待 1440 秒；没有待完成的发出任务或待发通知时立即退出。入口为所选 Python 的 `-c` 保护代码，直接导入指定源码位置的钩子模块；只有钩子明确返回 2 才向 Claude 返回 2。源码移动、模块缺失、导入/运行异常（包括 SystemExit）或其他返回值都安静地返回 0，不把启动错误误作唤醒。设置文件用两格缩进写入。
+
+```powershell
+& $ProjectPython -B -X utf8 scripts/run_hub.py b wake plan --json
+& $ProjectPython -B -X utf8 scripts/run_hub.py b wake enable --expect-plan $WakePlanHash --apply
+& $ProjectPython -B -X utf8 scripts/run_hub.py b wake status --json
+& $ProjectPython -B -X utf8 scripts/run_hub.py b wake disable --apply
+```
+
+使用其他数据目录时，在 `b` 前加同一个 `--store`。预览给出具体路径、完整自有钩子及配置前后哈希；它不安装、不发送消息。安装对完整配置作比较写入，先保存备份，配置有并发变化时重新预览。只有对应 `b-claude-wake.json` 安装记录且完整内容相同的条目才可移除，不接管同名但无所有权记录的钩子。`disableAllHooks=true` 时不覆盖用户的选择。
+
+`configured=true` 仅说明配置正确，不表示旧对话已加载。新对话按配置加载；已打开的对话何时重新读取配置取决于 Claude。没有钩子等待时，回复通知保留可见提示后备；不会为了确认加载反复重开或发送试验消息。隐藏唤醒仅有进程仍在且空闲时的实测依据，不承诺关闭或暂停对话的隐藏冷启动。
+
+**回退代码或移动仓库之前，先执行 `b wake disable --apply` 移除钩子。** 若已回到不含该命令的旧代码，保护入口会安静退出；应从先前的安装预览与 `b-claude-wake.json` 对照完整自有条目再移除，不能用整份旧 settings 文件覆盖后来设置。正常安装/停用命令按固定保护标记及完整条目检查所有权，不把命令相似当作允许覆盖。
+
+Stop 钩子只联系本机 Hub，沿连接所有者和公开会话登记确认身份，不读原生消息口令或管道地址。新等待者取代旧等待者；待发通知空闲后留约 5 秒给钩子，仍无等待者才由原接收端发送一次可见提示。无论选中哪条路线，一次性许可发出后都不会转用另一条重复通知。停用最后一个 Claude 安装登记时，同时移除属于 B 的该钩子；原文、回执和备份保留。
+
 ## 停用与回退
 
 ```powershell

@@ -120,12 +120,19 @@ class SqliteMessageRoutes:
         def operation() -> ChainOrigin:
             db = self.state._db()
             if caller.kind in ("human", "automatic") and not caller.parent_ids:
-                if not caller.root_id or caller.input_hashes:
+                if not caller.root_id or caller.input_hashes or caller.wake_inputs:
                     raise RouteError("origin_chain_unverified")
                 return ChainOrigin(human_id, caller.session.session_id, caller.root_id)
             chains: set[str] = set()
             parents: list[str] = []
             if not caller.parent_ids or len(caller.parent_ids) != len(caller.input_hashes):
+                raise RouteError("origin_chain_unverified")
+            wakes = {value.notification_id: value for value in caller.wake_inputs}
+            if (
+                len(wakes) != len(caller.wake_inputs)
+                or not set(wakes).issubset(caller.parent_ids)
+                or wakes and (caller.kind != "notification" or caller.session.endpoint != "claude")
+            ):
                 raise RouteError("origin_chain_unverified")
             for rid, body_hash in zip(caller.parent_ids, caller.input_hashes, strict=True):
                 if caller.kind == "notification":
@@ -139,8 +146,24 @@ class SqliteMessageRoutes:
                     if (
                         notice.recipient.session_id != caller.session.session_id
                         or notice.recipient.generation != caller.session.generation
-                        or notice.envelope.body_sha256 != body_hash
                         or notice.permit_id is None
+                    ):
+                        raise RouteError("origin_chain_unverified")
+                    wake = wakes.get(rid)
+                    if wake is None:
+                        if (
+                            notice.delivery_channel != "peer"
+                            or notice.envelope.body_sha256 != body_hash
+                        ):
+                            raise RouteError("origin_chain_unverified")
+                    elif (
+                        notice.delivery_channel != "claude_hook"
+                        or wake.permit_id != notice.permit_id
+                        or notice.wake_body_sha256 != body_hash or wake.body_sha256 != body_hash
+                        or notice.exit_reported_at is None or notice.permit_at is None
+                        or wake.received_at + 0.001 < notice.permit_at
+                        or wake.received_at > notice.exit_reported_at + 60
+                        or notice.receiver_result != ("write_unconfirmed", None)
                     ):
                         raise RouteError("origin_chain_unverified")
                     chains.update(notice.chain_ids)

@@ -251,7 +251,13 @@ class NativeSessionTransport:
         # Delivery is the native input, not a model acknowledgement that might loop.
         if (await self.capability(notice.recipient)).qualification != "verified":
             return False
+        if notice.delivery_channel == "claude_hook" and notice.exit_reported_at is None:
+            return False
         data = await asyncio.to_thread(records, notice.recipient, notice.anchor)
+        if notice.delivery_channel == "claude_hook":
+            from agent_context_hub.adapters.claude_wake import delivered
+
+            return delivered(notice, data)
         placeholder = RouteTask(
             notice.notification_id,
             notice.notification_id,

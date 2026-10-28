@@ -94,6 +94,24 @@ class RouteSession:
 
 
 @dataclass(frozen=True)
+class WakeInput:
+    notification_id: str
+    permit_id: str
+    body_sha256: str
+    received_at: float
+
+
+@dataclass(frozen=True)
+class WakeCaller:
+    # Verified from the connection's OS owner and the exact CLI ancestor's public registration.
+    session: RouteSession
+    owner: str
+    process_started_at: int
+    process_id: int
+    idle: bool | None
+
+
+@dataclass(frozen=True)
 class CallerOrigin:
     # Constructed by the verified transport/log adapter, never model parameters.
     session: RouteSession
@@ -102,6 +120,7 @@ class CallerOrigin:
     kind: OriginKind
     parent_ids: tuple[str, ...] = ()
     input_hashes: tuple[str, ...] = ()
+    wake_inputs: tuple[WakeInput, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -269,6 +288,11 @@ class ReplyNotice:
     permit_at: float | None = None
     execution_owner: str | None = None
     receiver_result: tuple[str, str | None] | None = None
+    delivery_channel: str = "peer"
+    wake_text: str | None = None
+    wake_body_sha256: str | None = None
+    wake_waiter_id: str | None = None
+    exit_reported_at: float | None = None
 
 
 @dataclass(frozen=True)

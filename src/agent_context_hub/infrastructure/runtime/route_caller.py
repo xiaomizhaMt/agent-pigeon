@@ -1,5 +1,8 @@
 """Hub-side OS identity and native caller origin. Model tool schemas carry neither."""
 
+import asyncio
+import hashlib
+import os
 import time
 
 from agent_context_hub.adapters.message_rounds import obj
@@ -9,6 +12,7 @@ from agent_context_hub.domain.message_routes import (
     ReceiverLeaseV2,
     RouteError,
     RouteSession,
+    WakeCaller,
     session_key,
 )
 from agent_context_hub.domain.messaging_peers import ReceiverRuntime
@@ -22,6 +26,39 @@ class RouteCallerVerifier:
         self, verifier: WindowsPeerVerifier, directory: RouteDirectory, instance_id: str
     ) -> None:
         self.verifier, self.directory, self.instance_id = verifier, directory, instance_id
+
+    async def wake(self, port: int, native_id: str) -> WakeCaller:
+        from . import claude_peer as native
+        from . import windows_process as processes
+
+        def identity() -> tuple[str, str]:
+            owner = processes.connection_owner(port, self.verifier.server_port)
+            process, cli, _ = native.claude_chain(processes.ancestry(owner))
+            sid, actor, version = native.registration_identity(self.verifier.home, cli.pid)
+            if (
+                sid != native_id or processes.process_info(owner) != process
+                or processes.process_sid(owner) != processes.process_sid(os.getpid())
+            ):
+                raise RouteError("runtime_identity_unverified")
+            return actor, version
+
+        actor, version = await asyncio.to_thread(identity)
+        runtime = await self.verifier.claude_runtime(
+            port, self.instance_id, actor, native_id, version,
+        )
+        session = await self.directory.identify(session_key("claude", actor))
+        if session.native_id != native_id or session.endpoint != "claude":
+            raise RouteError("runtime_identity_unverified")
+        idle, _ = await self.verifier.claude_status(runtime, actor, native_id, time.time())
+        key = ":".join(str(x) for x in (
+            self.instance_id, runtime.generation.pid, runtime.generation.started_at,
+            runtime.cli_pid, runtime.cli_started_at,
+            runtime.desktop_pid, runtime.desktop_started_at,
+        ))
+        owner = "claude-hook:" + hashlib.sha256(key.encode()).hexdigest()
+        return WakeCaller(
+            session, owner, runtime.generation.started_at, runtime.generation.pid, idle,
+        )
 
     async def _claude(
         self, port: int, body: dict[str, object]
