@@ -172,6 +172,7 @@ def create_app(
         statuses = {
             ErrorCode.AUTHENTICATION: 403,
             ErrorCode.NOT_FOUND: 404,
+            ErrorCode.SNAPSHOT_PRUNED: 410,
             ErrorCode.INVALID_INPUT: 400,
             ErrorCode.STALE_DECISION: 409,
             ErrorCode.RUNTIME_IDENTITY_REQUIRED: 409,

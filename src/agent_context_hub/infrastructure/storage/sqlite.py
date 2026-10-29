@@ -59,7 +59,7 @@ class SqliteState:
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA busy_timeout=5000")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14):
+            if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
                 raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
             if version == 0:
                 if connection.execute(
@@ -82,7 +82,7 @@ class SqliteState:
             row = connection.execute("SELECT store_id FROM hub_meta WHERE id=1").fetchone()
             if row is None or row[0] != self.store_id:
                 raise HubError(ErrorCode.STORAGE_CORRUPT)
-            if version < 14:
+            if version < 15:
                 # SQLite backup captures a consistent database, including committed WAL.
                 # P1 data and decisions are never discarded to initialize the archive schema.
                 backup_path = self.layout.child(
@@ -109,8 +109,9 @@ class SqliteState:
                         12: "012_human_budget.sql",
                         13: "013_reply_reads.sql",
                         14: "014_archive_capture.sql",
+                        15: "015_archive_prune.sql",
                     }
-                    for next_version in range(version + 1, 15):
+                    for next_version in range(version + 1, 16):
                         sql = (
                             files(__package__)
                             .joinpath(migrations[next_version])

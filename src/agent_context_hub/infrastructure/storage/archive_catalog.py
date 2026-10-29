@@ -50,15 +50,18 @@ class SqliteArchives:
         row = (
             self.state._db()
             .execute(
-                "SELECT snapshot_id,source_key,manifest_sha256,manifest_size,"
-                "captured_at,complete_end "
-                "FROM archive_snapshots WHERE snapshot_id=?",
+                "SELECT s.snapshot_id,s.source_key,s.manifest_sha256,s.manifest_size,"
+                "s.captured_at,s.complete_end,p.snapshot_id "
+                "FROM archive_snapshots s LEFT JOIN archive_pruned_snapshots p "
+                "ON p.snapshot_id=s.snapshot_id WHERE s.snapshot_id=?",
                 (snapshot_id,),
             )
             .fetchone()
         )
         if row is None:
             raise HubError(ErrorCode.NOT_FOUND)
+        if row[6] is not None:
+            raise HubError(ErrorCode.SNAPSHOT_PRUNED)
         return SnapshotEntry(row[0], row[1], ObjectRef(row[2], row[3]), row[4], row[5])
 
     async def get_snapshot(self, snapshot_id: str) -> SnapshotEntry:
@@ -82,6 +85,11 @@ class SqliteArchives:
             db = self.state._db()
             db.execute("BEGIN IMMEDIATE")
             try:
+                if db.execute(
+                    "SELECT 1 FROM archive_pruned_snapshots WHERE snapshot_id=?",
+                    (entry.snapshot_id,),
+                ).fetchone() is not None:
+                    raise HubError(ErrorCode.SNAPSHOT_PRUNED)
                 # A replay of the same snapshot ID must refer to the exact same immutable result.
                 old = db.execute(
                     "SELECT manifest_sha256 FROM archive_snapshots WHERE snapshot_id=?",

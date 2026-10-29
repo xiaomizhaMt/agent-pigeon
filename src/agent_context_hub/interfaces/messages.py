@@ -1,6 +1,10 @@
 """Safe, actionable explanations; never interpolate native record or exception text."""
 
 MESSAGES = {
+    "snapshot_pruned": (
+        "这份历史快照已按用户决定清理，不能再读取。"
+        "请改读保留快照，或不带游标读取当前上下文。"
+    ),
     "message_dispatch_disabled": "本阶段尚未开放真实派发；加入与绑定记录仍保留。",
     "request_key_conflict": "这个请求标识已经用于另一份任务内容；原回执保留，没有重发。",
     "message_pending": "关联回复尚未有足够证据确认完成，请凭原回执继续查询。",

@@ -33,6 +33,7 @@ class ErrorCode(StrEnum):
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
     DELIVERY_UNKNOWN = "delivery_unknown"
     STORAGE_CORRUPT = "storage_corrupt"
+    SNAPSHOT_PRUNED = "snapshot_pruned"
     STORAGE_UNAVAILABLE = "storage_unavailable"
     INDEX_UNAVAILABLE = "index_unavailable"
     CANDIDATE_UNVERIFIED = "candidate_unverified"
