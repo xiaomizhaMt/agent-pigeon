@@ -1,20 +1,18 @@
 """Public B lifecycle commands; plan/check/status never enable or message a client."""
 
 import argparse
-import asyncio
 import json
 import time
 from pathlib import Path
 from typing import Any
 
-from agent_context_hub.domain.message_routes import RouteError
-from agent_context_hub.infrastructure.runtime import b_lifecycle as life
-from agent_context_hub.infrastructure.runtime.b_maintenance import disable, service_action
-from agent_context_hub.infrastructure.runtime.config import load_settings
-from agent_context_hub.infrastructure.runtime.files import atomic_write, json_bytes
-
 
 def run_service(args: argparse.Namespace) -> int:
+    import asyncio
+
+    from agent_context_hub.infrastructure.runtime import b_lifecycle as life
+    from agent_context_hub.infrastructure.runtime.config import load_settings
+    from agent_context_hub.infrastructure.runtime.files import atomic_write, json_bytes
     from agent_context_hub.infrastructure.runtime.service_host import prepare
 
     layout = life.layout_for(args.store)
@@ -87,6 +85,10 @@ def add_parser(commands: Any) -> None:
 
 
 def dispatch(args: argparse.Namespace) -> int:
+    from agent_context_hub.domain.message_routes import RouteError
+    from agent_context_hub.infrastructure.runtime import b_lifecycle as life
+    from agent_context_hub.infrastructure.runtime.b_maintenance import disable, service_action
+
     if (
         args.b_action == "upgrade"
         and args.upgrade_action == "apply"
