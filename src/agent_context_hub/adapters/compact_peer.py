@@ -8,7 +8,7 @@ from agent_context_hub.domain.message_routes import MAX_MESSAGE_BYTES, RouteSess
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 FOOTER = re.compile(
     rf"\[ACH/3 (?P<kind>task|reply)=(?P<id>{UUID})"
-    rf"(?: for=(?P<request>{UUID}))? n=(?P<size>[1-9][0-9]{{0,3}})\]"
+    rf"(?: for=(?P<request>{UUID}))? n=(?P<size>[1-9][0-9]{{0,4}})\]"
 )
 
 

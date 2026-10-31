@@ -99,13 +99,14 @@ def create_app(
         origin = request.headers.get("origin")
         if origin is not None and origin != f"http://{host}":
             return JSONResponse({"code": "invalid_origin"}, status_code=403)
-        # All currently exposed writes are small controls, never historical bodies.
+        # Dispatch carries a task plus MCP metadata; other writes remain small controls.
         if request.method == "POST":
             try:
                 length = int(request.headers.get("content-length", "0"))
             except ValueError:
                 return JSONResponse({"code": "invalid_input"}, status_code=400)
-            if length > 16_384 or request.headers.get("transfer-encoding"):
+            limit = 65_536 if request.url.path == "/v2/messaging/mcp/dispatch_task" else 16_384
+            if length > limit or request.headers.get("transfer-encoding"):
                 return JSONResponse({"code": "input_too_large"}, status_code=413)
         legacy_parts = request.url.path.strip("/").split("/")
         legacy_read = (

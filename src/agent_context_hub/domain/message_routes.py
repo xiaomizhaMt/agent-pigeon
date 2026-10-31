@@ -9,7 +9,7 @@ from .messaging import identifier, native_uuid
 Endpoint = Literal["codex", "claude"]
 DeliveryMode = Literal["queue", "insert"]
 OriginKind = Literal["human", "automatic", "peer", "notification", "unknown"]
-MAX_MESSAGE_BYTES = 4096
+MAX_MESSAGE_BYTES = 16_384
 MAX_PAGE_BYTES = 16384
 CHAIN_BATCH = 12
 RECEIVER_CLAIM_SECONDS = 2.0

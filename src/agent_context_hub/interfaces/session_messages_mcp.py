@@ -96,6 +96,9 @@ def register_message_tools(
     ) -> object:
         """Submit once by stable ID; insert is default, queue is explicit.
 
+        Limit: 16 KiB in UTF-8 including native wrapping, not 16 KiB of task_body alone.
+        Put larger content in a file and send its path and hash.
+
         Never automatically resend a cancelled task. A new explicit user request after
         pre-permit cancellation uses a NEW key; the old key/receipt stays cancelled.
         Pending/unknown/abandoned are not permission to replace a possibly delivered task.
