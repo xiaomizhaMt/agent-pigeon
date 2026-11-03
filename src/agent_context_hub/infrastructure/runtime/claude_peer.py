@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from agent_context_hub.adapters.version_numbers import same_version
+
 from agent_context_hub.adapters.projects import windows_directory
 from agent_context_hub.application.native_ports import CurrentClients
 from agent_context_hub.domain.errors import ErrorCode, HubError
@@ -187,7 +189,7 @@ class OwnClaudeRegistration:
                 or not isinstance(host, str)
                 or not native_uuid(host, desktop=True)
                 or not isinstance(version, str)
-                or cli.version != version + ".0"
+                or not same_version(cli.version, version)
                 or not self.environment.get("CLAUDE_CODE_MESSAGING_TOKEN")
                 or not self.environment.get("CLAUDE_CODE_MESSAGING_SOCKET")
                 or row.get("messagingSocketPath")
@@ -248,7 +250,7 @@ class WindowsPeerVerifier:
             if (
                 registration_identity(self.home, cli.pid)
                 != (native_id, desktop_id, registry_version)
-                or cli.version != registry_version + ".0"
+                or not same_version(cli.version, registry_version)
                 or process_info(owner) != process
             ):
                 raise unverified()

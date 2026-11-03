@@ -19,6 +19,7 @@ from agent_context_hub.domain.message_routes import (
     ReplyNotice,
     RouteError,
     RouteInput,
+    RouteSession,
 )
 from agent_context_hub.domain.messaging import native_uuid
 from agent_context_hub.infrastructure.runtime.compatibility import installation_view
@@ -106,6 +107,10 @@ def session_message_routes(
     mcp_authorize: Callable[[Request], None],
     instance_id: str = "",
 ) -> None:
+    def current_profile(session: RouteSession | None = None) -> RouteProfiles:
+        holder = getattr(service.guard, "profile", None) if service else None
+        return holder(session) if holder else profiles
+
     def available() -> SessionMessaging:
         if service is None:
             raise RouteError("service_unavailable")
@@ -135,8 +140,7 @@ def session_message_routes(
                 "message": error.code,
                 "candidate_request_ids": list(error.candidates),
                 **(
-                    {"diagnostic": error.inventory_diagnostic}
-                    if error.inventory_diagnostic else {}
+                    {"diagnostic": error.inventory_diagnostic} if error.inventory_diagnostic else {}
                 ),
             },
             status_code=status,
@@ -146,43 +150,25 @@ def session_message_routes(
         engine = available()
         values = []
         tasks = await engine.ledger.tasks()
+        sessions_by_id: dict[str, RouteSession] = {}
+        directory_route = getattr(engine.guard, "directory_capability", None)
+        if directory_route is not None and engine.guard is not None:
+            await engine.guard.check()  # One global snapshot per directory request.
+        known = getattr(engine.transport, "known_status", None)
         for session in await engine.directory.sessions():
-            capability = await engine.transport.capability(session)
-            status = session.runtime_status
-            known = getattr(engine.transport, "known_status", None)
-            if known is not None:
-                status = await known(session)
             if arguments.get("endpoint") not in (None, session.endpoint):
                 continue
             if arguments.get("project_key") not in (None, session.project_key):
                 continue
-            if arguments.get("runtime_status") not in (None, status):
-                continue
             query = arguments.get("query")
             if query and str(query).casefold() not in (session.title or "").casefold():
                 continue
+            status = await known(session) if known is not None else session.runtime_status
+            if arguments.get("runtime_status") not in (None, status):
+                continue
+            sessions_by_id[session.session_id] = session
             view = session.public()
             view["runtime_status"] = status
-            view["native_route"] = capability.public()
-            view["wake"] = {
-                **await engine.ledger.wake_view(session),
-                "capability": capability.qualification,
-                "may_switch_window": True,
-                "method": "deep_link",
-            }
-            view["delivery_modes"] = {"queue": capability.queue, "insert": capability.insert}
-            own = [t for t in tasks if t.receiver.session_id == session.session_id]
-            view["queue_summary"] = {
-                "waiting": sum(
-                    t.permit_id is None
-                    and t.state in ("queued", "waking", "blocked", "budget_paused")
-                    for t in own
-                ),
-                "awaiting_reply": sum(
-                    t.state in ("delivering", "delivered", "awaiting_reply") for t in own
-                ),
-                "blocked": sum(t.state in ("unknown", "blocked", "budget_paused") for t in own),
-            }
             values.append(view)
         values.sort(
             key=lambda s: (
@@ -206,7 +192,39 @@ def session_message_routes(
             cursor,
             limit,
         )
+        reported = (
+            {
+                str(row["session_id"]): directory_route(sessions_by_id[str(row["session_id"])])
+                for row in page
+            }
+            if directory_route and getattr(engine.guard, "enabled", False)
+            else {}
+        )
         for row in page:
+            session = sessions_by_id[str(row["session_id"])]
+            capability = reported.get(session.session_id) or await engine.transport.capability(
+                session
+            )
+            row["native_route"] = capability.public()
+            row["wake"] = {
+                **await engine.ledger.wake_view(session),
+                "capability": capability.qualification,
+                "may_switch_window": True,
+                "method": "deep_link",
+            }
+            row["delivery_modes"] = {"queue": capability.queue, "insert": capability.insert}
+            own = [t for t in tasks if t.receiver.session_id == session.session_id]
+            row["queue_summary"] = {
+                "waiting": sum(
+                    t.permit_id is None
+                    and t.state in ("queued", "waking", "blocked", "budget_paused")
+                    for t in own
+                ),
+                "awaiting_reply": sum(
+                    t.state in ("delivering", "delivered", "awaiting_reply") for t in own
+                ),
+                "blocked": sum(t.state in ("unknown", "blocked", "budget_paused") for t in own),
+            }
             try:
                 current = await engine.directory.identify(str(row["session_id"]))
                 if current.generation == row["runtime_generation"]:
@@ -226,8 +244,8 @@ def session_message_routes(
             "messaging_enabled": bool(engine.directory.installed_projects()),
             "requires_confirmation": False,
             "qualification_configured": {
-                "codex": profiles.codex_qualified,
-                "claude": profiles.claude_qualified,
+                "codex": current_profile().codex_qualified,
+                "claude": current_profile().claude_qualified,
             },
             "pending_notifications": sum(
                 n.state in ("pending", "blocked") for n in await engine.ledger.notices()
@@ -516,26 +534,39 @@ def session_message_routes(
             }
         await receivers.put(lease)
         capability = await engine.transport.capability(lease.session)
+        offer = getattr(engine.guard, "offer", None)
+        profile = offer(lease) if offer else profiles
         return {
             "state": "online",
             "instance_id": lease.instance_id,
             "sending_enabled": capability.qualification == "verified"
             and (engine.guard is None or await engine.guard.check()),
-            "profile": asdict(profiles),
+            "profile": asdict(profile),
         }
 
     @app.post("/v2/messaging/receiver/claim")
     async def claim(data: ReceiverInput, request: Request) -> dict[str, object]:
         deadline = time.monotonic() + RECEIVER_CLAIM_SECONDS  # Client HTTP timeout is 3s.
         lease = await authenticated_receiver(request, data.model_dump())
-        item = await available().claim_receiver(
-            lease.session, lease.boot_id, deadline=deadline, disconnected=request.is_disconnected
+        engine = available()
+        offered = getattr(engine.guard, "offered_profile", None)
+        if offered is not None and offered(lease) is None:
+            return {"claim": None, "notification": False, "reason": "receiver_profile_stale"}
+        item = await engine.claim_receiver(
+            lease.session,
+            lease.boot_id,
+            deadline=deadline,
+            disconnected=request.is_disconnected,
+            still_offered=(lambda: offered(lease) is not None) if offered else None,
         )
         return {
             "claim": asdict(item) if item else None,
             "notification": isinstance(item, ReplyNotice),
-            "reason": "receiver_claim_expired"
-            if item is None and time.monotonic() >= deadline else None,
+            "reason": "receiver_profile_stale"
+            if item is None and offered and offered(lease) is None
+            else "receiver_claim_expired"
+            if item is None and time.monotonic() >= deadline
+            else None,
         }
 
     @app.post("/v2/messaging/receiver/result")

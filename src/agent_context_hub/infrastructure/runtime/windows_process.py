@@ -7,6 +7,7 @@ import struct
 from ctypes import wintypes as w
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from agent_context_hub.domain.errors import ErrorCode, HubError
 
@@ -130,7 +131,7 @@ def process_info(pid: int) -> ProcessInfo:
         api.CloseHandle(handle)
 
 
-def ancestry(pid: int) -> tuple[ProcessInfo, ...]:
+def ancestry(pid: int, *, until: Literal["chatgpt.exe"] | None = None) -> tuple[ProcessInfo, ...]:
     if os.name != "nt":
         raise unverified()
 
@@ -170,6 +171,15 @@ def ancestry(pid: int) -> tuple[ProcessInfo, ...]:
             found = api.Process32NextW(handle, ctypes.byref(entry))
     finally:
         api.CloseHandle(handle)
+    return _walk_ancestry(pid, parents, until=until)
+
+
+def _walk_ancestry(
+    pid: int,
+    parents: dict[int, int],
+    *,
+    until: Literal["chatgpt.exe"] | None = None,
+) -> tuple[ProcessInfo, ...]:
     result: list[ProcessInfo] = []
     seen = set()
     while pid in parents and len(result) < 16:
@@ -180,8 +190,11 @@ def ancestry(pid: int) -> tuple[ProcessInfo, ...]:
         if result and info.started_at > result[-1].started_at:
             raise unverified()  # Parent PID has been reused.
         result.append(info)
-        # Claude: MCP -> Code -> desktop; Codex identity is still native _meta.
-        if sum(p.name == "claude.exe" for p in result) == 2 or info.name == "codex.exe":
+        if until is None:
+            # Existing callers use the Claude desktop or the first Codex CLI as their boundary.
+            if sum(p.name == "claude.exe" for p in result) == 2 or info.name == "codex.exe":
+                break
+        elif info.name == until:
             break
         pid = parents[pid]
     return tuple(result)

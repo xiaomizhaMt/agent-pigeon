@@ -2,7 +2,6 @@
 
 import json
 import os
-import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -42,7 +41,6 @@ from .native_versions import (
     code_files,
     codex_modules,
     file_digest,
-    file_identity,
     inspect_binaries,
     installed_desktops,
 )
@@ -463,9 +461,18 @@ def status(layout: StoreLayout, *, tasks: WindowsTasks | None = None) -> dict[st
 
 
 def inspection(layout: StoreLayout) -> dict[str, Any]:
-    facts = discover(layout)
-    baseline_path = layout.child("messaging-compatibility.json")
-    baseline = json_doc(raw_file(baseline_path))
+    from .generation_lifecycle import inspect_generation
+    from .qualification_generations import GenerationStore
+
+    facts = inspect_generation(layout)
+    store = GenerationStore(layout)
+    current_generation = store.current()
+    baseline_path = (
+        store.active_path if current_generation else layout.child("messaging-compatibility.json")
+    )
+    baseline = (
+        current_generation.value() if current_generation else json_doc(raw_file(baseline_path))
+    )
     changes = []
     if baseline.get("binaries") != facts["binaries"] or baseline.get("resources", {}) != facts.get(
         "resources", {}
@@ -526,31 +533,12 @@ def apply_upgrade(
             raise RouteError("installation_incomplete")
         service_action(layout, "stop")
         facts = current["facts"]
-        profile = dict(facts["profile"])
-        profile.update(codex_qualified=True, claude_qualified=True)
-        profile_path = layout.child("messaging-profile.json")
-        _write(layout, profile_path, raw_file(profile_path), json_bytes(profile), "profile-upgrade")
-        paths = (
-            list(facts["code_files"])
-            + [v["path"] for v in facts["binaries"].values()]
-            + [str(profile_path)]
-        ) + list(facts.get("resources", {}))
-        record = {
-            "format": "ach.native.compatibility/1",
-            "enabled": True,
-            "binaries": facts["binaries"],
-            "code_files": facts["code_files"],
-            "resources": facts.get("resources", {}),
-            "installed_desktops": facts.get("installed_desktops", {}),
-            "profile_sha256": file_digest(profile_path),
-            "scheduler_required": True,
-            "file_identities": {p: file_identity(Path(p)) for p in paths},
-            "review_sha256": expected,
-            "reviewed_at": time.time(),
-        }
-        compat_path = layout.child("messaging-compatibility.json")
-        _write(
-            layout, compat_path, raw_file(compat_path), json_bytes(record), "qualification-upgrade"
-        )
+        from .generation_lifecycle import publish_reviewed
+
+        generation_id = publish_reviewed(layout, facts, lock_held=True)
         service_action(layout, "start")
-    return {"state": "qualification_updated", "client_restart_required": False}
+    return {
+        "state": "qualification_updated",
+        "generation": generation_id,
+        "client_restart_required": False,
+    }

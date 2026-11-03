@@ -38,6 +38,11 @@ def verify_worker_qualification(path: str | None, expected: str | None) -> None:
     doc = read_document(p)
     if doc.get("enabled") is not True:
         raise RouteError("qualification_changed")
+    if doc.get("format") == "ach.native.generation/1":
+        from .generation_integrity import verify_code
+
+        verify_code(doc)
+        return  # Native I/O additionally requires its signed, target-bound permit.
     identities = obj(doc.get("file_identities"))
     if not identities:
         raise RouteError("qualification_changed")

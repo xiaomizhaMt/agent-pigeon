@@ -321,6 +321,21 @@ async def assembled(
                 if settings.messaging_compatibility.is_file()
                 else None,
             )
+        from agent_context_hub.infrastructure.runtime.auto_compatibility import (
+            AutoQualificationGuard,
+        )
+
+        route_secret = secrets.token_urlsafe(32)
+        route_guard = AutoQualificationGuard(
+            QualificationGuard(
+                layout,
+                settings.messaging_compatibility,
+                settings.messaging_profiles,
+                notifier=notice_callback(layout),
+            ),
+            route_profiles,
+            route_secret,
+        )
         route_receivers = MessageReceivers(state, instance_id)
         route_directory = (
             InstalledRouteDirectory(current_clients, settings.messaging_projects)
@@ -333,25 +348,22 @@ async def assembled(
                 route_directory,
                 route_ledger,
                 MessageRouteCodec(),
-                NativeSessionTransport(route_receivers, route_profiles, objects),
+                NativeSessionTransport(
+                    route_receivers, route_profiles, objects, qualification=route_guard
+                ),
                 SystemClock(),
                 RandomIds(),
                 human_observer=HumanMessageObserver(route_directory, route_ledger),
                 read_scope=metadata_scope,
                 wake_hooks=True,
                 wake_available=lambda: wake_available(layout),
-                guard=QualificationGuard(
-                    layout,
-                    settings.messaging_compatibility,
-                    settings.messaging_profiles,
-                    notifier=notice_callback(layout),
-                ),
+                guard=route_guard,
             )
             if route_directory is not None
             else None
         )
         route_verifier = (
-            RouteCallerVerifier(peer_verifier, route_directory, instance_id)
+            RouteCallerVerifier(peer_verifier, route_directory, instance_id, capture_identity=True)
             if route_directory is not None and peer_verifier is not None
             else None
         )
@@ -360,12 +372,32 @@ async def assembled(
             if route_directory is not None
             else None
         )
+
+        async def generation_references() -> set[str]:
+            references: set[str] = set()
+            anchors = [
+                t.anchor
+                for t in await route_ledger.tasks()
+                if t.state not in ("reply_received", "cancelled", "abandoned", "not_sent")
+            ]
+            anchors.extend(
+                n.anchor
+                for n in await route_ledger.notices()
+                if n.state not in ("delivered", "suppressed", "not_sent")
+            )
+            for anchor in anchors:
+                ticket = anchor.get("_ach_qualification")
+                if isinstance(ticket, dict) and isinstance(ticket.get("generation"), str):
+                    references.add(ticket["generation"])
+            return references
+
+        route_guard._references = generation_references
         runtime = Runtime(
             service,
             objects,
             layout,
             instance_id,
-            secrets.token_urlsafe(32),
+            route_secret,
             secrets.token_urlsafe(32),
             port,
             archives,

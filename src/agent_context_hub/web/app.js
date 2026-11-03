@@ -3275,11 +3275,25 @@ function copyTextButton(text, label) {
 }
 
 /*
- * After either desktop app updates, the service stops issuing new sends until the new
- * version is checked. The summary is for the user to hand to Codex; nothing here applies it.
+ * Automatic compatibility is reported per endpoint. Only actionable failures appear
+ * here; waiting for a process/signature is quiet. The panel never grants qualification.
  */
 function upgradeBlock(upgrade) {
-  if (!upgrade || !upgrade.sending_paused) return null;
+  if (!upgrade) return null;
+  const failures = Object.entries(upgrade.endpoints || {}).filter(([, value]) =>
+    [value.identity, value.receive, value.wake].includes("maintenance"));
+  if (!upgrade.sending_paused) {
+    if (!failures.length) return null;
+    const block = callout("danger", "部分客户端能力需要适配",
+      h("ul", { class: "lines" }, failures.map(([name, value]) => h("li", null,
+        `${name === "claude" ? "Claude" : "Codex"}：`,
+        value.identity === "maintenance" ? "此端收发暂停" : "发往此端的消息或唤醒暂停",
+        " · ", codeText(value.reason || "native_route_unverified")))),
+      h("p", { text: "另一端可用的能力照常工作。原回执和已有回复保留，已经发出的消息不会重发。" }),
+      upgrade.summary ? copyTextButton(upgrade.summary, "复制摘要") : null);
+    block.id = "upgrade-pause";
+    return block;
+  }
   if (upgrade.state !== "paused") {
     return callout("info", "正式资格还没配置，B 不会发出任务",
       "按启用步骤核对两端版本、写入资格之后才会开始投递。读取原文和已有回复不受影响。");
@@ -3289,7 +3303,7 @@ function upgradeBlock(upgrade) {
     h("strong", { text: item.component }), " ", item.version || "（无版本号）", " · ",
     h("span", { class: "path", text: item.path }))));
   const block = callout("danger", `B 已暂停发出新任务：${reason}`,
-    h("p", { text: `检测于 ${upgrade.observed_at ? ago(upgrade.observed_at) : "—"}。排队的任务、原回执和回复都还在，可以照常查看；已经发出的不会重发。把下面这段摘要复制给 Codex，由它适配；只是版本变化的，核对后会直接恢复。` }),
+    h("p", { text: `检测于 ${upgrade.observed_at ? ago(upgrade.observed_at) : "—"}。排队的任务、原回执和回复都还在，可以照常查看；已经发出的不会重发。把下面这段摘要复制给 Codex，由它适配；兼容的客户端版本变化会由服务自动核对并恢复，无需人工批准。` }),
     upgrade.summary ? h("pre", { class: "text-block", text: upgrade.summary }) : null,
     h("div", { class: "actions" },
       upgrade.summary ? copyTextButton(upgrade.summary, "复制摘要") : null,

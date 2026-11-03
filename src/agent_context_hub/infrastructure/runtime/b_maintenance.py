@@ -90,9 +90,12 @@ def disable(
             if os.path.normcase(p) != os.path.normcase(project_text)
         ]
         if not remaining:
+            from .generation_lifecycle import disable_generation
+
+            active_disabled = disable_generation(layout)
             path = layout.child("messaging-compatibility.json")
             before = raw_file(path)
-            if before is not None:
+            if before is not None and not active_disabled:
                 doc = json_doc(before)
                 doc["enabled"] = False
                 _write(layout, path, before, json_bytes(doc), "qualification-disable")

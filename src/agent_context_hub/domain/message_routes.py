@@ -17,7 +17,10 @@ RECEIVER_CLAIM_SECONDS = 2.0
 
 class RouteError(Exception):
     def __init__(
-        self, code: str, candidates: tuple[str, ...] = (), *,
+        self,
+        code: str,
+        candidates: tuple[str, ...] = (),
+        *,
         diagnostic: Literal["inventory_timeout", "inventory_incomplete", "inventory_duplicate"]
         | None = None,
     ) -> None:
@@ -121,6 +124,7 @@ class CallerOrigin:
     parent_ids: tuple[str, ...] = ()
     input_hashes: tuple[str, ...] = ()
     wake_inputs: tuple[WakeInput, ...] = ()
+    runtime_identity: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

@@ -20,8 +20,10 @@ from agent_context_hub.domain.message_routes import (
 from agent_context_hub.infrastructure.storage.message_receivers import MessageReceivers
 from agent_context_hub.infrastructure.storage.objects import FileObjects
 
+from .auto_compatibility import AutoQualificationGuard
 from .codex_diagnostics import CodexRejectionDiagnostics
 from .codex_host import verify_profile
+from .qualification_generations import ANCHOR_KEY
 from .route_child import run_route_child
 from .route_profiles import RouteProfiles
 from .route_sources import anchor, evidence_window, records
@@ -34,23 +36,72 @@ class NativeSessionTransport:
         receivers: MessageReceivers,
         profiles: RouteProfiles,
         objects: FileObjects | None = None,
+        *,
+        qualification: AutoQualificationGuard | None = None,
     ) -> None:
-        self.receivers, self.profiles = receivers, profiles
+        self.receivers, self._profiles = receivers, profiles
+        self.qualification = qualification
+        self._owners: dict[str, dict[str, object]] = {}
         self.objects = objects
         self._statuses: dict[str, tuple[str, float]] = {}
         self._profile_signature: tuple[int, int, int] | None = None
         self._rejections: CodexRejectionDiagnostics | None = None
 
+    @property
+    def profiles(self) -> RouteProfiles:
+        return self.qualification.profile() if self.qualification else self._profiles
+
+    def profile_for(self, session: RouteSession) -> RouteProfiles:
+        return self.qualification.profile(session) if self.qualification else self._profiles
+
+    async def bind_permit(
+        self,
+        item: RouteTask | ReplyNotice,
+        permit_id: str,
+        at: float,
+        anchor: dict[str, object],
+        profile: RouteProfiles | None = None,
+    ) -> dict[str, object]:
+        if not self.qualification or not self.qualification.enabled:
+            return anchor
+        session = item.receiver if isinstance(item, RouteTask) else item.recipient
+        target = None
+        if session.endpoint == "codex":
+            owner = self._owners.get(session.session_id)
+            state = self.qualification.snapshot.get("endpoints", {}).get("codex", {})
+            if not owner or owner.get("identity") != state.get("desktop", {}).get("identity"):
+                raise RouteError("native_host_unverified")
+            target = {"desktop": owner}
+        return self.qualification.bind(
+            session,
+            anchor,
+            profile=profile or self.profile_for(session),
+            item=item,
+            permit_id=permit_id,
+            at=at,
+            action="send",
+            target=target,
+        )
+
+    def _pinned(self, item: RouteTask | ReplyNotice) -> RouteProfiles:
+        session = item.receiver if isinstance(item, RouteTask) else item.recipient
+        ticket = item.anchor.get(ANCHOR_KEY)
+        if self.qualification and isinstance(ticket, dict):
+            return self.qualification.store.load(str(ticket["generation"])).profile()
+        return self.profile_for(session)
+
     async def _record_rejection(
         self, item_id: str, receiver: RouteSession, result: dict[str, object]
     ) -> None:
+        if self.qualification:
+            self.qualification.record_failure(receiver.endpoint, str(result.get("reason")))
         if "native_rejection" not in result:
             return
         try:
             if self._rejections is None:
                 self._rejections = CodexRejectionDiagnostics(self.receivers.state.layout)
             await asyncio.wait_for(
-                asyncio.to_thread(self._rejections.record, item_id, receiver.actor_id, result), .25
+                asyncio.to_thread(self._rejections.record, item_id, receiver.actor_id, result), 0.25
             )
         except Exception:
             # Logging cannot turn a rejection into success or cause another native attempt.
@@ -66,6 +117,8 @@ class NativeSessionTransport:
         }
 
     async def capability(self, session: RouteSession) -> NativeRoute:
+        if self.qualification and self.qualification.enabled:
+            return await self.qualification.capability(session)
         route = "codex_desktop_host_ipc" if session.endpoint == "codex" else "claude_own_receiver"
         try:
             if session.endpoint == "codex":
@@ -108,6 +161,11 @@ class NativeSessionTransport:
                 "profile": asdict(self.profiles),
             }
         )
+        owner = result.get("native_owner")
+        if isinstance(owner, dict):
+            self._owners[session.session_id] = owner
+        if self.qualification:
+            self.qualification.record_failure(session.endpoint, str(result.get("reason")))
         state = result.get("state")
         observed = state if state in ("running_idle", "running_busy", "not_running") else "unknown"
         self._statuses[session.session_id] = (observed, time.monotonic())
@@ -127,12 +185,26 @@ class NativeSessionTransport:
         return self.receivers.diagnostics.reason(session.actor_id)
 
     async def wake(self, session: RouteSession) -> str:
+        profile = self.profile_for(session)
+        qualification: dict[str, object] = {}
+        if self.qualification and self.qualification.enabled:
+            await self.qualification.allow(None, session, "wake")
+            qualification = self.qualification.bind(
+                session,
+                {},
+                profile=profile,
+                item=None,
+                permit_id="wake",
+                at=time.time(),
+                action="wake",
+            )
         result = await run_route_child(
             {
                 **self._instance(),
                 "action": "wake",
                 "session": asdict(session),
-                "profile": asdict(self.profiles),
+                "profile": asdict(profile),
+                "qualification": qualification,
             }
         )
         return "waking" if result.get("state") == "waking" else "wake_failed"
@@ -148,7 +220,7 @@ class NativeSessionTransport:
                 **self._instance(),
                 "action": "send",
                 "session": asdict(task.receiver),
-                "profile": asdict(self.profiles),
+                "profile": asdict(self._pinned(task)),
                 "item": asdict(task),
                 "notification": False,
             }
@@ -167,7 +239,7 @@ class NativeSessionTransport:
                 **self._instance(),
                 "action": "send",
                 "session": asdict(notice.recipient),
-                "profile": asdict(self.profiles),
+                "profile": asdict(self._pinned(notice)),
                 "item": asdict(notice),
                 "notification": True,
             }
@@ -194,7 +266,10 @@ class NativeSessionTransport:
         results = []
         for group in by_source.values():
             try:
-                if (await self.capability(group[0].receiver)).qualification != "verified":
+                if (
+                    not self.qualification
+                    and (await self.capability(group[0].receiver)).qualification != "verified"
+                ):
                     raise RouteError("native_route_unverified")
                 earliest = min(group, key=lambda t: cast(int, t.anchor.get("size", 0)))
                 data = await asyncio.to_thread(records, earliest.receiver, earliest.anchor)
@@ -249,7 +324,10 @@ class NativeSessionTransport:
 
     async def notice_delivered(self, notice: ReplyNotice) -> bool:
         # Delivery is the native input, not a model acknowledgement that might loop.
-        if (await self.capability(notice.recipient)).qualification != "verified":
+        if (
+            not self.qualification
+            and (await self.capability(notice.recipient)).qualification != "verified"
+        ):
             return False
         if notice.delivery_channel == "claude_hook" and notice.exit_reported_at is None:
             return False

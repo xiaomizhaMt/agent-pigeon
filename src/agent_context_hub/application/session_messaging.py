@@ -5,6 +5,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
+from typing import cast
 
 from agent_context_hub.domain.message_routes import (
     RECEIVER_CLAIM_SECONDS,
@@ -100,6 +101,47 @@ class SessionMessaging:
         self.wake_hooks = WakeWaiters() if wake_hooks else None
         self._wake_available = wake_available or (lambda: True)
 
+    async def _allowed(
+        self,
+        sender: RouteSession | None,
+        receiver: RouteSession,
+        action: str,
+        anchor: dict[str, object] | None = None,
+    ) -> bool:
+        allow = getattr(self.guard, "allow", None)
+        if allow is None:
+            return self.guard is None or await self.guard.check()
+        source = (anchor or {}).get("_ach_source_runtime")
+        admission = (anchor or {}).get("_ach_source_admission")
+        return bool(
+            await allow(
+                sender,
+                receiver,
+                action,
+                source_runtime=source if isinstance(source, dict) else None,
+                source_admission=admission if isinstance(admission, dict) else None,
+                legacy_admitted=anchor is not None and "_ach_source_runtime" not in anchor,
+            )
+        )
+
+    async def _permit_ready(self) -> bool:
+        if self.guard is None:
+            return True
+        check = getattr(self.guard, "before_permit", self.guard.check)
+        return bool(await check())
+
+    async def _bind(
+        self,
+        item: RouteTask | ReplyNotice,
+        permit_id: str,
+        at: float,
+        anchor: dict[str, object],
+    ) -> dict[str, object]:
+        if isinstance(item, RouteTask):
+            anchor = {**item.anchor, **anchor}
+        bind = getattr(self.transport, "bind_permit", None)
+        return cast(dict[str, object], await bind(item, permit_id, at, anchor)) if bind else anchor
+
     async def current(self, session: RouteSession) -> RouteSession:
         now = await self.directory.identify(session.session_id)
         if (now.generation, now.project_key) != (session.generation, session.project_key):
@@ -125,6 +167,14 @@ class SessionMessaging:
             chain, candidates = None, error.candidates
         rid = str(self.ids.new())
         envelope = self.codec.envelope(rid, caller, value, chain or ChainOrigin("", "", ""))
+        anchor: dict[str, object] = {}
+        if caller.runtime_identity:
+            attest = getattr(self.guard, "source_anchor", None)
+            anchor = (
+                await attest(caller.session, caller.runtime_identity)
+                if attest
+                else {"_ach_source_runtime": caller.runtime_identity}
+            )
         task = RouteTask(
             rid,
             value.request_key,
@@ -138,6 +188,7 @@ class SessionMessaging:
             envelope,
             self.clock.now(),
             origin_candidates=candidates,
+            anchor=anchor,
             member_anchors=await self.human_observer.anchors((caller.session, receiver))
             if self.human_observer is not None and chain is not None
             else (),
@@ -220,7 +271,11 @@ class SessionMessaging:
         return view
 
     async def ready_replies(
-        self, caller: CallerOrigin, exclude_group: str | None, *, display: bool,
+        self,
+        caller: CallerOrigin,
+        exclude_group: str | None,
+        *,
+        display: bool,
     ) -> dict[str, object]:
         try:
             sid = caller.session.session_id
@@ -234,8 +289,13 @@ class SessionMessaging:
                 if not tracked:
                     untracked += 1
                     continue
-                owned = tuple(t for t in tasks if t.sender.session_id == sid
-                              and t.reply_group_id == gid and t.state != "abandoned")
+                owned = tuple(
+                    t
+                    for t in tasks
+                    if t.sender.session_id == sid
+                    and t.reply_group_id == gid
+                    and t.state != "abandoned"
+                )
                 if not owned:
                     continue
                 group = await self.ledger.reply(gid)
@@ -243,30 +303,46 @@ class SessionMessaging:
             groups.sort(key=lambda item: (item[0].created_at, item[0].reply_group_id))
             ready = []
             for group, owned, partial in groups[:10]:
-                page = self.codec.reply_page(group, owned[0].request_id, None, 16384,
-                                             display=display)
+                page = self.codec.reply_page(
+                    group, owned[0].request_id, None, 16384, display=display
+                )
                 source = owned[0].receiver
-                ready.append({
-                    "request_ids": [t.request_id for t in owned],
-                    "reply_group_id": group.reply_group_id,
-                    "reply_from": {"session_id": source.session_id, "endpoint": source.endpoint,
-                                   "title": source.title},
-                    "total_bytes": page["total_bytes"],
-                    "whole_reply_shared": group.shared,
-                    "partially_read": partial,
-                })
-            return {"ready_replies": ready, "ready_replies_total": len(groups),
-                    "untracked_before": untracked}
+                ready.append(
+                    {
+                        "request_ids": [t.request_id for t in owned],
+                        "reply_group_id": group.reply_group_id,
+                        "reply_from": {
+                            "session_id": source.session_id,
+                            "endpoint": source.endpoint,
+                            "title": source.title,
+                        },
+                        "total_bytes": page["total_bytes"],
+                        "whole_reply_shared": group.shared,
+                        "partially_read": partial,
+                    }
+                )
+            return {
+                "ready_replies": ready,
+                "ready_replies_total": len(groups),
+                "untracked_before": untracked,
+            }
         except Exception:
             # Reading progress is advisory. Never discard a valid reply if tracking fails,
             # and never present an unavailable list as an empty, fully-read inbox.
             return {"ready_replies_unavailable": True}
 
     async def _waiting_result(
-        self, caller: CallerOrigin, task: RouteTask, reason: str, *, display: bool,
+        self,
+        caller: CallerOrigin,
+        task: RouteTask,
+        reason: str,
+        *,
+        display: bool,
     ) -> dict[str, object]:
         return {
-            "task": await self.task_view(task), "reply_page": None, "wait_reason": reason,
+            "task": await self.task_view(task),
+            "reply_page": None,
+            "wait_reason": reason,
             **await self.ready_replies(caller, task.reply_group_id, display=display),
         }
 
@@ -276,7 +352,8 @@ class SessionMessaging:
         request_id: str,
         cursor: str | None = None,
         limit: int = 16384,
-        *, display: bool = False,
+        *,
+        display: bool = False,
     ) -> dict[str, object]:
         task = await self.owned(caller, request_id)
         if task.reply_group_id is None:
@@ -287,8 +364,10 @@ class SessionMessaging:
             # Persist only after a valid page has been produced. This records tool access,
             # not human acknowledgement; notification delivery never marks a reply read.
             await self.ledger.record_reply_read(
-                group.reply_group_id, caller.session.session_id,
-                result["next_cursor"] is None, self.clock.now(),
+                group.reply_group_id,
+                caller.session.session_id,
+                result["next_cursor"] is None,
+                self.clock.now(),
             )
         except Exception:
             result["read_tracking_unavailable"] = True
@@ -312,7 +391,8 @@ class SessionMessaging:
         caller: CallerOrigin,
         request_id: str,
         seconds: int = 40,
-        *, display: bool = False,
+        *,
+        display: bool = False,
     ) -> dict[str, object]:
         if type(seconds) is not int or not 0 <= seconds <= 40:
             raise RouteError("invalid_input")
@@ -328,31 +408,45 @@ class SessionMessaging:
                         "task": await self.task_view(task),
                         "reply_page": page,
                         "wait_reason": None,
-                        **{key: value for key, value in page.items()
-                           if key.startswith("ready_replies") or key == "untracked_before"},
+                        **{
+                            key: value
+                            for key, value in page.items()
+                            if key.startswith("ready_replies") or key == "untracked_before"
+                        },
                     }
                 incoming = await self.ledger.tasks()
                 if any(
-                    t.receiver.session_id == caller.session.session_id and t.mode == "queue"
-                    and t.state == "blocked" and t.reason == "receiver_busy_queued"
-                    and t.permit_id is None and predecessor(incoming, t) is None
+                    t.receiver.session_id == caller.session.session_id
+                    and t.mode == "queue"
+                    and t.state == "blocked"
+                    and t.reason == "receiver_busy_queued"
+                    and t.permit_id is None
+                    and predecessor(incoming, t) is None
                     for t in incoming
                 ):
-                    return await self._waiting_result(caller, task, "inbound_waiting",
-                                                      display=display)
+                    return await self._waiting_result(
+                        caller, task, "inbound_waiting", display=display
+                    )
                 reason = task.reason
                 if task.state in ("queued", "waking", "budget_paused", "blocked"):
                     # Waiting here can prevent the very round which releases the receiver.
                     return await self._waiting_result(
-                        caller, task, reason or "queue_or_dependency_wait", display=display,
+                        caller,
+                        task,
+                        reason or "queue_or_dependency_wait",
+                        display=display,
                     )
                 if task.state in TERMINAL or task.state == "unknown":
-                    return await self._waiting_result(caller, task, reason or task.state,
-                                                      display=display)
+                    return await self._waiting_result(
+                        caller, task, reason or task.state, display=display
+                    )
                 left = deadline - asyncio.get_running_loop().time()
                 if left <= 0:
                     return await self._waiting_result(
-                        caller, task, "wait_timeout_task_retained", display=display,
+                        caller,
+                        task,
+                        "wait_timeout_task_retained",
+                        display=display,
                     )
                 await asyncio.sleep(min(0.1, left))
         finally:
@@ -436,16 +530,18 @@ class SessionMessaging:
     async def _ready(self, session: RouteSession, *, mode: str) -> tuple[bool, str | None]:
         session = await self.current(session)
         capability = await self.transport.capability(session)
-        if capability.qualification != "verified":
+        if capability.qualification != "verified" and not capability.wake:
             return False, capability.reason or "native_route_unverified"
-        if not (capability.queue if mode == "queue" else capability.insert or capability.queue):
-            return False, "delivery_mode_unavailable"
         state = await self.transport.status(session)
         if state in ("not_running", "paused"):
             if not capability.wake:
                 return False, "wake_unavailable"
             fresh, started, wake_state = await self.ledger.reserve_wake(session, self.clock.now())
             if fresh:
+                if not await self._permit_ready():
+                    # Release only this unused reservation. No native worker was started.
+                    await self.ledger.wake_state(session, "available")
+                    return False, "qualification_waiting"
                 outcome = await self.transport.wake(session)
                 if outcome != "waking":
                     await self.ledger.wake_state(session, outcome)
@@ -454,6 +550,8 @@ class SessionMessaging:
                 await self.ledger.wake_state(session, "wake_failed")
                 return False, self.transport.not_ready_reason(session) or "wake_failed"
             return False, "waking"
+        if capability.qualification != "verified":
+            return False, capability.reason or "native_route_unverified"
         if state == "unknown":
             return False, "runtime_status_unknown"
         if state == "running_busy" and mode == "queue":
@@ -501,6 +599,7 @@ class SessionMessaging:
                     continue
                 try:
                     await self.current(task.sender)
+                    await self._allowed(task.sender, task.receiver, "source", task.anchor)
                     ready, reason = await self._ready(task.receiver, mode=task.mode)
                     if not ready:
                         if task.reason != reason:
@@ -515,11 +614,12 @@ class SessionMessaging:
                     if self.transport.is_pull(task.receiver):
                         continue
                     anchor = await self.transport.capture(task.receiver)
-                    if self.guard is not None and not await self.guard.check():
+                    await self._allowed(task.sender, task.receiver, "receive", task.anchor)
+                    if not await self._permit_ready():
                         break
-                    permit = await self.ledger.permit(
-                        task, str(self.ids.new()), self.clock.now(), anchor
-                    )
+                    permit_id, at = str(self.ids.new()), self.clock.now()
+                    anchor = await self._bind(task, permit_id, at, anchor)
+                    permit = await self.ledger.permit(task, permit_id, at, anchor)
                     transmitted.add(task.receiver.session_id)
                     try:
                         result = await self.transport.send(permit)
@@ -548,14 +648,24 @@ class SessionMessaging:
     async def _notices(self, *, allow_new: bool = True) -> None:
         notices = await self.ledger.notices()
         if self.wake_hooks is not None:
-            self.wake_hooks.prune({n.notification_id for n in notices
-                                   if n.permit_id is None and n.state in ("pending", "blocked")})
+            self.wake_hooks.prune(
+                {
+                    n.notification_id
+                    for n in notices
+                    if n.permit_id is None and n.state in ("pending", "blocked")
+                }
+            )
         for notice in notices:
             if notice.state == "issued" and notice.permit_id is not None:
                 try:
-                    delivered = False if (
-                        notice.delivery_channel == "claude_hook" and notice.exit_reported_at is None
-                    ) else await self.transport.notice_delivered(notice)
+                    delivered = (
+                        False
+                        if (
+                            notice.delivery_channel == "claude_hook"
+                            and notice.exit_reported_at is None
+                        )
+                        else await self.transport.notice_delivered(notice)
+                    )
                 except RouteError as error:
                     await self.ledger.notice_update(
                         replace(notice, state="unknown", reason=error.code)
@@ -570,9 +680,7 @@ class SessionMessaging:
                         and notice.exit_reported_at is not None
                     )
                     else notice.permit_at
-                ) > (
-                    CONFIRM_SECONDS if notice.delivery_channel == "claude_hook" else 40
-                ):
+                ) > (CONFIRM_SECONDS if notice.delivery_channel == "claude_hook" else 40):
                     await self.ledger.notice_update(
                         replace(notice, state="unknown", reason="notification_delivery_unconfirmed")
                     )
@@ -585,11 +693,14 @@ class SessionMessaging:
                 continue
             if any(rid in self._waiters for rid in notice.request_ids):
                 continue
-            if self.wake_hooks is not None and self._wake_available() and self.wake_hooks.active(
-                notice.recipient
+            if (
+                self.wake_hooks is not None
+                and self._wake_available()
+                and self.wake_hooks.active(notice.recipient)
             ):
                 continue  # A verified hook handles live Claude without requiring a receiver lease.
             try:
+                await self._allowed(None, notice.recipient, "source")
                 ready, reason = await self._ready(notice.recipient, mode="queue")
                 if not ready:
                     if notice.reason != reason:
@@ -600,12 +711,12 @@ class SessionMessaging:
                 if self.transport.is_pull(notice.recipient):
                     continue
                 anchor = await self.transport.capture(notice.recipient)
-                if self.guard is not None and not await self.guard.check():
+                await self._allowed(None, notice.recipient, "receive")
+                if not await self._permit_ready():
                     return
-                permit = await self.ledger.notice_permit(notice, str(self.ids.new()), anchor)
-                permit = await self.ledger.notice_update(
-                    replace(permit, permit_at=self.clock.now())
-                )
+                permit_id, at = str(self.ids.new()), self.clock.now()
+                anchor = await self._bind(notice, permit_id, at, anchor)
+                permit = await self.ledger.notice_permit(notice, permit_id, anchor, now=at)
                 try:
                     result = await self.transport.notify(permit)
                     # A successful write is still not a receipt that the model read it.
@@ -631,21 +742,28 @@ class SessionMessaging:
         # A negative precheck saves an idle receiver a global scan. It never grants authority.
         if any(
             task.receiver.session_id == receiver.session_id
-            and task.permit_id is None and task.budget_reserved
+            and task.permit_id is None
+            and task.budget_reserved
             and task.state in ("queued", "blocked", "waking")
             for task in await self.ledger.tasks()
         ):
             return True
         notices = await self.ledger.notices()
-        if any(n.recipient.session_id == receiver.session_id and n.state == "issued"
-               and n.delivery_channel == "claude_hook" for n in notices):
+        if any(
+            n.recipient.session_id == receiver.session_id
+            and n.state == "issued"
+            and n.delivery_channel == "claude_hook"
+            for n in notices
+        ):
             return False
         return any(
             notice.recipient.session_id == receiver.session_id
-            and notice.permit_id is None and notice.state in ("pending", "blocked")
+            and notice.permit_id is None
+            and notice.state in ("pending", "blocked")
             and not any(rid in self._waiters for rid in notice.request_ids)
             and (
-                self.wake_hooks is None or not self._wake_available()
+                self.wake_hooks is None
+                or not self._wake_available()
                 or self.wake_hooks.fallback_maybe(receiver, notice.notification_id)
             )
             for notice in notices
@@ -658,13 +776,18 @@ class SessionMessaging:
         *,
         deadline: float | None = None,
         disconnected: Callable[[], Awaitable[bool]] | None = None,
+        still_offered: Callable[[], bool] | None = None,
     ) -> RouteTask | ReplyNotice | None:
         deadline = time.monotonic() + RECEIVER_CLAIM_SECONDS if deadline is None else deadline
         if not await self._has_claimable(receiver):
             return None
         with self._read_scope():
             return await self._claim_receiver(
-                receiver, owner, deadline=deadline, disconnected=disconnected,
+                receiver,
+                owner,
+                deadline=deadline,
+                disconnected=disconnected,
+                still_offered=still_offered,
             )
 
     async def _claim_receiver(
@@ -674,13 +797,18 @@ class SessionMessaging:
         *,
         deadline: float | None = None,
         disconnected: Callable[[], Awaitable[bool]] | None = None,
+        still_offered: Callable[[], bool] | None = None,
     ) -> RouteTask | ReplyNotice | None:
         """Finish before the caller's HTTP window; an expired claim cannot consume a permit."""
         deadline = time.monotonic() + RECEIVER_CLAIM_SECONDS if deadline is None else deadline
 
         async def expired() -> bool:
+            if time.monotonic() >= deadline or (disconnected is not None and await disconnected()):
+                return True
+            # A disconnect check can yield across a profile switch. The offer check
+            # runs last, with no suspension before the synchronous permit binding.
             return time.monotonic() >= deadline or (
-                disconnected is not None and await disconnected()
+                still_offered is not None and not still_offered()
             )
 
         async with claim_lock(self._lock, deadline) as acquired:
@@ -708,26 +836,38 @@ class SessionMessaging:
                 if await expired():
                     return None
                 await self.current(task.sender)
+                try:
+                    await self._allowed(task.sender, receiver, "receive", task.anchor)
+                except RouteError:
+                    continue
                 ready, _ = await self._ready(receiver, mode=task.mode)
                 if not ready:
                     continue
-                if self.guard is not None and not await self.guard.check():
-                    return None
                 anchor = await self.transport.capture(receiver)
-                if await expired():
+                if not await self._permit_ready() or await expired():
                     return None
                 try:
+                    permit_id, at = str(self.ids.new()), self.clock.now()
+                    anchor = await self._bind(task, permit_id, at, anchor)
                     return await self.ledger.permit(
-                        task, str(self.ids.new()), self.clock.now(), anchor,
-                        deadline=deadline, execution_owner=owner,
+                        task,
+                        permit_id,
+                        at,
+                        anchor,
+                        deadline=deadline,
+                        execution_owner=owner,
                     )
                 except RouteError as error:
                     if error.code == "receiver_claim_expired":
                         return None
                     raise
             notices = await self.ledger.notices()
-            if any(n.recipient.session_id == receiver.session_id and n.state == "issued"
-                   and n.delivery_channel == "claude_hook" for n in notices):
+            if any(
+                n.recipient.session_id == receiver.session_id
+                and n.state == "issued"
+                and n.delivery_channel == "claude_hook"
+                for n in notices
+            ):
                 return None
             for notice in notices:
                 if (
@@ -739,23 +879,32 @@ class SessionMessaging:
                     continue
                 if await expired():
                     return None
+                try:
+                    await self._allowed(None, receiver, "receive")
+                except RouteError:
+                    continue
                 ready, _ = await self._ready(receiver, mode="queue")
                 if not ready:
                     return None
                 if (
-                    self.wake_hooks is not None and self._wake_available()
+                    self.wake_hooks is not None
+                    and self._wake_available()
                     and not self.wake_hooks.fallback_ready(receiver, notice.notification_id)
                 ):
                     continue
-                if self.guard is not None and not await self.guard.check():
-                    return None
                 anchor = await self.transport.capture(receiver)
-                if await expired():
+                if not await self._permit_ready() or await expired():
                     return None
                 try:
+                    permit_id, at = str(self.ids.new()), self.clock.now()
+                    anchor = await self._bind(notice, permit_id, at, anchor)
                     return await self.ledger.notice_permit(
-                        notice, str(self.ids.new()), anchor, deadline=deadline,
-                        execution_owner=owner, now=self.clock.now(),
+                        notice,
+                        permit_id,
+                        anchor,
+                        deadline=deadline,
+                        execution_owner=owner,
+                        now=at,
                     )
                 except RouteError as error:
                     if error.code == "receiver_claim_expired":
@@ -764,9 +913,13 @@ class SessionMessaging:
         return None
 
     async def wake_wait(
-        self, caller: WakeCaller, waiter_id: str,
+        self,
+        caller: WakeCaller,
+        waiter_id: str,
         refresh: Callable[[], Awaitable[WakeCaller]],
-        disconnected: Callable[[], Awaitable[bool]], *, hold_seconds: float = HOLD_SECONDS,
+        disconnected: Callable[[], Awaitable[bool]],
+        *,
+        hold_seconds: float = HOLD_SECONDS,
     ) -> dict[str, object]:
         hooks = self.wake_hooks
         if hooks is None or not self._wake_available():
@@ -783,12 +936,16 @@ class SessionMessaging:
                     with self._read_scope():
                         fresh = await refresh()
                         if fresh.owner != caller.owner or (
-                            fresh.session.session_id, fresh.session.generation,
-                            fresh.session.native_id, fresh.session.source_path,
+                            fresh.session.session_id,
+                            fresh.session.generation,
+                            fresh.session.native_id,
+                            fresh.session.source_path,
                             fresh.session.project_key,
                         ) != (
-                            caller.session.session_id, caller.session.generation,
-                            caller.session.native_id, caller.session.source_path,
+                            caller.session.session_id,
+                            caller.session.generation,
+                            caller.session.native_id,
+                            caller.session.source_path,
                             caller.session.project_key,
                         ):
                             raise RouteError("runtime_identity_unverified")
@@ -802,49 +959,71 @@ class SessionMessaging:
                             return {"state": "superseded"}
                         await self.current(fresh.session)
                         if not self._wake_available() or (
-                            self.guard is not None and not await self.guard.check()
+                            not await self._allowed(None, fresh.session, "receive")
                         ):
                             hooks.retire(waiter)
                             return {"state": "none"}
                         notices = await self.ledger.notices()
-                        pending = tuple(n for n in notices
+                        pending = tuple(
+                            n
+                            for n in notices
                             if n.recipient.session_id == fresh.session.session_id
                             and n.recipient.generation == fresh.session.generation
-                            and n.state in ("pending", "blocked") and n.permit_id is None)
-                        outstanding = any(t.sender.session_id == fresh.session.session_id
+                            and n.state in ("pending", "blocked")
+                            and n.permit_id is None
+                        )
+                        outstanding = any(
+                            t.sender.session_id == fresh.session.session_id
                             and t.sender.generation == fresh.session.generation
-                            and t.state not in TERMINAL and t.chain_id is not None
-                            for t in await self.ledger.tasks())
+                            and t.state not in TERMINAL
+                            and t.chain_id is not None
+                            for t in await self.ledger.tasks()
+                        )
                         if not pending and not outstanding:
                             hooks.retire(waiter)
                             return {"state": "none"}
-                        issued = any(n.recipient.session_id == fresh.session.session_id
-                                     and n.state == "issued" for n in notices)
-                        if fresh.idle is True and not issued and (
-                            await self.transport.capability(fresh.session)
-                        ).qualification == "verified":
+                        issued = any(
+                            n.recipient.session_id == fresh.session.session_id
+                            and n.state == "issued"
+                            for n in notices
+                        )
+                        if (
+                            fresh.idle is True
+                            and not issued
+                            and (await self.transport.capability(fresh.session)).qualification
+                            == "verified"
+                        ):
                             for notice in pending:
                                 if any(rid in self._waiters for rid in notice.request_ids):
                                     continue
                                 await self.current(notice.recipient)
                                 group = await self.ledger.reply(notice.reply_group_id)
-                                tasks = tuple([
-                                    await self.ledger.get(r) for r in notice.request_ids
-                                ])
+                                tasks = tuple(
+                                    [await self.ledger.get(r) for r in notice.request_ids]
+                                )
                                 permit_id = str(self.ids.new())
                                 text, body_hash = self.codec.wake_notification(
-                                    notice.notification_id, permit_id, group, tasks,
+                                    notice.notification_id,
+                                    permit_id,
+                                    group,
+                                    tasks,
                                 )
                                 anchor = await self.transport.capture(fresh.session)
-                                if await disconnected() or (
-                                    self.guard is not None and not await self.guard.check()
+                                if (
+                                    await disconnected()
+                                    or (not await self._allowed(None, fresh.session, "receive"))
+                                    or not await self._permit_ready()
                                 ):
                                     hooks.retire(waiter)
                                     return {"state": "none"}
                                 try:
                                     permit = await self.ledger.notice_permit(
-                                        notice, permit_id, anchor, execution_owner=fresh.owner,
-                                        now=self.clock.now(), deadline=deadline,
+                                        notice,
+                                        permit_id,
+                                        anchor,
+                                        execution_owner=fresh.owner,
+                                        now=self.clock.now(),
+                                        deadline=deadline,
                                     )
                                 except RouteError as error:
                                     if error.code == "receiver_claim_expired":
@@ -852,20 +1031,33 @@ class SessionMessaging:
                                     if error.code in ("revision_conflict", "permit_unavailable"):
                                         continue
                                     raise
-                                await self.ledger.notice_update(replace(
-                                    permit, delivery_channel="claude_hook", wake_text=text,
-                                    wake_body_sha256=body_hash, wake_waiter_id=waiter_id,
-                                ))
+                                await self.ledger.notice_update(
+                                    replace(
+                                        permit,
+                                        delivery_channel="claude_hook",
+                                        wake_text=text,
+                                        wake_body_sha256=body_hash,
+                                        wake_waiter_id=waiter_id,
+                                    )
+                                )
                                 hooks.retire(waiter)
-                                return {"state": "permit", "notice_id": notice.notification_id,
-                                        "permit_id": permit_id, "text": text}
+                                return {
+                                    "state": "permit",
+                                    "notice_id": notice.notification_id,
+                                    "permit_id": permit_id,
+                                    "text": text,
+                                }
             left = deadline - time.monotonic()
             if left <= 0:
                 return {"state": "wait"}
             await asyncio.sleep(min(1.0, left))
 
     async def wake_exit(
-        self, caller: WakeCaller, waiter_id: str, notice_id: str, permit_id: str,
+        self,
+        caller: WakeCaller,
+        waiter_id: str,
+        notice_id: str,
+        permit_id: str,
         refresh: Callable[[], Awaitable[WakeCaller]],
     ) -> dict[str, object]:
         hooks = self.wake_hooks
@@ -874,40 +1066,50 @@ class SessionMessaging:
         async with self._lock:
             fresh = await refresh()
             if fresh.owner != caller.owner or (
-                fresh.session.session_id, fresh.session.generation
+                fresh.session.session_id,
+                fresh.session.generation,
             ) != (caller.session.session_id, caller.session.generation):
                 raise RouteError("runtime_identity_unverified")
             caller = fresh
-            notice = next((n for n in await self.ledger.notices()
-                           if n.notification_id == notice_id), None)
+            notice = next(
+                (n for n in await self.ledger.notices() if n.notification_id == notice_id), None
+            )
             if (
                 notice is None
                 or notice.delivery_channel != "claude_hook"
                 or notice.recipient.session_id != caller.session.session_id
                 or notice.recipient.generation != caller.session.generation
-                or notice.wake_waiter_id != waiter_id or notice.execution_owner != caller.owner
+                or notice.wake_waiter_id != waiter_id
+                or notice.execution_owner != caller.owner
                 or notice.permit_id != permit_id
             ):
                 raise RouteError("permit_unavailable")
             if notice.exit_reported_at is not None:
                 return {"state": "exit_recorded"}
             if (
-                notice.state != "issued" or notice.permit_at is None
-                or self.clock.now() - notice.permit_at > EXIT_SECONDS or caller.idle is not True
+                notice.state != "issued"
+                or notice.permit_at is None
+                or self.clock.now() - notice.permit_at > EXIT_SECONDS
+                or caller.idle is not True
             ):
                 raise RouteError("permit_unavailable")
             await self.current(caller.session)
-            if not self._wake_available() or (
-                self.guard is not None and not await self.guard.check()
+            if (
+                not self._wake_available()
+                or (not await self._allowed(None, caller.session, "receive"))
+                or not await self._permit_ready()
             ):
                 return {"state": "none"}
             # These checks can perform I/O; do not accept a permit that expired during them.
             if self.clock.now() - notice.permit_at > EXIT_SECONDS:
                 raise RouteError("permit_unavailable")
-            await self.ledger.notice_update(replace(
-                notice, exit_reported_at=self.clock.now(),
-                receiver_result=("write_unconfirmed", None),
-            ))
+            await self.ledger.notice_update(
+                replace(
+                    notice,
+                    exit_reported_at=self.clock.now(),
+                    receiver_result=("write_unconfirmed", None),
+                )
+            )
             return {"state": "exit_recorded"}
 
     async def receiver_result(
@@ -926,6 +1128,9 @@ class SessionMessaging:
         )
 
     async def start(self) -> None:
+        start = getattr(self.guard, "start", None)
+        if start:
+            await start()
         await self.ledger.recover()
 
         async def run() -> None:
@@ -947,3 +1152,6 @@ class SessionMessaging:
             with suppress(asyncio.CancelledError):
                 await self._scan
             self._scan = None
+        close = getattr(self.guard, "close", None)
+        if close:
+            await close()

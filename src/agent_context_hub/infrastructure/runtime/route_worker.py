@@ -26,9 +26,11 @@ from agent_context_hub.domain.messaging import native_uuid
 
 from .claude_message_worker import WindowsMessagePipe
 from .claude_peer import claude_chain
-from .codex_host import DesktopPipe, verify_profile
+from .codex_host import DesktopPipe, image_path, verify_profile
 from .compatibility import verify_worker_qualification
 from .json_fields import JsonFields
+from .native_trust import trust_identity
+from .qualified_worker import generation_profile, verify_pipe_owner, verify_ticket
 from .route_directory import codex_round_status
 from .route_profiles import RouteProfiles, verify_claude_profile
 from .route_sources import records
@@ -61,6 +63,8 @@ def claude_send(
         or secrets.get("CLAUDE_CODE_SESSION_ID") != session.native_id
         or secrets.get("CLAUDE_CODE_HOST_SESSION_ID") != session.actor_id
         or (data.get("version"), cli.version, desktop.version) not in profile.claude_versions
+        or generation_profile(profile)
+        and (type(data.get("peerProtocol")) is not int or data.get("peerProtocol") != 1)
         or data.get("messagingSocketPath") != secrets.get("CLAUDE_CODE_MESSAGING_SOCKET")
         or not secrets.get("CLAUDE_CODE_MESSAGING_TOKEN")
     ):
@@ -115,6 +119,7 @@ def claude_send(
         if value.permit_at is None or not 0 <= time.time() - value.permit_at <= 3:
             raise RouteError("permit_expired")
         verify_instance(instance)
+        verify_ticket(instance, profile, session, value)
         verify_worker_qualification(profile.compatibility_path, profile.compatibility_sha256)
         attempted = True
         pipe.write(encoded)
@@ -162,6 +167,7 @@ def execute(packet: dict[str, object], secrets: dict[str, str]) -> dict[str, obj
     if action in ("send", "wake"):
         verify_worker_qualification(profile.compatibility_path, profile.compatibility_sha256)
     if action == "wake":
+        verify_ticket(packet, profile, session)
         qualified = (
             profile.codex_qualified if session.endpoint == "codex" else profile.claude_qualified
         )
@@ -176,10 +182,11 @@ def execute(packet: dict[str, object], secrets: dict[str, str]) -> dict[str, obj
             raise RouteError("wake_unavailable")
         if session.endpoint == "codex":
             verify_profile(profile)
-        else:
+        elif not generation_profile(profile):
             verify_claude_profile(profile)
         verify_instance(packet)
         verify_worker_qualification(profile.compatibility_path, profile.compatibility_sha256)
+        verify_ticket(packet, profile, session)
         os.startfile(uri)
         return {"state": "waking", "reason": None}
     value: RouteTask | ReplyNotice | None = None
@@ -198,6 +205,7 @@ def execute(packet: dict[str, object], secrets: dict[str, str]) -> dict[str, obj
             or not 0 <= time.time() - value.permit_at <= 3
         ):
             raise RouteError("permit_expired")
+        verify_ticket(packet, profile, session, value)
         if session.endpoint == "claude":
             parent = packet.get("parent_pid")
             if type(parent) is not int:
@@ -212,7 +220,18 @@ def execute(packet: dict[str, object], secrets: dict[str, str]) -> dict[str, obj
         owner = protocol.owner(session.actor_id)
         status = codex_round_status(session, ended_by_restart=pipe.ended_by_restart)
         if action == "status":
-            return {"state": status, "reason": None}
+            path = image_path(pipe.owner.pid)
+            return {
+                "state": status,
+                "reason": None,
+                "native_owner": {
+                    "path": path,
+                    "pid": pipe.owner.pid,
+                    "started_at": pipe.owner.started_at,
+                    "identity": trust_identity(Path(path)),
+                    "version": pipe.owner.version,
+                },
+            }
         assert value is not None
         mode = value.mode if isinstance(value, RouteTask) else "queue"
         if mode == "insert" and status == "running_idle":
@@ -225,13 +244,17 @@ def execute(packet: dict[str, object], secrets: dict[str, str]) -> dict[str, obj
             raise RouteError("permit_expired")
         verify_instance(packet)
         verify_worker_qualification(profile.compatibility_path, profile.compatibility_sha256)
+        ticket = verify_ticket(packet, profile, session, value)
+        if ticket is not None:
+            verify_pipe_owner(ticket, pipe.owner.pid, image_path(pipe.owner.pid))
         protocol.send(session.actor_id, value.envelope, mode, owner)
         return {"state": "write_unconfirmed", "reason": None}
     except RouteError as error:
         if action == "status" and error.code == "native_owner_unavailable":
             return {"state": "not_running", "reason": error.code}
         result: dict[str, object] = {
-            "state": "unknown" if protocol.attempted else "not_sent", "reason": error.code,
+            "state": "unknown" if protocol.attempted else "not_sent",
+            "reason": error.code,
         }
         if isinstance(error, NativeRejection):
             result["native_rejection"] = error.diagnostic
