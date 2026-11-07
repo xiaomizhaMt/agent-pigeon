@@ -17,7 +17,7 @@ from agent_context_hub.domain.message_routes import (
     RouteTask,
 )
 
-from .codex_delegation import bubble, unbubble
+from .codex_delegation import bubble, claims_wrapper, unbubble
 from .codex_host_protocol import check_submission_size
 from .compact_peer import display_reply_text, source_label, spans, wrap
 
@@ -43,7 +43,7 @@ def extract_peer(text: object) -> tuple[dict[str, object], str] | None:
         if parsed is None or parsed[1] != bridge[1] or parsed[0].get("format") != "ach.peer/3":
             return None
         return parsed[0], text
-    if text.startswith("<codex_delegation>") and "<ach_bridge" in text:
+    if claims_wrapper(text):
         return None
     candidates = spans(text)
     if text.count(PREFIX) == 1 and text.count(SUFFIX) == 1:
@@ -64,6 +64,10 @@ def extract_peer(text: object) -> tuple[dict[str, object], str] | None:
     if len(outer) != 1:
         return None
     begin, end, value = outer[0]
+    # A prefixed malformed wrapper must not reduce the authenticated range to its input.
+    # A complete plain ACH message may still quote a wrapper inside its own body.
+    if "<codex_delegation" in text[:begin]:
+        return None
     return value, text[begin:end]
 
 
