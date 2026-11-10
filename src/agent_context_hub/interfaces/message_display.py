@@ -100,6 +100,16 @@ def task_view(
     view.update(available_reply_view(result))
     if page:
         view.update(reply_view(page))
+    if state == "blocked" and reason == "origin_chain_ambiguous":
+        view.update(
+            status="不会发出：来源跨多条任务链",
+            note=(
+                "这条消息不会自动发出，也不占次数。需要发送时，请等当前处理结束，"
+                "由用户在本对话发起一次新处理，在那次处理里用新键发送；"
+                "不要在当前处理里换键重发。"
+            ),
+            resubmit_policy="explicit_new_user_request",
+        )
     return view
 
 

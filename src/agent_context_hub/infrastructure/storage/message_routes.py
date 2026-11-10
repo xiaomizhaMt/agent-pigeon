@@ -7,6 +7,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, replace
+from typing import Literal
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -531,6 +532,18 @@ class SqliteMessageRoutes:
 
     async def human_blocked(self) -> set[str]:
         return await self.state._run(lambda: human_budget.blocked_chains(self.state._db()))
+
+    async def repair_human_source(
+        self, previous: RouteSession, current: RouteSession,
+        before: HumanCursor, after: HumanCursor,
+        members: tuple[tuple[str, int, str], ...],
+        mode: Literal["metadata", "checkpoint"],
+    ) -> None:
+        """Explicit maintenance only; not exposed through messaging tools or normal polling."""
+        def operation() -> None:
+            with transaction(self.state._db()) as db:
+                human_budget.repair_source(db, previous, current, before, after, members, mode)
+        await self.state._run(operation)
 
     async def human_issues(self) -> list[dict[str, object]]:
         return await self.state._run(lambda: human_budget.scan_issues(self.state._db()))

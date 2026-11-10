@@ -5,7 +5,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import asdict, replace
-from typing import cast
+from typing import Literal, cast
 
 from pydantic import TypeAdapter
 
@@ -230,6 +230,80 @@ def resume_source(
             previous.session_id,
             previous.generation,
         ),
+    )
+
+
+def repair_source(
+    db: sqlite3.Connection,
+    previous: RouteSession,
+    current: RouteSession,
+    before: HumanCursor,
+    after: HumanCursor,
+    members: tuple[tuple[str, int, str], ...],
+    mode: Literal["metadata", "checkpoint"],
+) -> None:
+    """Operator-reviewed repair of derived source state; no task or budget changes.
+
+    The runtime repair tool must verify the native directory, header and file proof.
+    Keep the existing error until the ordinary observer successfully reads this source.
+    """
+    identity = ("session_id", "endpoint", "actor_id", "native_id", "generation", "source_path")
+    if (
+        previous.endpoint != "codex"
+        or any(getattr(previous, key) != getattr(current, key) for key in identity)
+        or previous.project_key == current.project_key
+        or previous.project_kind != "project" or current.project_kind != "project"
+        or mode not in ("metadata", "checkpoint")
+        or mode == "metadata" and after != before
+        or mode == "checkpoint" and (
+            after.inode == before.inode or after.offset < before.offset
+            or after.not_before is None or not after.caught_up
+        )
+    ):
+        raise RouteError("human_repair_scope_changed")
+    row = db.execute(
+        "SELECT session_json,cursor_json FROM messaging_human_cursors "
+        "WHERE session_id=? AND generation=?",
+        (previous.session_id, previous.generation),
+    ).fetchone()
+    actual_members = tuple(db.execute(
+        "SELECT chain_id,joined_offset,session_json FROM messaging_chain_members "
+        "WHERE session_id=? AND generation=? ORDER BY chain_id",
+        (previous.session_id, previous.generation),
+    ).fetchall())
+    if (
+        row is None or SESSION.validate_json(row[0], strict=True, extra="forbid") != previous
+        or CURSOR.validate_json(row[1], strict=True, extra="forbid") != before
+        or actual_members != members
+    ):
+        raise RouteError("revision_conflict")
+    updates = []
+    for cid, offset, member_raw in members:
+        member = SESSION.validate_json(member_raw, strict=True, extra="forbid")
+        if (
+            any(getattr(member, key) != getattr(previous, key) for key in identity)
+            or member.project_key not in (previous.project_key, current.project_key)
+            or offset < 0 or mode == "checkpoint" and offset > after.offset
+        ):
+            raise RouteError("human_repair_member_conflict")
+        updated = replace(
+            member, project_key=current.project_key,
+            project_directory=current.project_directory, project_kind=current.project_kind,
+        )
+        updates.append((
+            after.offset if mode == "checkpoint" else offset,
+            json.dumps(asdict(updated), ensure_ascii=False), cid,
+            previous.session_id, previous.generation,
+        ))
+    db.executemany(
+        "UPDATE messaging_chain_members SET joined_offset=?,session_json=? "
+        "WHERE chain_id=? AND session_id=? AND generation=?", updates,
+    )
+    db.execute(
+        "UPDATE messaging_human_cursors SET session_json=?,cursor_json=? "
+        "WHERE session_id=? AND generation=?",
+        (json.dumps(asdict(current), ensure_ascii=False), json.dumps(asdict(after)),
+         previous.session_id, previous.generation),
     )
 
 

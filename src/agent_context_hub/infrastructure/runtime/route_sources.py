@@ -203,7 +203,7 @@ def records(
             ):
                 raise RouteError("source_generation_changed")
             assert isinstance(size, int)
-            if stat.st_size - size > 16 * 1024 * 1024:
+            if stat.st_size - size > window_limit(session):
                 raise RouteError("observation_limit")
             stream.seek(max(0, size - 2048))
             if digest(stream.read(min(size, 2048))) != value.get("tail_sha256"):
