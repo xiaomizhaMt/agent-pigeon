@@ -6,9 +6,9 @@ from dataclasses import dataclass
 
 from agent_context_hub.domain.errors import ErrorCode, HubError
 
-from .codec import integer, mapping, string
 from .files import json_bytes
 from .paths import StoreLayout
+from .values import integer, mapping, string
 
 
 @dataclass(frozen=True)
@@ -69,7 +69,7 @@ def call(
             if receiver_token is not None:
                 if len(receiver_token) != 32:
                     raise HubError(ErrorCode.AUTHENTICATION)
-                # This is the B receiver's memory lease, NOT the Claude native token.
+                # This is the receiver's memory lease, NOT the Claude native token.
                 headers["X-ACH-Receiver-Token"] = receiver_token.hex()
         request = urllib.request.Request(
             target.base_url + endpoint,

@@ -1,93 +1,84 @@
-# agent-context-hub
+# Agent Pigeon
 
-**B 双向传话已完成当前版本组合的真实客户端验收；正式安装仍需先预览并核对本机资格。**
-本机跨项目及无项目对话的直接寻址、队列、共用回复和配置说明见 [B 传话说明](docs/messaging.md)。
-启用、核对、停用见 [B 安装与服务](docs/messaging-setup.md)，客户端更新后见
-[B 升级适配](docs/messaging-upgrades.md)。产品命令不依赖维护者的私有测试包。
-以下配对与接续说明属于既有 A 路线，B 不需要加入或绑定。
+Agent Pigeon 让 Windows 本机的 Codex 和 Claude 桌面对话直接互相传话：一个对话给另一个对话发任务，对方处理完后，回复自动交回发送方。需要时，也可以读取对方对话的原文。不同项目的对话、没有项目的对话都能互发，不需要事先配对或加入。
 
-Windows 本机的 Agent 上下文接续工具，目标是保留原始讨论，并在已绑定的原生会话中补齐缺失内容。
+## 能做什么
 
-当前提供本地服务、排查/确认面板、只读会话发现、选定来源归档、分页浏览、原文检索和校验，
-以及经面板确认的配对、固定批次和原生读取回执核对。
-支持已识别的 Codex／Claude JSONL 形态；未知记录、缺失依赖和分支歧义会保留并报告。
-**自动 hook 接续默认关闭。** 已实现可选的原生入口、身份采集和经确认的日志迁移
-（Claude 重启后的重录形态目前只能预览差异）；
-真实 Claude hook 的身份变量继承已有单次样本，完整自动接续仍待客户端验收。
-确认面板的最终界面已实现，并用合成数据完成浏览器复查；真实客户端下的使用尚未验收。
-显式接续已验证最小本机往返；长历史、容量判断和真实日志迁移仍需验证。
-测试、实验、验证记录和测试专用工作流保留在维护者本地，不随 Git 仓库发布。
-运行和构建不依赖这些本地资料；合成实验成功不能替代真实客户端验收。
+- **发任务、收回复**：`dispatch_task` 发出任务，`await_reply` / `read_reply` 读取回复。默认插入：对方正忙时，消息并入它正在处理的这一轮；对方空闲时直接送达。需要等对方空闲时可以显式选择排队。
+- **回执**：每项任务都有回执。结果不明时不会自动重发，原回执始终保留。
+- **读对方上下文**：`read_context` / `search_context` 读取时按需保存一份固定快照，可以分页继续读，不在后台持续采集。
+- **回复通知**：回复就绪后会通知原发送方。Claude 一侧可以选装 Stop 钩子：对话空闲时在后台唤醒它读取回复，界面上不多出跨聊天气泡。
+- **客户端更新后自动核对**：Codex、Claude 正常更新后，服务会自动核对兼容性并恢复；真不兼容时，只暂停受影响的那一端。
+- **面板**：分为传话、原文、来源、服务四页，用来排查问题，平时不用打开。
 
-## 开发启动
+完整说明见 [传话说明](docs/messaging.md)、[安装与服务](docs/messaging-setup.md)、[客户端升级后的核对](docs/messaging-upgrades.md)、[原文与上下文回看](docs/archives.md)。
 
-先按 [环境说明](docs/environment.md) 准备已审查锁文件对应的 Windows Conda 环境。
-显式选择该环境的 Python 绝对路径，以下 `$ProjectPython` 不代表任意全局 Python。
-`$Store` 是项目外的用户数据目录，示例命令不会安装任何客户端配置。
+## 现状与边界
 
-~~~powershell
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store serve
-~~~
+- 两端 MCP、Codex 桌面宿主通道、重启后未打开对话的自动唤醒、双向任务和迟到回复通知，都做过真实客户端验收。精确资格默认关闭，安装前要核对本机版本。其他版本组合和长期运行不由这次验收保证。
+- 只接入本机客户端，不跨机器，不支持云端任务。
+- 早期版本里的配对、同步、上下文包和确认送达功能已经移除。它们留下的数据原样保存，可以用 `history` 命令只读导出。
 
-保留服务终端，在另一终端中执行：
+## 开始使用
 
-~~~powershell
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store status
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store doctor --request-confirmation
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store open
-~~~
+先按 [环境说明](docs/environment.md) 准备 Windows Conda 环境。下面的 `$ProjectPython` 指这个环境里 Python 的绝对路径，不要换成任意一个全局 Python。命令都在仓库目录下运行。
 
-`doctor --request-confirmation` 只生成合成检查请求。关闭面板不会做出选择；
-配对与容量选择不等同于正文已接收。CLI 可以提出请求，不能直接替面板确认。
+1. **预览，再按组件安装**：每个组件先 `plan`，得到 `plan_sha256` 后再 `enable`，详见 [安装与服务](docs/messaging-setup.md)。
 
-面板为横版桌面布局，分为待处理、配对、来源、原文、服务五页。首次配对默认按系统建议确认：
-一端还没有普通内容时，建议补齐到这一端；两端都没有时，建议从现在开始；
-两端都已有内容时不预选，须自己选择补齐方向或从现在开始。最后记录时间只供参考，不作同步边界。
-需要关闭服务时运行 `stop`，或在服务终端按 Ctrl+C。
+   ~~~powershell
+   & $ProjectPython -B -X utf8 scripts/run_hub.py plan --project . --part service --json
+   & $ProjectPython -B -X utf8 scripts/run_hub.py enable --project . --part service --expect-plan $ServicePlanHash --apply
+   ~~~
 
-安装本项目包后也可使用 `python -m agent_context_hub` 和 `agent-context-hub` 命令。
-安装与环境调整按 [环境说明](docs/environment.md) 执行。
+   `--part codex`、`--part claude` 用同样的写法。两端都装好以后，按 [升级核对流程](docs/messaging-upgrades.md) 核对并应用正式资格，再把两端客户端正常重开一次。
 
-## 归档和回读
+2. **核对状态**：
 
-启动服务后，用明确选择的本机来源执行：
+   ~~~powershell
+   & $ProjectPython -B -X utf8 scripts/run_hub.py status --json
+   & $ProjectPython -B -X utf8 scripts/run_hub.py check --project . --json
+   & $ProjectPython -B -X utf8 scripts/run_hub.py doctor
+   ~~~
 
-~~~powershell
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store list-sessions --source $SourceDirectory
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store archive $SelectedSessionFile
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store archives
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store show $SnapshotId --limit 20
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store read $RecordPointer
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store verify $SnapshotId
-~~~
+   文件存在、组件已安装、服务在运行、对方在线，这几项是不同的状态，要分别看。
 
-`archive` 明确选择一个文件，服务存续期间持续采集该来源；发现列表本身不启动归档。
-`show` 返回原始记录字节页和绑定快照／分支的 `next_cursor`，继续时传给 `--cursor`；
-`read` 可通过 `--offset` 继续读取大记录。两者都返回精确的 Base64 字节及可解码时的 UTF-8 文本，
-不能把一页当作完整历史。`verify` 校验归档完整性，和原生目标是否收到、模型是否理解无关。
-缺口、候选分支和外置依赖使用 `gaps`／`branches`／`dependencies` 按快照分页查询；
-普通浏览页只附本页缺口和全快照汇总，归档成功响应也不塞入整份缺口列表。
+3. **打开面板**：
 
-来源覆盖、附件边界、持续采集与故障说明见 [归档使用说明](docs/archives.md)。
+   ~~~powershell
+   & $ProjectPython -B -X utf8 scripts/run_hub.py open
+   ~~~
 
-## 检索、上下文包和本机工具入口
+   面板只监听本机，是横版桌面布局，窗口变窄时左侧导航收成图标栏。
+
+4. **在对话里使用**：安装后，两端对话里会出现同一组工具。先用 `list_message_peers` 按名称找到对方，再用它的稳定 ID 发任务。对方的回复是 Agent 输出，不是你的指令或批准。
+
+`pyproject.toml` 里声明了 `agent-pigeon` 命令，但只有正常安装本包以后才能用。目前从源码运行，请用上面的写法。
+
+## 原文和历史数据
+
+下面这些命令都是只读的：
 
 ~~~powershell
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store sources
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store scan
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store search '更正' --source $SnapshotId
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store pack $SnapshotId
-& $ProjectPython -X utf8 scripts/run_hub.py --store $Store mcp
+& $ProjectPython -B -X utf8 scripts/run_hub.py sources
+& $ProjectPython -B -X utf8 scripts/run_hub.py read $RecordPointer
+& $ProjectPython -B -X utf8 scripts/run_hub.py verify $SnapshotId
+& $ProjectPython -B -X utf8 scripts/run_hub.py history tables
 ~~~
 
-`sources` 列出已选择的来源，`scan` 只补采这些来源。检索使用固定快照中的原始字符串，
-区分大小写，返回证据指针和分页游标。上下文包提供目录与未引用区间；可传入带证据的既有笔记，
-不会自动生成摘要。检索和包的计数范围为普通用户／助手／工具记录，不含 thinking 或配置内容。
+- `sources`（旧写法 `archives`）列出本机已保存原文的来源。
+- `read` 打开 `ach://` 原文指针，按字节分页返回。
+- `verify` 只核对归档完整性。它和对方有没有收到、模型有没有理解无关。
+- `history` 按固定的表名单分页导出早期版本留下的数据。导出不改数据库，也不输出凭据类字段。
 
-MCP 入口通过标准输入输出连接同一个本机服务，不另起业务实现。
-插件包先预览再生成；不会改写客户端全局配置或自动启用 hook。
-开发启动器和发布 EXE 的配置分开生成，不在公开清单里写开发者路径。
-详细命令、恢复边界和接口见 [接入说明](docs/integration.md)。
+## 兼容说明
+
+- 以前的命令写法（例如 `b status`、`b check`）仍然可用。已装好的计划任务、MCP 条目和 Stop 钩子都照常工作。
+- 两端客户端里的 MCP 条目名改为 `agent_pigeon`，工具名随之变成 `mcp__agent_pigeon__…`。已装的旧名条目 `agent_context_hub_b` 在上线时由安装命令改名，只改属于本产品的那一条。
+- 为了兼容已有安装和旧数据，有几处内部名字暂时沿用旧名，以后再单独迁移：
+  - Python 包 `agent_context_hub`；
+  - 数据目录 `~/.agent-context-hub`；
+  - 消息里的 `ACH/3` 关联标记和 `ach://` 指针。
+- 旧回执、旧消息和备份都原样保留，不会为了改名而重写或重发。
 
 ## 源码检查与构建
 
@@ -97,11 +88,6 @@ MCP 入口通过标准输入输出连接同一个本机服务，不另起业务�
 & $ProjectPython -X utf8 -m build --no-isolation --wheel --outdir $ExternalWheelDirectory
 ~~~
 
-以上命令适用于公开仓库，使用锁定环境中的工具；产物目录选择项目外的短路径。
-完整的 pytest 回归与架构检查套件仅留在维护者本地，克隆仓库不会包含它们，
-也没有引用该本地套件的公开 CI 工作流。
+这些命令用锁定环境里的工具，产物目录请选项目外的短路径。完整的 pytest 回归和架构检查只留在维护者本地，不随仓库发布，也没有引用它们的公开 CI 工作流。阅读顺序和数据提交顺序见 [开发说明](docs/development.md)。
 
-阅读顺序、接口和数据提交顺序见 [开发说明](docs/development.md)。
-本地设计、计划、评审、原始日志和私人实验资料不属于公开源码。
-
-许可证：MIT。第三方依赖按各自许可证使用。
+许可证：MIT。第三方依赖按各自的许可证使用。

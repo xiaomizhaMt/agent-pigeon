@@ -31,7 +31,7 @@ from agent_context_hub.domain.archive import (
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.models import ByteRange, ObjectRef, SourceSession
 
-from .ports import (
+from .core_ports import (
     ArchiveCatalogPort,
     ArchiveCodecPort,
     ArchivePort,
@@ -190,7 +190,7 @@ class ArchiveService:
         return await self._complete(self._select_and_capture(locator))
 
     async def archive_for_read(self, locator: str) -> SnapshotManifest:
-        """Capture once for B; never promote a read to A's persistent selection."""
+        """Capture once without registering background collection."""
         return await self._complete(self._select_and_capture(locator, promote=False))
 
     async def _select_and_capture(

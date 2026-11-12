@@ -1,4 +1,4 @@
-"""B's native bubble wrapper. The self-link is presentation, never sender identity."""
+"""Native peer-message bubble wrapper. The self-link is presentation, never sender identity."""
 
 import re
 
@@ -54,7 +54,7 @@ def _complete_task(body: str) -> bool:
 
 
 def unbubble(text: object) -> tuple[str, str] | None:
-    """Read canonical old/new B wrappers; the ledger checks the whole original hash."""
+    """Read canonical old/new peer wrappers; the ledger checks the whole original hash."""
     if (
         not isinstance(text, str)
         or not text.startswith("<codex_delegation>")

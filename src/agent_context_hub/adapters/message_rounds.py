@@ -284,7 +284,7 @@ def codex_completion_matches(text: str, summary: object) -> bool:
     return (
         isinstance(summary, str)
         and span is not None
-        and summary == text[:span[0]] + text[span[1]:]
+        and summary == text[: span[0]] + text[span[1] :]
     )
 
 
@@ -471,7 +471,7 @@ def peer_reference(text: object) -> tuple[str, str, str] | None:
 
 
 def b_origin_claim(text: object) -> bool:
-    """Malformed B traffic must not silently become a fresh automatic chain."""
+    """Malformed peer traffic must not silently become a fresh automatic chain."""
     candidate = content_text(text)
     return any(
         marker in candidate
@@ -516,19 +516,23 @@ def companion_human_root(
         if current.get("sessionId") != session.native_id or current.get("isSidechain") is True:
             return None
         if claude_prompt(current):
-            return current if (
-                current.get("promptId") == prompt
-                and obj(current.get("origin")).get("kind") == "human"
-                and current.get("isMeta") in (None, False)
-                and current.get("isCompactSummary") is not True
-                and current.get("promptSource") in ("sdk", "human", "user")
-                and current.get("turnOrigin") in ("human", "user")
-                and bool(items(current.get("imagePasteIds")))
-                and any(
-                    obj(b).get("type") == "image"
-                    for b in items(obj(current.get("message")).get("content"))
+            return (
+                current
+                if (
+                    current.get("promptId") == prompt
+                    and obj(current.get("origin")).get("kind") == "human"
+                    and current.get("isMeta") in (None, False)
+                    and current.get("isCompactSummary") is not True
+                    and current.get("promptSource") in ("sdk", "human", "user")
+                    and current.get("turnOrigin") in ("human", "user")
+                    and bool(items(current.get("imagePasteIds")))
+                    and any(
+                        obj(b).get("type") == "image"
+                        for b in items(obj(current.get("message")).get("content"))
+                    )
                 )
-            ) else None
+                else None
+            )
         if (
             current.get("type") != "attachment"
             or obj(current.get("attachment")).get("type") == "queued_command"
@@ -732,12 +736,11 @@ def codex_caller(session: RouteSession, turn: str, rows: tuple[Record, ...]) -> 
                 raise RouteError("origin_chain_unverified")
             value = peer_reference(data.get("output"))
             if value is None:
-                if (
-                    data.get("namespace") == "agent_context_hub"
-                    or b_origin_claim(data.get("output"))
+                if data.get("namespace") == "agent_context_hub" or b_origin_claim(
+                    data.get("output")
                 ):
                     raise RouteError("origin_chain_unverified")
-                # Native non-B delegation remains Agent input, without inventing a
+                # Native non-bridge delegation remains Agent input, without inventing a
                 # Hub parent receipt. The current native turn owns its new chain.
                 continue
             peers[str(data.get("id"))] = value

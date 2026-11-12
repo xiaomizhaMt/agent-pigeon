@@ -106,8 +106,8 @@ p { margin: 0; }
   display: grid; place-items: center; flex: none;
   width: 40px; height: 40px; border-radius: 11px;
   background: var(--accent); color: var(--on-accent);
-  font-size: 12px; font-weight: 750; letter-spacing: .5px;
 }
+.mark .icon { width: 24px; height: 24px; stroke-width: 1.7; }
 .brand-text { display: grid; min-width: 0; }
 .brand-text strong { font-size: 14.5px; font-weight: 650; white-space: nowrap; }
 .brand-text small { color: var(--muted); font-size: 12px; }
@@ -119,12 +119,6 @@ nav a {
 }
 nav a:hover { background: var(--sunken); color: var(--text); }
 nav a[aria-current="page"] { background: var(--accent-weak); color: var(--accent); }
-nav .count {
-  margin-left: auto; min-width: 22px; padding: 0 7px; border-radius: 11px;
-  background: var(--warn-bg); color: var(--warn);
-  font-size: 12px; line-height: 20px; text-align: center;
-}
-nav .count:empty { display: none; }
 .side-foot {
   margin-top: auto; display: flex; align-items: center; gap: 8px;
   padding: 10px; border-radius: var(--radius-sm); background: var(--surface-2);
@@ -417,7 +411,6 @@ dialog::backdrop { background: rgb(8 18 14 / 48%); }
   nav { align-self: stretch; }
   nav a { position: relative; justify-content: center; padding: 10px; }
   nav a span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-  nav .count { position: absolute; top: 2px; right: 2px; min-width: 18px; margin: 0; padding: 0 5px; font-size: 11px; line-height: 18px; }
   .side-foot { justify-content: center; padding: 10px 0; background: none; }
   #connection-text { display: none; }
 }

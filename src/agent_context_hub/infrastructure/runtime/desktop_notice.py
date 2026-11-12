@@ -126,7 +126,7 @@ def _show(title: str, text: str, on_click: Callable[[], None] | None) -> None:
         flags=0x17,
         callback=0x8001,
         icon=user.LoadIconW(None, ctypes.c_void_p(32516)),
-        tip="Agent Context Hub",
+        tip="Agent Pigeon",
         info=text[:250],
         title=title[:63],
         info_flags=0x91,

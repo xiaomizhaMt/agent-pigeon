@@ -1,5 +1,15 @@
 # Changelog
 
+## 未发布：Agent Pigeon
+
+- 产品改名为 Agent Pigeon，不再区分模式。本机对话之间传话、读对方上下文就是产品本身的功能。
+- 移除早期版本的配对、同步、上下文包、确认送达、门控钩子、恢复和旧绑定功能。相关接口返回 `410 retired_api`；`hook`、`native-hook` 只留立刻放行的空壳。
+- 旧数据原样保留，新增 `history tables` / `history export` 只读导出。旧回执、旧消息和 `ACH/3` / `ach://` 标识照旧可读。
+- 来源改为按需保存，不再在后台持续采集。新增只读的全来源列表（`GET /v1/sources`）。
+- 面板只保留传话、原文、来源、服务四页，换用新名称和图标。
+- 安装、核对、服务等命令不再带 `b` 前缀。旧写法仍可用，已装的计划任务和 MCP 条目照常工作。
+- 两端客户端里的 MCP 条目名改为 `agent_pigeon`（原 `agent_context_hub_b`），工具名随之变成 `mcp__agent_pigeon__…`。已装的旧名条目由安装命令按所有权改名；回退时用 `--server-name agent_context_hub_b` 改回。
+
 ## 0.1.0.dev0 — 未发布
 
 - 建立本地服务、确认面板、状态与对象存储基础。

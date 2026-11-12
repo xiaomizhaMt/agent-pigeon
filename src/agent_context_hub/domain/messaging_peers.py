@@ -1,4 +1,4 @@
-"""Mode B enrollment and receiver presence; no native credentials or pipe addresses."""
+"""Historical enrollment and shared receiver presence; no native credentials or pipe addresses."""
 
 from dataclasses import dataclass
 

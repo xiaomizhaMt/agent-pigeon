@@ -17,7 +17,7 @@ from agent_context_hub.adapters.records import (
     strict_json,
     text,
 )
-from agent_context_hub.application.ports import SourceReader
+from agent_context_hub.application.core_ports import SourceReader
 from agent_context_hub.domain.archive import Discovery, DiscoveryIssue, FileObservation, Projection
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.models import NativeIdentity, ProjectKey, SourceSession

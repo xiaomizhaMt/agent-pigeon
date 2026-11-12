@@ -1,4 +1,4 @@
-"""Identical public B tools on both endpoints; sender identity never appears in the schema."""
+"""Identical public peer tools on both endpoints; sender identity never appears in the schema."""
 
 import asyncio
 from collections.abc import Mapping
@@ -54,8 +54,7 @@ def register_message_tools(
                 "code": error.code,
                 "candidate_request_ids": list(error.candidates),
                 **(
-                    {"diagnostic": error.inventory_diagnostic}
-                    if error.inventory_diagnostic else {}
+                    {"diagnostic": error.inventory_diagnostic} if error.inventory_diagnostic else {}
                 ),
             }
 
@@ -144,7 +143,10 @@ def register_message_tools(
 
     @server.tool()
     async def read_reply(
-        request_id: str, ctx: Context[None, Any], cursor: str | None = None, limit: int = 16384,
+        request_id: str,
+        ctx: Context[None, Any],
+        cursor: str | None = None,
+        limit: int = 16384,
         detail: bool = False,
     ) -> object:
         """Read shared reply text; default hides trailing Codex memory citations.
@@ -157,7 +159,8 @@ def register_message_tools(
         """
         return await ask(
             "read_reply",
-            {"request_id": request_id, "cursor": cursor, "limit": limit, "detail": detail}, ctx
+            {"request_id": request_id, "cursor": cursor, "limit": limit, "detail": detail},
+            ctx,
         )
 
     @server.tool()

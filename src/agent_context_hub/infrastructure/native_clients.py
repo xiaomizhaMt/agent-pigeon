@@ -7,7 +7,7 @@ from uuid import UUID
 
 from agent_context_hub.adapters.projects import claude_project, windows_directory
 from agent_context_hub.domain.errors import ErrorCode, HubError
-from agent_context_hub.domain.gating import TitleState
+from agent_context_hub.domain.inventory_types import TitleState
 from agent_context_hub.domain.models import NativeIdentity, ProjectKey, SourceSession
 from agent_context_hub.domain.native_hooks import CurrentClient, HookEvent
 

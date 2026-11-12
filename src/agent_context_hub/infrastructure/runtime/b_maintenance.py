@@ -1,5 +1,6 @@
 """Owned service control and semantic uninstall; data and development material stay put."""
 
+import json
 import os
 import time
 from pathlib import Path
@@ -11,7 +12,8 @@ from .b_state import _save, _write, installation
 from .client import call, connection
 from .files import json_bytes
 from .install_lock import InstallationLock
-from .lifecycle_files import json_doc, raw_file, transform_client
+from .lifecycle_files import json_doc, raw_file
+from .mcp_names import pending_entry_update, registered_name, registration_plan, rewrite
 from .paths import StoreLayout
 from .windows_service import WindowsTasks
 
@@ -84,6 +86,10 @@ def disable(
                 known.add(value["project"])
         if not any(os.path.normcase(p) == os.path.normcase(project_text) for p in known):
             return {"state": "not_installed", "project": project_text, "data_preserved": True}
+        targets = ("codex", "claude", "service") if part == "all" else (part,)
+        # Refuse before disabling qualification, stopping service or changing the journal.
+        if any(pending_entry_update(parts.get(target, {})) for target in targets):
+            raise RouteError("entry_update_resume_required")
         remaining = [
             p
             for p in state.get("projects", [])
@@ -104,7 +110,6 @@ def disable(
                 and parts["service"].get("state") != "disabled"
             ):
                 service_action(layout, "stop", tasks)
-        targets = ("codex", "claude", "service") if part == "all" else (part,)
         if not remaining and part in ("claude", "all"):
             from .claude_wake_install import disable as disable_wake
 
@@ -113,6 +118,7 @@ def disable(
             owned = parts.get(target, {})
             if not owned or owned.get("state") == "disabled":
                 continue
+            original_owner = json.loads(json.dumps(owned))
             owned["state"] = "removing"
             _save(layout, state)
             try:
@@ -145,20 +151,27 @@ def disable(
                     if not entry:
                         raise RouteError("rollback_evidence_missing")
                     before = raw_file(path)
-                    after = transform_client(
+                    scope = owned.get("scope", resource.get("scope", "user"))
+                    registration = registration_plan(
                         before,
                         target,
-                        entry,
                         project_text,
-                        owned.get("scope", resource.get("scope", "user")),
-                        remove=True,
+                        scope,
+                        str(path),
+                        entry,
+                        original_owner,
+                        registered_name(original_owner, project_text, scope),
+                        allow_missing=True,
                     )
+                    after = rewrite(before, entry, registration, remove=True)
                     _write(layout, path, before, after, target + "-disable")
                     owned["owned_projects"] = [
                         p
                         for p in owned.get("owned_projects", [])
                         if os.path.normcase(p) != os.path.normcase(project_text)
                     ]
+                    if scope == "local":
+                        owned.get("server_names", {}).pop(project_text, None)
                 keep = bool(remaining) and (
                     target == "service" or bool(owned.get("owned_projects"))
                 )

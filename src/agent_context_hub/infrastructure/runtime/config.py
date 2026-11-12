@@ -8,7 +8,7 @@ from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.models import ProjectKey
 from agent_context_hub.domain.native_hooks import HookScope
 
-from .codec import integer, mapping, sequence, string
+from .values import integer, mapping, sequence, string
 
 
 @dataclass(frozen=True)

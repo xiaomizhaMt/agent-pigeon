@@ -1,32 +1,20 @@
+"""Single-owner SQLite connection and preserved historical schema migrations."""
+
 import asyncio
-import json
 import sqlite3
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, replace
 from importlib.resources import files
 from typing import TypeVar
 
-from agent_context_hub.application.ports import StateView
 from agent_context_hub.domain.errors import ErrorCode, HubError
-from agent_context_hub.domain.models import (
-    RequestId,
-    RequestState,
-    ReviewRequest,
-    UserDecision,
-)
-from agent_context_hub.infrastructure.runtime.codec import review_request
 from agent_context_hub.infrastructure.runtime.paths import StoreLayout
-
-from .sync_codec import PAIR, decode, gate_projects
 
 T = TypeVar("T")
 
 
 class SqliteState:
-    """Every connection operation runs on one owning worker, with short explicit transactions."""
-
     def __init__(self, layout: StoreLayout, store_id: str) -> None:
         self.layout = layout
         self.path = layout.child("state.sqlite")
@@ -145,125 +133,6 @@ class SqliteState:
     async def open(self) -> None:
         await self._run(self._open)
 
-    def _decode(self, raw: str) -> ReviewRequest:
-        try:
-            return review_request(json.loads(raw))
-        except (ValueError, KeyError, TypeError, HubError) as exc:
-            raise HubError(ErrorCode.STORAGE_CORRUPT) from exc
-
-    def _view(self) -> StateView:
-        db = self._db()
-        generation = db.execute("SELECT generation FROM hub_meta WHERE id=1").fetchone()[0]
-        requests = tuple(
-            self._decode(row[0])
-            for row in db.execute("SELECT payload FROM review_requests ORDER BY rowid")
-        )
-        pairs = tuple(decode(PAIR, row[0]) for row in db.execute("SELECT payload FROM sync_pairs"))
-        from .legacy_codec import bindings
-
-        return StateView(
-            self.store_id, generation, requests, gate_projects(pairs), bindings(db, pairs)
-        )
-
-    async def view(self) -> StateView:
-        return await self._run(self._view)
-
-    def _get(self, request_id: RequestId) -> ReviewRequest:
-        row = (
-            self._db()
-            .execute("SELECT payload FROM review_requests WHERE request_id=?", (request_id,))
-            .fetchone()
-        )
-        if row is None:
-            raise HubError(ErrorCode.NOT_FOUND)
-        return self._decode(row[0])
-
-    async def get_request(self, request_id: RequestId) -> ReviewRequest:
-        return await self._run(lambda: self._get(request_id))
-
-    def _transaction(self, generation: int, operation: Callable[[], T]) -> T:
-        db = self._db()
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            actual = db.execute("SELECT generation FROM hub_meta WHERE id=1").fetchone()[0]
-            if actual != generation:
-                raise HubError(ErrorCode.STALE_DECISION)
-            previous_changes = db.total_changes
-            result = operation()
-            if db.total_changes != previous_changes:
-                db.execute("UPDATE hub_meta SET generation=generation+1 WHERE id=1")
-            db.execute("COMMIT")
-            return result
-        except BaseException:
-            if db.in_transaction:
-                try:
-                    db.execute("ROLLBACK")
-                except sqlite3.Error:
-                    db.close()
-                    self._connection = None
-            raise
-
-    async def create_request(self, request: ReviewRequest, generation: int) -> None:
-        def write() -> None:
-            self._db().execute(
-                "INSERT INTO review_requests VALUES (?, ?, ?, ?)",
-                (
-                    request.request_id,
-                    request.revision,
-                    request.state,
-                    json.dumps(asdict(request), ensure_ascii=False, allow_nan=False),
-                ),
-            )
-
-        await self._run(lambda: self._transaction(generation, write))
-
-    async def decide(self, decision: UserDecision, generation: int) -> ReviewRequest:
-        def write() -> ReviewRequest:
-            old = self._get(decision.request_id)
-            if old.state == RequestState.DECIDED:
-                recorded = (
-                    self._db()
-                    .execute(
-                        "SELECT displayed_revision,choice FROM user_decisions WHERE request_id=?",
-                        (decision.request_id,),
-                    )
-                    .fetchone()
-                )
-                if recorded == (decision.displayed_revision, decision.choice):
-                    return old
-                raise HubError(ErrorCode.STALE_DECISION)
-            if old.revision != decision.displayed_revision:
-                raise HubError(ErrorCode.STALE_DECISION)
-            updated = replace(
-                old,
-                revision=old.revision + 1,
-                state=RequestState.DECIDED,
-                choice=decision.choice,
-                decided_at=decision.decided_at,
-            )
-            self._db().execute(
-                "INSERT INTO user_decisions VALUES (?, ?, ?, ?, ?)",
-                (
-                    decision.request_id,
-                    decision.displayed_revision,
-                    decision.choice,
-                    decision.decided_at,
-                    decision.channel,
-                ),
-            )
-            self._db().execute(
-                "UPDATE review_requests SET revision=?,state=?,payload=? WHERE request_id=?",
-                (
-                    updated.revision,
-                    updated.state,
-                    json.dumps(asdict(updated), ensure_ascii=False, allow_nan=False),
-                    old.request_id,
-                ),
-            )
-            return updated
-
-        return await self._run(lambda: self._transaction(generation, write))
-
     async def close(self) -> None:
         if self._closed:
             return
@@ -278,3 +147,14 @@ class SqliteState:
         finally:
             self._closed = True
             await asyncio.to_thread(self._executor.shutdown, wait=True)
+
+    async def metadata(self) -> tuple[str, int]:
+        def read() -> tuple[str, int]:
+            row = (
+                self._db().execute("SELECT store_id,generation FROM hub_meta WHERE id=1").fetchone()
+            )
+            if row is None or row[0] != self.store_id:
+                raise HubError(ErrorCode.STORAGE_CORRUPT)
+            return str(row[0]), int(row[1])
+
+        return await self._run(read)

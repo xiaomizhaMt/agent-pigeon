@@ -1,4 +1,4 @@
-"""B session routing values. Installation is consent; native evidence is separate."""
+"""Session routing values. Installation is consent; native evidence is separate."""
 
 from dataclasses import asdict, dataclass, field
 from typing import Literal, cast

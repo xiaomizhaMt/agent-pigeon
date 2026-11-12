@@ -6,6 +6,7 @@ from dataclasses import asdict
 from agent_context_hub.domain.archive import Projection, SelectedSource, SnapshotEntry
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.models import ObjectRef, SourceSession
+from agent_context_hub.domain.source_catalog import ArchiveSourceInfo
 
 from .archive_codec import ArchiveCodec, source_session
 from .sqlite import SqliteState
@@ -16,10 +17,8 @@ class SqliteArchives:
         self.state = state
         self.codec = ArchiveCodec()
 
-    async def select(
-        self, source_key: str, source: SourceSession, *, promote: bool = True
-    ) -> None:
-        # B reads and polling preserve an existing mode; explicit A selection promotes it.
+    async def select(self, source_key: str, source: SourceSession, *, promote: bool = True) -> None:
+        # On-demand reads preserve historical capture flags; legacy selection may promote them.
         payload = json.dumps(asdict(source), ensure_ascii=False, allow_nan=False)
         mode = "continuous" if promote else "on_demand"
         await self.state._run(
@@ -45,6 +44,45 @@ class SqliteArchives:
                 raise HubError(ErrorCode.STORAGE_CORRUPT) from exc
 
         return await self.state._run(read)
+
+    async def sources(self) -> tuple[ArchiveSourceInfo, ...]:
+        """List recorded sources without promoting, observing or capturing any source."""
+
+        def read() -> tuple[ArchiveSourceInfo, ...]:
+            result = []
+            for row in self.state._db().execute(
+                "SELECT a.source_key,a.source_json,a.capture_mode,a.latest_snapshot,"
+                "a.last_checked,a.last_error,s.snapshot_id,s.captured_at,p.snapshot_id "
+                "FROM archive_sources a LEFT JOIN archive_snapshots s "
+                "ON s.snapshot_id=a.latest_snapshot LEFT JOIN archive_pruned_snapshots p "
+                "ON p.snapshot_id=a.latest_snapshot ORDER BY a.source_key"
+            ):
+                if row[2] not in ("continuous", "on_demand"):
+                    raise HubError(ErrorCode.STORAGE_CORRUPT)
+                result.append(
+                    ArchiveSourceInfo(
+                        row[0],
+                        source_session(json.loads(row[1])),
+                        row[2],
+                        row[3],
+                        "none"
+                        if row[3] is None
+                        else "missing"
+                        if row[6] is None
+                        else "pruned"
+                        if row[8] is not None
+                        else "present",
+                        row[7],
+                        row[4],
+                        row[5],
+                    )
+                )
+            return tuple(result)
+
+        try:
+            return await self.state._run(read)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HubError(ErrorCode.STORAGE_CORRUPT) from exc
 
     def _entry(self, snapshot_id: str) -> SnapshotEntry:
         row = (
@@ -85,10 +123,13 @@ class SqliteArchives:
             db = self.state._db()
             db.execute("BEGIN IMMEDIATE")
             try:
-                if db.execute(
-                    "SELECT 1 FROM archive_pruned_snapshots WHERE snapshot_id=?",
-                    (entry.snapshot_id,),
-                ).fetchone() is not None:
+                if (
+                    db.execute(
+                        "SELECT 1 FROM archive_pruned_snapshots WHERE snapshot_id=?",
+                        (entry.snapshot_id,),
+                    ).fetchone()
+                    is not None
+                ):
                     raise HubError(ErrorCode.SNAPSHOT_PRUNED)
                 # A replay of the same snapshot ID must refer to the exact same immutable result.
                 old = db.execute(
@@ -147,4 +188,3 @@ class SqliteArchives:
                 return None
 
         return await self.state._run(read)
-

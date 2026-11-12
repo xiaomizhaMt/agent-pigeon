@@ -24,7 +24,6 @@ from agent_context_hub.domain.message_routes import (
 )
 from agent_context_hub.domain.messaging import native_uuid
 
-from .claude_message_worker import WindowsMessagePipe
 from .claude_peer import claude_chain
 from .codex_host import DesktopPipe, image_path, verify_profile
 from .compatibility import verify_worker_qualification
@@ -34,6 +33,7 @@ from .qualified_worker import generation_profile, verify_pipe_owner, verify_tick
 from .route_directory import codex_round_status
 from .route_profiles import RouteProfiles, verify_claude_profile
 from .route_sources import records
+from .windows_pipe import WindowsMessagePipe
 from .windows_process import ancestry
 
 

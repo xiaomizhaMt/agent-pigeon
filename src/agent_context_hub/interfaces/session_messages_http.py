@@ -1,4 +1,4 @@
-"""B v2: automatic installed-project routing; only cancellation/continuation are panel decisions."""
+"""Local session routing and receipt diagnostics."""
 
 import json
 import time
@@ -22,6 +22,7 @@ from agent_context_hub.domain.message_routes import (
     RouteSession,
 )
 from agent_context_hub.domain.messaging import native_uuid
+from agent_context_hub.infrastructure.runtime.b_state import source_command
 from agent_context_hub.infrastructure.runtime.compatibility import installation_view
 from agent_context_hub.infrastructure.runtime.message_contexts import (
     MessageContexts,
@@ -106,6 +107,7 @@ def session_message_routes(
     panel_authorize: Callable[[Request], None],
     mcp_authorize: Callable[[Request], None],
     instance_id: str = "",
+    store_directory: str | None = None,
 ) -> None:
     def current_profile(session: RouteSession | None = None) -> RouteProfiles:
         holder = getattr(service.guard, "profile", None) if service else None
@@ -279,7 +281,12 @@ def session_message_routes(
                 "event_id": None,
                 "observed_at": None,
                 "summary": "尚未配置正式资格。",
-                "recheck_command": "agent-context-hub b upgrade inspect --json",
+                "recheck_command": source_command(
+                    *(("--store", store_directory) if store_directory else ()),
+                    "upgrade",
+                    "inspect",
+                    "--json",
+                ),
                 "baseline": [],
                 "current": [],
             },

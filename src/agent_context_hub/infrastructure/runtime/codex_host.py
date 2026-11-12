@@ -10,8 +10,8 @@ from pathlib import Path
 
 from agent_context_hub.domain.message_routes import RouteError
 
-from .claude_message_worker import WindowsMessagePipe
 from .route_profiles import RouteProfiles
+from .windows_pipe import WindowsMessagePipe
 from .windows_process import file_version, process_info, process_sid
 
 

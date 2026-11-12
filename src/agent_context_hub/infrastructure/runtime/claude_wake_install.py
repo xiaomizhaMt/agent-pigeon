@@ -1,4 +1,4 @@
-"""Explicit preview/apply/remove for the single B-owned user-level Claude Stop hook."""
+"""Explicit preview/apply/remove for the single product-owned user-level Claude Stop hook."""
 
 import json
 from contextlib import nullcontext

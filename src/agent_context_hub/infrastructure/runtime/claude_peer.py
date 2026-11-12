@@ -13,10 +13,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from agent_context_hub.adapters.version_numbers import same_version
-
 from agent_context_hub.adapters.projects import windows_directory
-from agent_context_hub.application.native_ports import CurrentClients
+from agent_context_hub.adapters.version_numbers import same_version
+from agent_context_hub.application.client_ports import CurrentClients
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.message_tasks import ReceiverReadiness
 from agent_context_hub.domain.messaging import ProcessGeneration, native_uuid

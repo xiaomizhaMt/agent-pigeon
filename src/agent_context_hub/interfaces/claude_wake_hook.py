@@ -1,4 +1,4 @@
-"""Stdlib Claude Stop hook for B reply notices. It wakes the model only on a Hub permit."""
+"""Stdlib Claude Stop hook for reply notices. It wakes the model only on a Hub permit."""
 
 import sys
 import time
@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import BinaryIO
 
 from agent_context_hub.infrastructure.runtime.client import Connection, call, connection
-from agent_context_hub.infrastructure.runtime.codec import mapping, string
 from agent_context_hub.infrastructure.runtime.json_fields import JsonFields
 from agent_context_hub.infrastructure.runtime.paths import StoreLayout
+from agent_context_hub.infrastructure.runtime.values import mapping, string
 
 MAX_INPUT_BYTES = 64 * 1024
 # Below the installed 1500 s hook timeout, leaving room for the exit report.

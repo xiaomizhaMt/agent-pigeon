@@ -23,7 +23,8 @@ from agent_context_hub.domain.models import (
     RecordKind,
     SourceSession,
 )
-from agent_context_hub.infrastructure.runtime.codec import (
+from agent_context_hub.infrastructure.runtime.files import json_bytes
+from agent_context_hub.infrastructure.runtime.values import (
     boolean,
     identity,
     integer,
@@ -32,7 +33,6 @@ from agent_context_hub.infrastructure.runtime.codec import (
     sequence,
     string,
 )
-from agent_context_hub.infrastructure.runtime.files import json_bytes
 
 
 def nullable_string(value: object) -> str | None:

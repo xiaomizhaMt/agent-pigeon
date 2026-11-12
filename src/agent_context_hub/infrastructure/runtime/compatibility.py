@@ -12,6 +12,7 @@ from typing import cast
 from agent_context_hub.adapters.message_rounds import obj
 from agent_context_hub.domain.message_routes import RouteError
 
+from .b_state import source_command
 from .files import atomic_write, json_bytes
 from .native_versions import file_digest, file_identity, installed_desktops, running_images
 from .paths import StoreLayout
@@ -84,7 +85,9 @@ class QualificationGuard:
             "event_id": None,
             "observed_at": None,
             "summary": "尚未配置正式原生资格。",
-            "recheck_command": "agent-context-hub b upgrade inspect --json",
+            "recheck_command": source_command(
+                "--store", str(layout.root), "upgrade", "inspect", "--json"
+            ),
             "baseline": [],
             "current": [],
         }
@@ -203,9 +206,9 @@ class QualificationGuard:
                 "当前精确版本与代码资格可用。"
                 if reason is None
                 else (
-                    "B 已暂停新投递："
+                    "Agent Pigeon 已暂停新投递："
                     + reason
-                    + "。请将 b upgrade report 的摘要交给 Codex 核对适配。"
+                    + "。请将 upgrade report 的摘要交给 Codex 核对适配。"
                 )
             )
             stamp = hashlib.sha256(json_bytes([reason, baseline, self._difference])).hexdigest()
@@ -216,7 +219,9 @@ class QualificationGuard:
                 "event_id": stamp if reason else None,
                 "observed_at": time.time(),
                 "summary": summary,
-                "recheck_command": "agent-context-hub b upgrade inspect --json",
+                "recheck_command": source_command(
+                    "--store", str(self.layout.root), "upgrade", "inspect", "--json"
+                ),
                 "baseline": baseline,
                 "current": current,
             }
@@ -232,7 +237,7 @@ class QualificationGuard:
                     "compatibility_disabled",
                     "compatibility_unavailable",
                 ):
-                    self.notifier("B 需要升级核对", summary)
+                    self.notifier("Agent Pigeon 需要升级核对", summary)
             elif reason is None and self._event is not None:
                 await asyncio.to_thread(
                     atomic_write,

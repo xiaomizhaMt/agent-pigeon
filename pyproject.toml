@@ -3,9 +3,9 @@ requires = ["setuptools==83.0.0", "wheel==0.47.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "agent-context-hub"
+name = "agent-pigeon"
 version = "0.1.0.dev0"
-description = "Local, evidence-based context continuity between native agent sessions."
+description = "Local peer messaging and original-context reading between native agent sessions."
 readme = "README.md"
 requires-python = ">=3.14.7,<3.15"
 license = "MIT"
@@ -18,6 +18,7 @@ dependencies = [
 ]
 
 [project.scripts]
+agent-pigeon = "agent_context_hub.interfaces.cli:main"
 agent-context-hub = "agent_context_hub.interfaces.cli:main"
 
 [project.optional-dependencies]

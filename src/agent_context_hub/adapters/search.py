@@ -5,8 +5,8 @@ from collections.abc import Iterator
 from agent_context_hub.domain.archive import RecordInfo
 from agent_context_hub.domain.browsing import ORDINARY_KINDS
 
+from .native_content import at
 from .records import strict_json
-from .sync_context import at
 
 
 def strings(value: object, pointer: str) -> Iterator[tuple[str, str]]:

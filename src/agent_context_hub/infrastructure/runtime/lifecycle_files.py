@@ -11,7 +11,9 @@ from typing import Any
 
 from agent_context_hub.domain.message_routes import RouteError
 
-NAME = "agent_context_hub_b"
+NAME = "agent_pigeon"
+LEGACY_NAME = "agent_context_hub_b"
+SERVER_NAMES = (NAME, LEGACY_NAME)
 
 
 def sha(raw: bytes) -> str:
@@ -52,13 +54,40 @@ def json_doc(raw: bytes | None) -> dict[str, Any]:
     return value
 
 
-def own_entry(raw: bytes | None, endpoint: str, project: str, scope: str) -> object:
+def own_entry(
+    raw: bytes | None, endpoint: str, project: str, scope: str, *, server_name: str = NAME
+) -> object:
+    if server_name not in SERVER_NAMES:
+        raise RouteError("invalid_server_name")
     if endpoint == "codex":
-        return tomllib.loads((raw or b"").decode("utf-8-sig")).get("mcp_servers", {}).get(NAME)
+        return (
+            tomllib.loads((raw or b"").decode("utf-8-sig")).get("mcp_servers", {}).get(server_name)
+        )
     doc = json_doc(raw)
     if scope == "local":
         doc = doc.get("projects", {}).get(project, {})
-    return doc.get("mcpServers", {}).get(NAME)
+    return doc.get("mcpServers", {}).get(server_name)
+
+
+def client_block(entry: dict[str, object], server_name: str) -> bytes:
+    if server_name not in SERVER_NAMES:
+        raise RouteError("invalid_server_name")
+    if (
+        not {"command", "args"} <= set(entry) <= {"command", "args", "cwd"}
+        or not isinstance(entry["command"], str)
+        or not isinstance(entry["args"], list)
+        or not all(isinstance(arg, str) for arg in entry["args"])
+        or "cwd" in entry
+        and (not isinstance(entry["cwd"], str) or not Path(entry["cwd"]).is_absolute())
+    ):
+        raise RouteError("owned_entry_conflict")
+    cwd_line = f"cwd = {json.dumps(entry['cwd'])}\n" if "cwd" in entry else ""
+    return (
+        f"# BEGIN {server_name}\n[mcp_servers.{server_name}]\n"
+        f"command = {json.dumps(entry['command'])}\nargs = {json.dumps(entry['args'])}\n"
+        f"{cwd_line}"
+        f"# END {server_name}\n"
+    ).encode()
 
 
 def transform_client(
@@ -69,16 +98,13 @@ def transform_client(
     scope: str = "user",
     *,
     remove: bool = False,
+    server_name: str = NAME,
 ) -> bytes:
-    existing = own_entry(raw, endpoint, project, scope)
+    existing = own_entry(raw, endpoint, project, scope, server_name=server_name)
     if existing is not None and existing != entry:
         raise RouteError("owned_entry_changed")
     if endpoint == "codex":
-        snippet = (
-            f"# BEGIN {NAME}\n[mcp_servers.{NAME}]\n"
-            f"command = {json.dumps(entry['command'])}\nargs = {json.dumps(entry['args'])}\n"
-            f"# END {NAME}\n"
-        ).encode()
+        snippet = client_block(entry, server_name)
         before = raw or b""
         if not remove and existing is not None:
             return before
@@ -96,7 +122,7 @@ def transform_client(
         right = tomllib.loads(after.decode("utf-8-sig"))
         for doc in (left, right):
             servers = dict(doc.get("mcp_servers", {}))
-            servers.pop(NAME, None)
+            servers.pop(server_name, None)
             if servers:
                 doc["mcp_servers"] = servers
             else:
@@ -110,9 +136,9 @@ def transform_client(
         target = doc.setdefault("projects", {}).setdefault(project, {})
     servers = target.setdefault("mcpServers", {})
     if remove:
-        servers.pop(NAME, None)
+        servers.pop(server_name, None)
     else:
-        servers[NAME] = entry
+        servers[server_name] = entry
     return (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode()
 
 

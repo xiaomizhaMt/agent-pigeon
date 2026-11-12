@@ -1,4 +1,4 @@
-"""Mode B value contracts. No transport, storage, discovery or client access."""
+"""Peer value contracts. No transport, storage, discovery or client access."""
 
 from dataclasses import dataclass, field
 from enum import StrEnum

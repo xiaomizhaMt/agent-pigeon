@@ -9,32 +9,6 @@ from agent_context_hub.infrastructure.runtime.client import Connection, call
 
 def dispatch(target: Connection, args: argparse.Namespace) -> object:
     try:
-        if args.command in ("list-sessions", "list_sessions"):
-            return call(
-                target,
-                "/v1/archive/sessions?" + urlencode({"roots": args.source}, doseq=True),
-                timeout=60,
-            )
-        if args.command == "archive":
-            return call(
-                target,
-                "/v1/archive/select",
-                post=True,
-                payload={"path": str(args.path.resolve())},
-                timeout=60,
-            )
-        if args.command == "archive-source":
-            return call(
-                target,
-                "/v1/archive/select-key",
-                post=True,
-                payload={"source_key": args.source_key},
-                timeout=60,
-            )
-        if args.command in ("archives", "sources"):
-            return call(target, "/v1/archive/selected")
-        if args.command in ("refresh", "scan"):
-            return call(target, "/v1/archive/refresh", post=True, timeout=60)
         if args.command == "search":
             return call(
                 target,
@@ -48,30 +22,6 @@ def dispatch(target: Connection, args: argparse.Namespace) -> object:
                     "limit": args.limit,
                     "cursor": json.loads(args.cursor) if args.cursor else None,
                 },
-            )
-        if args.command == "pack":
-            return call(
-                target,
-                "/v1/pack",
-                post=True,
-                timeout=60,
-                payload={
-                    "snapshot_id": str(UUID(args.snapshot)),
-                    "branch": args.branch,
-                    "notes": json.loads(args.notes.read_text(encoding="utf-8"))
-                    if args.notes
-                    else [],
-                    "start": args.start,
-                    "limit": args.limit,
-                },
-            )
-        if args.command == "verify-pack":
-            return call(
-                target,
-                "/v1/pack/verify",
-                post=True,
-                timeout=60,
-                payload=json.loads(args.path.read_text(encoding="utf-8")),
             )
         if args.command in ("gaps", "branches", "dependencies"):
             return call(
@@ -117,8 +67,8 @@ def dispatch(target: Connection, args: argparse.Namespace) -> object:
             pointer.scheme != "ach"
             or pointer.query
             or pointer.fragment
-            or len(parts) != 3
-            or parts[0] not in ("records", "dependencies")
+            or (len(parts) != 3)
+            or (parts[0] not in ("records", "dependencies"))
         ):
             raise ValueError("pointer")
         ordinal = int(parts[1])

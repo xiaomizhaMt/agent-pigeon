@@ -1,4 +1,4 @@
-"""Conservative one-time classification of B read sources; never deletes an archive."""
+"""Conservative one-time classification of on-demand read sources; never deletes an archive."""
 
 import json
 import sqlite3

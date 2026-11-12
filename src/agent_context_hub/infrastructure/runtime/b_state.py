@@ -26,6 +26,12 @@ def code_location() -> tuple[Path, list[str]]:
     return here.parents[2], prefix + ["-m", "agent_context_hub"]
 
 
+def source_command(*arguments: str) -> str:
+    """Copyable PowerShell command using this installation's actual interpreter and entry."""
+    _, prefix = code_location()
+    return "& " + " ".join("'" + part.replace("'", "''") + "'" for part in [*prefix, *arguments])
+
+
 def layout_for(store: Path | None) -> StoreLayout:
     root, _ = code_location()
     if store is None:
@@ -50,8 +56,22 @@ def client_path(endpoint: str) -> Path:
     return Path.home() / ".claude.json"
 
 
-def client_entry(prefix: list[str], layout: StoreLayout, endpoint: str) -> dict[str, object]:
-    return {
+def codex_cwd_mode(part: str, mode: str | None) -> str | None:
+    if mode is not None and (part != "codex" or mode not in ("code-root", "none")):
+        raise RouteError("invalid_input")
+    return (mode or "code-root") if part == "codex" else None
+
+
+def client_entry(
+    prefix: list[str],
+    layout: StoreLayout,
+    endpoint: str,
+    *,
+    code_root: str | Path | None = None,
+    codex_cwd: str | None = None,
+) -> dict[str, object]:
+    mode = codex_cwd_mode(endpoint, codex_cwd)
+    result: dict[str, object] = {
         "command": prefix[0],
         "args": [
             *prefix[1:],
@@ -64,6 +84,12 @@ def client_entry(prefix: list[str], layout: StoreLayout, endpoint: str) -> dict[
             endpoint,
         ],
     }
+    if mode == "code-root":
+        root = Path(code_root) if code_root is not None else code_location()[0]
+        if not root.is_absolute() or not root.is_dir():
+            raise RouteError("configuration_path_unverified")
+        result["cwd"] = str(root)
+    return result
 
 
 def _save(layout: StoreLayout, state: dict[str, Any]) -> None:

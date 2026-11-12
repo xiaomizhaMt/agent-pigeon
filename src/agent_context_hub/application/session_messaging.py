@@ -1,4 +1,4 @@
-"""Bidirectional B orchestration, independent of any active Codex relay turn."""
+"""Bidirectional peer-message orchestration, independent of any active Codex relay turn."""
 
 import asyncio
 import time
@@ -21,6 +21,7 @@ from agent_context_hub.domain.message_routes import (
 )
 
 from .claude_wake import CONFIRM_SECONDS, EXIT_SECONDS, HOLD_SECONDS, WakeWaiters
+from .core_ports import Clock, Identifiers
 from .message_route_ports import (
     HumanMaintenance,
     RouteCodec,
@@ -29,7 +30,6 @@ from .message_route_ports import (
     RouteLedger,
     RouteTransport,
 )
-from .ports import Clock, Identifiers
 
 TERMINAL = frozenset({"reply_received", "cancelled", "abandoned", "not_sent"})
 OBSERVABLE = frozenset({"delivering", "delivered", "awaiting_reply", "unknown"})

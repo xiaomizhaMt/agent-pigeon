@@ -1,4 +1,4 @@
-"""Durable B dispatch values. Native credentials and pipe endpoints are never fields."""
+"""Historical dispatch values. Native credentials and pipe endpoints are never fields."""
 
 from dataclasses import dataclass
 

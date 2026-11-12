@@ -4,26 +4,14 @@ from dataclasses import asdict
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent_context_hub.application.archives import ArchiveService
-from agent_context_hub.application.controls import ControlService
 from agent_context_hub.domain.archive import BrowseCursor, RecordPointer
 from agent_context_hub.domain.errors import ErrorCode, HubError
 
-from .control_response import control_response
-from .presentation import locator_key, overview_summary, selected_summary, source_summary
-
-
-class SelectionInput(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    path: Annotated[str, Field(min_length=1, max_length=32767)]
-
-
-class SourceKeyInput(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    source_key: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+from .presentation import overview_summary, selected_summary
 
 
 class BrowseInput(BaseModel):
@@ -40,7 +28,6 @@ def encoded_bytes(raw: bytes) -> dict[str, object]:
         decoded: str | None = raw.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         decoded = None
-    # Base64 is authoritative for a byte page that may end inside a UTF-8 code point.
     return {
         "data_base64": base64.b64encode(raw).decode("ascii"),
         "utf8": decoded,
@@ -49,72 +36,13 @@ def encoded_bytes(raw: bytes) -> dict[str, object]:
 
 
 def archive_routes(
-    app: FastAPI,
-    archives: ArchiveService,
-    authorize: Callable[[Request], None],
-    controls: ControlService | None = None,
+    app: FastAPI, archives: ArchiveService, authorize: Callable[[Request], None]
 ) -> None:
-    @app.get("/v1/archive/sessions")
-    async def list_sessions(
-        request: Request, roots: Annotated[list[str] | None, Query()] = None
-    ) -> dict[str, object]:
-        authorize(request)
-        found = await archives.list_sessions(tuple(roots or ()))
-        return {
-            "sessions": [
-                {"source_key": archives.sources.source_key(s), **source_summary(s)}
-                for s in found.sessions
-            ],
-            "issues": [
-                {"locator_key": locator_key(i.locator), "code": i.code} for i in found.issues
-            ],
-        }
 
     @app.get("/v1/archive/selected")
     async def selected(request: Request) -> dict[str, object]:
         authorize(request)
-        return await control_response(
-            controls,
-            request,
-            "list_sessions",
-            {},
-            {"selected": [selected_summary(i) for i in await archives.selected()]},
-        )
-
-    @app.post("/v1/archive/select")
-    async def select(data: SelectionInput, request: Request) -> dict[str, object]:
-        authorize(request)
-        return await control_response(
-            controls,
-            request,
-            "archive",
-            {"path": data.path},
-            overview_summary(archives.overview(await archives.archive_selected(data.path))),
-        )
-
-    @app.post("/v1/archive/select-key")
-    async def select_key(data: SourceKeyInput, request: Request) -> dict[str, object]:
-        authorize(request)
-        snapshot = await archives.select_discovered(data.source_key)
-        return await control_response(
-            controls,
-            request,
-            "archive_source",
-            {"source_key": data.source_key},
-            overview_summary(archives.overview(snapshot)),
-        )
-
-    @app.post("/v1/archive/refresh")
-    async def refresh(request: Request) -> dict[str, object]:
-        authorize(request)
-        await archives.poll(force=True)
-        return await control_response(
-            controls,
-            request,
-            "scan",
-            {},
-            {"selected": [selected_summary(i) for i in await archives.selected()]},
-        )
+        return {"selected": [selected_summary(i) for i in await archives.selected()]}
 
     @app.get("/v1/archive/snapshots/{snapshot_id}")
     async def manifest(snapshot_id: UUID, request: Request) -> dict[str, object]:
@@ -192,7 +120,7 @@ def archive_routes(
                 for b in page.branches
             ],
         }
-        return await control_response(controls, request, "read_session", data.model_dump(), result)
+        return result
 
     @app.get("/v1/archive/snapshots/{snapshot_id}/records/{ordinal}")
     async def read(
@@ -214,19 +142,7 @@ def archive_routes(
             "total_bytes": page.total_bytes,
             **encoded_bytes(page.data),
         }
-        return await control_response(
-            controls,
-            request,
-            "read",
-            {
-                "snapshot_id": str(snapshot_id),
-                "ordinal": ordinal,
-                "sha256": sha256,
-                "offset": offset,
-                "limit": limit,
-            },
-            result,
-        )
+        return result
 
     @app.get("/v1/archive/snapshots/{snapshot_id}/dependencies/{index}")
     async def read_dependency(

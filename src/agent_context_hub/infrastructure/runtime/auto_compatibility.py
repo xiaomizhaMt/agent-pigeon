@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any, cast
 
 from agent_context_hub.adapters.qualification_ticket import signed_ticket
-
 from agent_context_hub.domain.errors import HubError
 from agent_context_hub.domain.message_routes import (
     NativeRoute,
@@ -22,6 +21,7 @@ from agent_context_hub.domain.message_routes import (
 )
 
 from .auto_native import NativeInspector, context_key, rules_from_binaries
+from .b_state import source_command
 from .compatibility import QualificationGuard
 from .files import atomic_write
 from .generation_integrity import verify_code, verify_config
@@ -158,7 +158,7 @@ class AutoQualificationGuard:
         value = generation.value()
         if value.get("enabled") is not True:
             raise RouteError("compatibility_disabled")
-        # Deliberately first: client updates can never approve modified B code/config.
+        # Deliberately first: client updates can never approve modified product code/config.
         await asyncio.to_thread(verify_code, value, full=full)
         await asyncio.to_thread(verify_config, value, self.layout.child("config.json"))
         if value.get("scheduler_required") is True and not self._origin_verified:
@@ -286,7 +286,7 @@ class AutoQualificationGuard:
         }
         stamp = hashlib.sha256(canonical_bytes(failures)).hexdigest() if failures else None
         if stamp != self._last_notice and failures and self.legacy.notifier:
-            self.legacy.notifier("B 部分客户端能力需要适配", str(view["summary"]))
+            self.legacy.notifier("Agent Pigeon 客户端能力需要适配", str(view["summary"]))
         self._last_notice = stamp
 
     async def _prune(self) -> None:
@@ -631,12 +631,12 @@ class AutoQualificationGuard:
             if "maintenance" in (value.get("identity"), value.get("receive"), value.get("wake"))
         ]
         summary = (
-            "B 代码或配置需核对：" + self._reason
+            "Agent Pigeon 代码或配置需核对：" + self._reason
             if self._reason
             else (
                 "部分客户端能力需要适配：" + "; ".join(failures)
                 if failures
-                else "客户端兼容性由 B 自动维护。"
+                else "客户端兼容性由 Agent Pigeon 自动维护。"
             )
         )
         return {
@@ -646,7 +646,9 @@ class AutoQualificationGuard:
             "event_id": self.active.identifier,
             "observed_at": self._checked_at,
             "summary": summary,
-            "recheck_command": "agent-context-hub b upgrade report --json",
+            "recheck_command": source_command(
+                "--store", str(self.layout.root), "upgrade", "report", "--json"
+            ),
             "generation": self.active.identifier,
             "endpoints": endpoints,
             "latest_event": self._events[-1] if self._events else None,

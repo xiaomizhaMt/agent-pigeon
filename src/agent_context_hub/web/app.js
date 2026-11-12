@@ -1,49 +1,29 @@
 "use strict";
 
 /*
- * Agent Context Hub panel.
+ * Agent Pigeon panel.
  * Plain DOM APIs only: titles, names, paths and history are always rendered as text.
  * Every decision sends the revision that was displayed; the service rejects stale ones.
  */
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const POLL_MS = 5000;
-const ROUTES = ["inbox", "pairs", "messaging", "sources", "archive", "service"];
-const CORE_VIEWS = new Set(["inbox", "pairs", "messaging", "service"]);
-const ACTIONABLE_BATCH = new Set(["waiting_user", "blocked", "delivery_unknown", "partial"]);
-// A cancelled batch belongs to a retired legacy pair: history only, never pending.
-const TERMINAL_BATCH = new Set(["confirmed", "superseded", "cancelled"]);
+const ROUTES = ["messaging", "archive", "sources", "service"];
+const CORE_VIEWS = new Set(["messaging", "service"]);
 
 const state = {
   loaded: false,
   status: null,
-  requests: [],
-  syncRequests: { pairs: [], capacity: [] },
-  pairs: [],
-  recoveries: new Map(),
-  orders: new Map(),
-  recommendations: new Map(),
-  differences: new Map(),
-  receipts: new Map(),
-  pairHistory: new Map(),
-  // Legacy bindings without a desktop identity: { items, total, missing } | { error } | null.
-  legacy: null,
-  successors: new Map(),
-  // check_id -> every pair ID that one blocked submission named (the reply carries at most 16).
-  legacyChecks: new Map(),
-  selected: null,
-  selectedError: null,
-  candidates: null,
-  discovery: null,
-  inventory: null,
-  diagnoses: null,
+  // Read-only source list from /v1/sources: { items, total, nextCursor } | null (not loaded yet).
+  sources: null,
+  sourcesError: null,
   archive: null,
-  // B messaging: { status, sessions, tasks, chains } | { error } | null (not loaded yet).
+  // Messaging: { status, sessions, tasks, chains } | { error } | null (not loaded yet).
   messaging: null,
 };
 
 const ui = {
-  route: "inbox",
+  route: "messaging",
   param: null,
   csrf: null,
   connection: "connecting",
@@ -51,8 +31,6 @@ const ui = {
   busy: 0,
   fingerprint: "",
   forms: new Map(),
-  // pair_id -> { subject }: the hook block whose order this page saved.
-  ordersDone: new Map(),
   deferredRender: false,
   messagingFingerprint: "",
   // Bumped by every messaging read and every decision; only the newest read may apply.
@@ -163,24 +141,11 @@ const CODE_TEXT = {
   invalid_input: "提交内容不符合要求，请刷新后重试。",
   input_too_large: "提交内容过大。",
   service_unavailable: "本机服务暂时无法完成这项操作。",
-  runtime_identity_required: "需要新的会话身份核验（有效期 5 分钟）。请先在对应的原会话中提交一次消息（会被拦下并保存原话），再回到这里选择。",
-  runtime_identity_unverified: "身份报告与已绑定日志中的记录对不上。请确认操作的是配对的会话；不要重发正文。",
-  runtime_identity_changed: "桌面任务对应的日志实例已变化，同步已暂停。旧绑定、批次和回执都保留。",
-  client_project_mismatch: "两端的项目归属或项目名称不一致，不能配对。",
-  project_directory_confirmation: "两端同名项目的目录不同，请先勾选“已核对”再确认。",
-  delivery_unknown: "仍有未完成的接收批次，请先处理该批次。",
-  pairing_required: "配对尚未生效。",
   target_busy: "目标正在处理其他操作，请稍后重试。",
   insufficient_evidence: "证据不足，无法完成核对。",
   storage_corrupt: "本地存储校验失败。请停止操作并检查备份。",
   storage_unavailable: "本地存储暂时不可用。",
-  index_unavailable: "清单或门控索引暂不可用，无法证明无关。稍后在原会话再提交即可重新核查。",
-  candidate_unverified: "可能相关的同名候选或本端歧义项尚不能核验；请查看本次清单诊断。",
-  codex_inventory_unavailable: "所需的 Codex 会话范围没有完整读出，暂不能排除同名候选。",
-  claude_inventory_unavailable: "所需的 Claude 会话范围没有完整读出，暂不能排除同名候选。",
-  inventory_timeout: "本次清单读取已超出时间预算，结果保持未知；请稍后重新核查。",
   title_unknown: "当前会话名称无法核验；读取失败不等于未命名。",
-  index_scope_changed: "门控索引对应的启用范围已变化，需要本次服务重新核验。",
   inventory_record_unavailable: "这条会话记录读不出。",
   inventory_identity_unknown: "有会话的身份读不出，或身份元数据互相矛盾。",
   inventory_record_missing: "配置的会话身份在清单里找不到记录。",
@@ -196,19 +161,10 @@ const CODE_TEXT = {
   path_unavailable: "路径不可用。",
   path_too_long: "路径过长。",
   configuration: "服务配置有误。",
-  already_confirmed: "此项已经确认。",
-  capacity_confirmation: "需要先在面板选择接收方式。",
   // Same wording as the service, kept here for statuses that arrive without a message.
   unsupported_format: "客户端记录格式尚未识别。原文已保留；请查看缺口并等待适配。",
   client_project_unknown: "项目归属证据不足或结构已变化。请重新读取项目归属，不接受手填。",
   client_project_ambiguous: "有多个同名且同项目的会话，无法唯一选择；请在客户端区分名称。",
-  client_project_changed: "项目归属与确认时不同。配对已停止继续，需要核对原会话。",
-  target_changed: "目标身份、所选目录、标题或分支发生变化，需先核对。原批次和回执保留。",
-  independent_work_on_both_sides: "两端都有独立新工作；已保留两条分支，等待明确的接续顺序。",
-  peer_delivery_pending: "对端仍有未决接收批次。请先处理对端的接收选择或回执，再继续本端。",
-  history_confirmation: "请明确选择重新接收，或沿用旧实例的已确认历史范围。沿用不表示新实例已读取。",
-  inheritance_unresolved: "重录记录的继承关系尚未核实。差异与原文已保留，不能按时间跳过或改绑。",
-  unverified_read_copy_retained: "有读取结果尚不能核验为本配对的副本，已保留；同步时可能带回这部分内容。",
   metadata_unavailable: "客户端元数据不可读或格式未支持，项目归属保持未知。",
   workspace_metadata_conflict: "工作区字段互相矛盾，暂不能确认所选文件夹。",
   folder_evidence_missing: "缺少所选文件夹的正面证据，不能根据工作目录猜测归属。",
@@ -217,10 +173,6 @@ const CODE_TEXT = {
   multiple_project_roots: "项目包含多个目录，尚不能唯一确定接续范围。",
   identity_metadata_ambiguous: "发现多个身份映射，暂不能确定唯一的桌面任务。",
   nonlocal_source: "此会话未被确认为受支持的本机会话。",
-  legacy_pair_unresolved: "有升级前留下、缺少桌面身份的旧配对，暂不能排除这次提交与它有关。请在“配对”页查看，确认不再需要后解除。",
-  legacy_pair_retired: "这条旧配对已解除：历史与回执保留，不再投递正文，也不再推进接收。",
-  legacy_copy_unresolved: "这两端以前由旧配对同步过，其中有读取副本无法核验能否沿用。处理之前不能确认，以免把这些内容静默带回或隐藏。",
-  draft_not_found: "草稿不存在，或已按保留期限清理。",
   schema_mismatch: "记录格式与已验证的不一致，结果保持未知。",
   message_too_large: "消息超过单次上限。请改为引用原文。",
   reply_cursor_invalid: "续读位置无效，或回复已经变化。请重新读取。",
@@ -230,76 +182,9 @@ const CODE_TEXT = {
   cursor_snapshot_changed: "列表在读取期间有变化，已重新读取。",
   invalid_cursor: "续读位置无效，已重新读取。",
   session_inventory_unavailable: "这次没能读全客户端的会话清单，结果暂时未知，不等于没有会话。稍后会自动重读。",
-  retired_api: "这是旧版传话接口，已经停用。",
+  retired_api: "这个接口已经停用。",
   message_observer_unavailable: "后台调度这次出错，会自动重试；已发出的任务不会因此重发。",
 };
-
-const REASONS = {
-  ready: ["已放行", "已配对，没有待接收内容。"],
-  read_required: ["已放行并附读取通知", "模型会按通知读取待接收批次；接收以原生读取证据核对。"],
-  unrelated: ["已放行", "与本工具无关的会话。"],
-  outside_scope: ["已放行", "不在启用范围内，且与现有配对无关。"],
-  pairing_pending: ["等待配对决定", "发现同项目（或两端都无项目）的同名会话，需要你决定是否配对。"],
-  waiting_user: ["等待选择接收方式", "有内容待发往接收会话，需要你选择接收方式。"],
-  blocked: ["接收批次已暂停", "批次暂停期间，两端的新提交都会被拦下；可改选“使用引用”。"],
-  delivery_unknown: ["接收结果未知", "需要你决定是否再次提供这个批次。"],
-  partial: ["只核验了部分接收", "需要你决定是否再次提供这个批次。"],
-  peer_delivery_pending: ["对端批次未完成", "另一端有未完成的接收批次，需要先在那一端完成读取和核验；暂停批次不会解除这项拦截。"],
-  runtime_identity_changed: ["日志实例已变化", "同步已暂停，需要在面板处理迁移。"],
-  independent_work_on_both_sides: ["两端都有新工作", "需要选择两端新增内容的先后顺序。"],
-  title_unknown: ["读不到会话名称", "读取失败不等于未命名，无法判断是否有同名候选，因此先拦下。"],
-  index_unavailable: ["清单结果不可用", "本次清单或门控索引不可用，暂不能证明无关；稍后在原会话再提交即可重新核查。"],
-  candidate_unverified: ["同名候选无法核验", "有可能与这个会话同名的会话读不出名称、项目或身份，暂不能排除。查看诊断可知是哪几个会话。"],
-  codex_inventory_unavailable: ["Codex 会话没有读全", "所需的 Codex 会话范围没有完整读出，暂不能排除同名候选。"],
-  claude_inventory_unavailable: ["Claude 会话没有读全", "所需的 Claude 会话范围没有完整读出，暂不能排除同名候选。"],
-  inventory_timeout: ["清单读取超时", "本次读取超出时间预算，结果保持未知；稍后在原会话再提交即可重新核查。"],
-  index_scope_changed: ["启用范围已变化", "离线索引对应的启用范围与当前配置不同，需要服务重新核验。"],
-  legacy_pair_unresolved: ["旧配对待处理", "有升级前留下、缺少桌面身份的旧配对，暂不能排除这个会话与它有关。解除旧配对后，回到原会话重新提交即可。"],
-};
-
-const DELIVERY_STATUS = {
-  waiting_user: ["等待选择", "warn"],
-  prepared: ["已准备", "info"],
-  offered: ["已发出读取通知", "info"],
-  receiving: ["读取中", "info"],
-  partial: ["部分接收", "warn"],
-  confirmed: ["已核验接收", "ok"],
-  delivery_unknown: ["结果未知", "danger"],
-  blocked: ["已暂停", "plain"],
-  superseded: ["已被替代", "plain"],
-  cancelled: ["已作废", "plain"],
-};
-
-const BATCH_LEAD = {
-  waiting_user: (t) => `有内容等待发往 ${t} 会话。无法可靠估计该会话的剩余容量，请选择接收方式。`,
-  blocked: (t) => `本批次已暂停，不会向 ${t} 会话提供正文。两端的新提交仍会被拦下，直到你改选“使用引用”。`,
-  delivery_unknown: (t) => `${t} 会话的接收结果未知（例如服务在读取途中重启）。不会自动重读或重发；选择“使用引用”会再次提供本批次，可能产生重复读取。`,
-  partial: (t) => `${t} 会话只核验了部分内容。选择“使用引用”会再次提供本批次；已核验的范围保留。`,
-  prepared: (t) => `已准备好。下次在 ${t} 会话提交消息时，模型会收到读取通知并按需逐块读取。`,
-  offered: (t) => `已向 ${t} 会话发出读取通知，等待原生读取证据。`,
-  receiving: (t) => `${t} 会话正在读取，等待原生读取证据核对。`,
-  cancelled: () => "旧配对已解除，本批次随之作废：不再提供正文，也不再推进接收。已核验的回执保留。",
-};
-
-/* Legacy bindings: the service decides who is blocked; these only explain it. */
-const LEGACY_ASSOCIATION = {
-  verified: ["桌面身份已确定", "ok", "已按客户端记录确定它的桌面任务，所以只拦它自己的会话。这只用来判断该拦哪些会话，不会恢复同步。"],
-  unresolved: ["桌面身份未确定", "warn", "还没有找到能确定它属于哪个桌面任务的客户端记录，因此暂不能排除任何未配对的 Claude 会话。"],
-  identity_enumeration_unverified: ["暂不能确定桌面身份", "warn", "Claude 会话没有读全，或有记录读不出。读全并核验唯一之前，不确定它的桌面任务。"],
-  legacy_association_conflict: ["桌面身份有冲突", "danger", "客户端记录互相矛盾，或核验期间记录刚好变化，暂不采用。稍后可以重新核验。"],
-};
-
-const LEGACY_IMPACT = {
-  all_unbound_claude: ["拦下所有未配对的 Claude 会话", "danger"],
-  members_only: ["只拦它自己的会话", "warn"],
-  none: ["不再拦截", "plain"],
-};
-
-const RANGE_WARNING = {
-  from_boundaries_skips_unsynced_old_work: "选「从现在开始」，不会补上旧配对最后一次同步之后、两边尚未同步的内容。",
-  full_history_may_repeat: "选「补齐」完整历史，可能把以前已经同步过的内容再送一遍。",
-};
-const RANGE_WARNINGS = Object.keys(RANGE_WARNING);
 
 const KIND_LABEL = {
   user: "用户", assistant: "助手", tool_call: "工具调用", tool_result: "工具结果", thinking: "思考",
@@ -344,33 +229,6 @@ function codeText(code) {
   return CODE_TEXT[code] || `状态代码：${code}`;
 }
 
-function reasonInfo(code) {
-  return REASONS[code] || [codeTitle(code), codeText(code)];
-}
-
-function codeTitle(code) {
-  const titles = {
-    runtime_identity_changed: "日志实例已变化，同步已暂停",
-    unverified_read_copy_retained: "有读取结果未能核验为副本",
-    independent_work_on_both_sides: "两端都有新工作",
-    delivery_unknown: "接收结果未知",
-    peer_delivery_pending: "对端批次未完成",
-    client_project_unknown: "项目归属未知",
-    client_project_ambiguous: "同名会话不唯一",
-    client_project_changed: "项目归属已变化",
-    client_project_mismatch: "项目归属不一致",
-    runtime_identity_required: "需要身份核验",
-    runtime_identity_unverified: "身份核验未通过",
-    target_changed: "目标已变化",
-    unsupported_format: "记录格式未识别",
-    stale_decision: "状态已变化",
-    legacy_pair_unresolved: "旧配对待处理",
-    legacy_pair_retired: "旧配对已解除",
-    legacy_copy_unresolved: "旧读取副本无法核验",
-  };
-  return titles[code] || "已拦下";
-}
-
 /* ---------- Formatting ---------- */
 
 const endpointName = (endpoint) => ENDPOINTS[endpoint] || endpoint || "未知端";
@@ -402,16 +260,6 @@ function ago(seconds) {
 function isoTime(value) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("zh-CN", { hour12: false });
-}
-
-function countdown(expires) {
-  const left = Math.round(expires - Date.now() / 1000);
-  if (left <= 0) return "已过期";
-  return `剩余 ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
-}
-
-function receivedBytes(ranges) {
-  return (ranges || []).reduce((sum, range) => sum + Math.max(0, range.end - range.start), 0);
 }
 
 /* ---------- Components ---------- */
@@ -466,14 +314,6 @@ function cardHead(kind, title, status, sub) {
     status);
 }
 
-function metaLine(items) {
-  return h("div", { class: "hint" }, items.filter(Boolean).map(([label, value], index) => [
-    index ? " · " : "",
-    `${label} `,
-    typeof value === "string" && value.length > 12 ? idTag(value) : String(value),
-  ]));
-}
-
 function pageHead(title, subtitle, ...actions) {
   return h("header", { class: "page-head" },
     h("div", null, h("h1", { text: title }), subtitle ? h("p", { class: "subtitle", text: subtitle }) : null),
@@ -514,34 +354,6 @@ function formFor(key, defaults) {
   return ui.forms.get(key);
 }
 
-function choiceGroup(legend, name, options, value, onChange, disabled = false) {
-  const set = h("fieldset", { class: "choices" }, h("legend", { text: legend }));
-  for (const [id, title, detail] of options) {
-    const input = h("input", { type: "radio", name, value: id, checked: value === id, disabled });
-    const label = h("label", { class: `choice${value === id ? " selected" : ""}${disabled ? " disabled" : ""}` },
-      input, h("span", { class: "choice-text" }, h("strong", { text: title }), detail ? h("small", { text: detail }) : null));
-    input.addEventListener("change", () => {
-      for (const item of set.querySelectorAll(".choice")) {
-        item.classList.toggle("selected", item.querySelector("input").checked);
-      }
-      onChange(id);
-    });
-    set.append(label);
-  }
-  return set;
-}
-
-function checkLine(text, checked, onChange) {
-  const input = h("input", { type: "checkbox", checked });
-  input.addEventListener("change", () => onChange(input.checked));
-  return h("label", { class: "check" }, input, h("span", { text }));
-}
-
-function fieldChips(label, names) {
-  if (!names || !names.length) return null;
-  return h("div", { class: "fields" }, h("span", { text: label }), names.map((name) => h("code", { class: "field-name", text: name })));
-}
-
 function toast(text, tone = "info", timeout = 6000) {
   const node = h("div", { class: `toast ${tone}`, role: tone === "error" ? "alert" : "status" },
     h("span", { text }),
@@ -576,72 +388,8 @@ function confirmInline(host, message, confirmLabel, onConfirm) {
 
 /* ---------- Data loading ---------- */
 
-/* Same rule as the service: an open pair whose Claude side has no desktop identity. */
-function lacksDesktop(pair) {
-  if (pair.state !== "proposed" && pair.state !== "active") return false;
-  const claude = [pair.members.left, pair.members.right].find((member) => member.identity.endpoint === "claude");
-  return !pair.claude_desktop_id && !(claude && claude.client_project && claude.client_project.desktop_id);
-}
-
-/*
- * Retired history can fill the first pages, so an open binding may sit further on. The first
- * page is always read; later ones only while a desktop-less pair still lacks its row (the
- * guard version is needed to retire it).
- */
-async function loadLegacy(pairs) {
-  const wanted = new Set(pairs.filter(lacksDesktop).map((pair) => pair.pair_id));
-  const items = [];
-  let total = 0;
-  try {
-    for (let start = 0, page = 0; start !== null && (page === 0 || wanted.size) && page < 50; page += 1) {
-      const data = await api(`/v1/legacy/pairs?start=${start}&limit=100`);
-      items.push(...data.items);
-      total = data.total;
-      for (const item of data.items) wanted.delete(item.pair_id);
-      start = data.next_start;
-    }
-  } catch (error) {
-    if (error.code === "authentication" || error.code === "network") throw error;
-    return error.code === "route_unavailable" ? null : { error };
-  }
-  return { items, total, missing: [...wanted] };
-}
-
 async function loadCore() {
-  const [status, requests] = await Promise.all([api("/v1/status"), api("/v1/requests")]);
-  let syncRequests = { pairs: [], capacity: [] };
-  let pairs = [];
-  let legacy = null;
-  const recoveries = new Map();
-  if (status.sync_controls_available) {
-    const [reviews, catalog] = await Promise.all([api("/v1/sync/requests"), api("/v1/sync/pairs")]);
-    legacy = await loadLegacy(catalog.pairs);
-    pairs = catalog.pairs;
-    // Decided batches leave the review list; keep the ones a hook result still waits on.
-    const listed = new Set(reviews.capacity.map((d) => d.delivery_id));
-    const waiting = [...new Set(Object.values(status.native_last_results || {})
-      .map((result) => result && result.delivery_id)
-      .filter((id) => id && !listed.has(id)))];
-    const extra = await Promise.all(waiting.map(async (id) => {
-      try {
-        return await api(`/v1/sync/deliveries/${enc(id)}`);
-      } catch (error) {
-        if (error.code === "authentication" || error.code === "network") throw error;
-        return null;
-      }
-    }));
-    syncRequests = { ...reviews, capacity: [...reviews.capacity, ...extra.filter(Boolean)] };
-    const paused = pairs.filter((p) => p.state === "active" && p.issue === "runtime_identity_changed");
-    await Promise.all(paused.map(async (pair) => {
-      try {
-        recoveries.set(pair.pair_id, (await api(`/v1/sync/pairs/${enc(pair.pair_id)}/recoveries`)).recoveries);
-      } catch (error) {
-        if (error.code === "authentication" || error.code === "network") throw error;
-        recoveries.set(pair.pair_id, null);
-      }
-    }));
-  }
-  return { status, requests, syncRequests, pairs, recoveries, legacy };
+  return { status: await api("/v1/status") };
 }
 
 async function refresh({ force = false } = {}) {
@@ -656,7 +404,7 @@ async function refresh({ force = false } = {}) {
   const recovered = ui.connection !== "online";
   ui.connection = "online";
   ui.lastError = null;
-  const fingerprint = JSON.stringify([data.status, data.requests, data.syncRequests, data.pairs, [...data.recoveries], data.legacy]);
+  const fingerprint = JSON.stringify(data.status);
   const changed = fingerprint !== ui.fingerprint;
   if (changed) {
     ui.fingerprint = fingerprint;
@@ -712,115 +460,6 @@ function reportError(error) {
   toast(explain(error), "error");
 }
 
-/* ---------- Inbox model ---------- */
-
-const pairById = (id) => state.pairs.find((pair) => pair.pair_id === id) || null;
-const nativeResults = () => Object.entries((state.status && state.status.native_last_results) || {});
-
-/* The newest blocked hook result asking for an order on this pair, if any. */
-function orderBlock(pairId) {
-  let found = null;
-  for (const [, result] of nativeResults()) {
-    if (!result || result.reason !== "independent_work_on_both_sides" || result.pair_id !== pairId) continue;
-    if (!found || (result.subject_revision ?? -1) > (found.subject_revision ?? -1)) found = result;
-  }
-  return found;
-}
-
-/*
- * A block is handled when this page saved an order for that same block, or when the pair's
- * saved order was chosen at the block's version or later: that decision already placed the
- * work the block was raised for. A block raised after the decision carries a newer version
- * and stays open. Without subject_revision nothing is inferred from the server state.
- */
-function orderHandledFor(block) {
-  if (!block || !block.pair_id) return false;
-  const subject = block.subject_revision ?? null;
-  const done = ui.ordersDone.get(block.pair_id);
-  if (done && done.subject === subject) return true;
-  const pair = pairById(block.pair_id);
-  return subject !== null && !!pair && !!pair.last_order && pair.last_order.displayed_revision >= subject;
-}
-
-const orderHandled = (pairId) => orderHandledFor(orderBlock(pairId));
-
-/* A preview read at the pair's current version that shows new work on both sides. */
-function freshOrderPreview(pairId) {
-  const pair = pairById(pairId);
-  const preview = state.orders.get(pairId);
-  return pair && preview && preview.revision === pair.revision
-    && preview.left_new.length && preview.right_new.length ? preview : null;
-}
-
-/* A current two-sided preview always needs a choice, whatever an older hook block said. */
-const orderPending = (pairId) => !!freshOrderPreview(pairId) || !orderHandled(pairId);
-
-function orderPairIds() {
-  const ids = new Set();
-  for (const [, result] of nativeResults()) {
-    if (result && result.reason === "independent_work_on_both_sides" && result.pair_id) ids.add(result.pair_id);
-  }
-  for (const [id, preview] of state.orders) {
-    if (preview.left_new.length && preview.right_new.length) ids.add(id);
-  }
-  return [...ids].filter((id) => {
-    const pair = pairById(id);
-    return pair && pair.state === "active" && !pair.issue;
-  });
-}
-
-const legacyItems = () => (state.legacy && !state.legacy.error ? state.legacy.items || [] : []);
-const legacyById = (id) => legacyItems().find((item) => item.pair_id === id) || null;
-
-/*
- * The service's row for a desktop-less pair, or a placeholder when that row could not be read.
- * A placeholder can't be retired (no guard version) but is never shown as a syncable pair.
- */
-function legacyFor(pair) {
-  const row = legacyById(pair.pair_id);
-  if (row) return row;
-  if (!lacksDesktop(pair)) return null;
-  return {
-    pair_id: pair.pair_id, revision: pair.revision, guard_revision: null, state: pair.state,
-    recorded_title: pair.title, association_status: null, desktop_id: null, impact: null,
-    pristine_proposal: null, can_retire: false, retirement: null, unloaded: true,
-    members: [pair.members.left, pair.members.right].map((m) => ({ endpoint: m.identity.endpoint, session_id: m.identity.session_id })),
-  };
-}
-
-/* Open legacy bindings and proposals, in the order of the pair list. */
-const openLegacy = () => state.pairs.map(legacyFor).filter((item) => item && item.state !== "retired");
-
-/*
- * Earlier retired bindings that shared a member with this proposal. A re-pair can then
- * skip unsynced old work or repeat synced history, so its range choice needs the warning.
- */
-function retiredRelatives(pair) {
-  const members = [pair.members.left.identity, pair.members.right.identity];
-  return state.pairs.filter((old) => old.state === "retired" && old.pair_id !== pair.pair_id
-    && [old.members.left.identity, old.members.right.identity].some((a) => members.some((b) => a.endpoint === b.endpoint && a.session_id === b.session_id)));
-}
-
-function inboxModel() {
-  const pairing = state.syncRequests.pairs || [];
-  const batches = (state.syncRequests.capacity || []).filter((d) => !TERMINAL_BATCH.has(d.status));
-  // A legacy binding cannot migrate or continue; its own card offers the only way out.
-  const current = state.pairs.filter((p) => p.state === "active" && !legacyFor(p));
-  const paused = current.filter((p) => p.issue === "runtime_identity_changed");
-  const issues = current.filter((p) => p.issue && p.issue !== "runtime_identity_changed");
-  const orders = orderPairIds();
-  const diagnostics = (state.requests || []).filter((r) => r.state === "pending");
-  // Proposals among them already arrive as pairing requests; only bindings need a card here.
-  const legacy = openLegacy().filter((item) => item.state === "active");
-  const count = pairing.length
-    + batches.filter((d) => ACTIONABLE_BATCH.has(d.status)).length
-    + paused.length + issues.length
-    + orders.filter(orderPending).length
-    + diagnostics.length
-    + legacy.length;
-  return { pairing, batches, paused, issues, orders, diagnostics, legacy, count };
-}
-
 /* ---------- Chrome ---------- */
 
 function renderChrome() {
@@ -828,9 +467,7 @@ function renderChrome() {
     if (link.dataset.route === ui.route) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
-  const count = state.loaded ? inboxModel().count : 0;
-  byId("count-inbox").textContent = count ? String(count) : "";
-  document.title = count ? `(${count}) Agent Context Hub` : "Agent Context Hub";
+  document.title = "Agent Pigeon";
   const labels = {
     connecting: "正在连接本机服务…",
     online: "本机服务已连接",
@@ -847,7 +484,7 @@ function renderChrome() {
 function connectionBanner() {
   const texts = {
     connecting: ["正在连接本机服务…", ""],
-    offline: ["无法连接本机服务", "服务可能已关闭。已启用的入口会拦下相关会话的提交；重新启动服务后，请从本机程序重新打开面板。服务离线时可以用暂停命令解除，见“服务”页。"],
+    offline: ["无法连接本机服务", "服务可能已关闭。重新启动服务后，请从本机程序重新打开面板（例如运行 open 命令）。"],
     expired: ["面板会话已失效", "服务可能已重启。请从本机程序重新打开面板（例如运行 open 命令）；已保存的选择不受影响。"],
     error: ["服务返回错误", ui.lastError ? explain(ui.lastError) : ""],
   };
@@ -859,1486 +496,120 @@ function connectionBanner() {
 }
 
 const VIEWS = {
-  inbox: viewInbox,
-  pairs: viewPairs,
-  sources: viewSources,
   messaging: viewMessaging,
   archive: viewArchive,
+  sources: viewSources,
   service: viewService,
 };
 
 function renderView() {
   ui.deferredRender = false;
-  byId("view").replaceChildren((VIEWS[ui.route] || viewInbox)());
-  updateCountdowns(false);
-}
-
-/* Ticks every second. A preview that just expired re-renders, so its old choices disappear. */
-function updateCountdowns(rerender = true) {
-  let expired = false;
-  for (const node of document.querySelectorAll("[data-expires]")) {
-    const expires = Number(node.dataset.expires);
-    const over = expires <= Date.now() / 1000;
-    node.textContent = countdown(expires);
-    node.classList.toggle("danger", over);
-    expired = expired || over;
-  }
-  if (rerender && expired && CORE_VIEWS.has(ui.route) && !ui.busy && !editing()) renderView();
-}
-
-/* ---------- Inbox ---------- */
-
-function viewInbox() {
-  const page = h("div", { class: "page" },
-    pageHead("待处理", "需要你决定的配对、接收方式、迁移和顺序。关闭页面不会替你做选择；未决事项在下次提交时仍会提示。", refreshButton()));
-  const banner = connectionBanner();
-  if (banner) page.append(banner);
-  if (!state.loaded) return page;
-  const model = inboxModel();
-  const summary = blockedSummary();
-  if (summary) page.append(summary);
-  const cards = [
-    ...model.legacy.map(legacyCard),
-    ...model.pairing.map(pairingCard),
-    ...model.batches.map((d) => batchCard(d)),
-    ...model.paused.map(recoveryCard),
-    ...model.issues.map(issueCard),
-    ...model.orders.map(orderCard),
-    ...model.diagnostics.map(diagnosticCard),
-  ].filter(Boolean);
-  if (cards.length) page.append(h("div", { class: "stack" }, cards));
-  else {
-    const hooks = state.status && state.status.capabilities && state.status.capabilities.native_hooks;
-    page.append(emptyState("没有需要处理的事项", hooks
-      ? "原会话的提交被拦下时，原因和需要你做的选择会出现在这里。"
-      : "当前服务没有配置原生入口。显式同步或诊断请求需要确认时，也会出现在这里。"));
-  }
-  return page;
-}
-
-function cardIdFor(result) {
-  if (!result) return null;
-  if (result.reason === "pairing_pending" && result.pair_id) return `pair-${result.pair_id}`;
-  if (result.reason === "runtime_identity_changed" && result.pair_id) return `recovery-${result.pair_id}`;
-  if (result.reason === "independent_work_on_both_sides" && result.pair_id) return `order-${result.pair_id}`;
-  if (result.reason === "legacy_pair_unresolved") {
-    const open = (result.legacy_pair_ids || []).find((id) => {
-      const pair = pairById(id);
-      const item = pair && legacyFor(pair);
-      return item && item.state === "active";
-    });
-    return open ? `legacy-${open}` : null;
-  }
-  if (result.delivery_id) return `delivery-${result.delivery_id}`;
-  if (result.pair_id) return `pair-${result.pair_id}`;
-  return null;
-}
-
-/*
- * Every pair one blocked submission named. The reply lists at most 16; a longer list is read
- * once from that check, page by page, and kept under its check_id. Unknown until fully read.
- */
-function legacyCheckIds(result) {
-  const listed = result.legacy_pair_ids || [];
-  if (listed.length >= result.legacy_total) return listed;
-  if (!result.legacy_check_id) return null;
-  let entry = state.legacyChecks.get(result.legacy_check_id);
-  if (!entry) {
-    entry = { status: "loading" };
-    state.legacyChecks.set(result.legacy_check_id, entry);
-    (async () => {
-      const ids = [];
-      for (let start = 0, page = 0; start !== null; page += 1) {
-        if (page >= 50) throw new ApiError("input_too_large");
-        const data = await api(`/v1/legacy/checks/${enc(result.legacy_check_id)}?start=${start}&limit=100`);
-        ids.push(...data.items.map((item) => item.pair_id));
-        start = data.next_start;
-      }
-      return ids;
-    })()
-      .then((ids) => {
-        entry.status = "ready";
-        entry.ids = ids;
-      })
-      .catch((error) => {
-        entry.status = "error";
-        entry.error = error;
-      })
-      .finally(() => {
-        if (ui.route !== "inbox") return;
-        if (ui.busy || editing()) ui.deferredRender = true;
-        else renderView();
-      });
-  }
-  return entry.status === "ready" ? entry.ids : null;
-}
-
-/* A hook result stays until the next submission; say so when its cause is already handled. */
-function handledNote(result) {
-  const pair = result.pair_id ? pairById(result.pair_id) : null;
-  const delivery = result.delivery_id
-    ? (state.syncRequests.capacity || []).find((d) => d.delivery_id === result.delivery_id) : null;
-  if (result.reason === "pairing_pending" && pair && pair.state !== "proposed") return "已处理，回到原会话重新提交即可。";
-  if (result.reason === "runtime_identity_changed" && pair && !pair.issue) return "已处理，回到原会话重新提交即可。";
-  if (result.reason === "independent_work_on_both_sides" && orderHandledFor(result)) {
-    return "已选择顺序，回到原会话重新提交即可。";
-  }
-  if (result.reason === "legacy_pair_unresolved") {
-    // Only the complete list of that check, every pair of it retired, counts; anything unknown stays open.
-    // While a listed pair is still open the answer is already "no", so the rest is read only after that.
-    const retired = (id) => (pairById(id) || {}).state === "retired";
-    const listed = result.legacy_pair_ids || [];
-    if (!listed.length || !listed.every(retired)) return null;
-    const ids = legacyCheckIds(result);
-    const done = !!ids && ids.length === result.legacy_total && ids.every(retired);
-    return done ? "这次拦下所涉及的旧配对都已解除，回到原会话重新提交即可。" : null;
-  }
-  if (delivery && delivery.status === "cancelled") return "这个批次已随旧配对解除而作废，不需要处理。";
-  if (delivery && (delivery.status === "confirmed" || delivery.status === "superseded")) {
-    return "这个批次已经结束，回到原会话重新提交即可。";
-  }
-  if (["waiting_user", "blocked", "delivery_unknown", "partial"].includes(result.reason) && delivery && delivery.status === "prepared") {
-    return "已选择使用引用，在接收会话提交下一条消息时读取。";
-  }
-  return null;
-}
-
-function blockedSummary() {
-  const rows = nativeResults().filter(([, result]) => result && result.allowed === false);
-  if (!rows.length) return null;
-  return h("section", { class: "notice-panel", "aria-labelledby": "blocked-title" },
-    h("div", { class: "notice-head" }, icon("alert"), h("h2", { id: "blocked-title", text: "被拦下的提交" })),
-    h("p", { class: "hint", text: "各入口在本次服务运行期间的最近一次判定。被拦的原话已保存为草稿；处理完下面的事项后，回到原会话重新提交即可。" }),
-    h("ul", { class: "reason-list" }, rows.map(([scope, result]) => {
-      const [title, detail] = reasonInfo(result.reason);
-      const target = cardIdFor(result);
-      const handled = handledNote(result);
-      return h("li", null,
-        h("div", { class: "reason-line" }, h("strong", { text: title }), h("span", { class: "chip", text: `入口 ${scope}` }),
-          handled ? badge("已处理", "ok") : null),
-        h("span", { class: "muted", text: handled || detail }),
-        (target && !handled) || result.inventory_check_id || result.legacy_check_id
-          ? h("div", { class: "reason-actions" },
-            target && !handled ? button("定位", { size: "small", iconName: "target", onClick: () => locate(target) }) : null,
-            result.inventory_check_id
-              ? button("查看诊断", { size: "small", onClick: () => showDiagnosis(result.inventory_check_id) }) : null,
-            result.legacy_check_id
-              ? button(`查看旧配对（${number(result.legacy_total)}）`, { size: "small", onClick: () => showLegacyCheck(result.legacy_check_id) }) : null)
-          : null);
-    })));
-}
-
-function membershipText(project) {
-  if (!project || project.kind === "unknown") return "未知";
-  if (project.kind === "projectless") return "明确未归入项目";
-  return project.name || "未命名项目";
-}
-
-function displayDirectory(project) {
-  return project ? project.display_directory || project.directory : null;
-}
-
-/*
- * Names come first; native IDs and capture details sit in a fold. "本机已保存" is the Hub's
- * own snapshot of the log, never the peer's reception or a client-side archive.
- */
-function memberPanel(pair, side, { ranges = false, hint = null } = {}) {
-  const member = pair.members[side];
-  const project = member.client_project;
-  const directory = project && project.kind === "project" ? displayDirectory(project) : null;
-  const saved = `${number(member.baseline_parts)} 个普通片段`
-    + (hint && hint.last_record_at ? ` · 最后一条 ${isoTime(hint.last_record_at)}` : "");
-  return h("section", { class: "member", "aria-label": `${endpointName(member.identity.endpoint)} 会话` },
-    h("div", { class: "member-head" }, endpointChip(member.identity.endpoint), h("span", { class: "muted small", text: side === "left" ? "左侧" : "右侧" })),
-    h("dl", { class: "facts compact" },
-      fact("名称", `「${pair.title}」`),
-      fact("项目", membershipText(project)),
-      directory ? fact("目录", h("span", { class: "path", text: directory })) : null,
-      fact("本机已保存", saved),
-      ranges ? fact("已具备", `${number(member.confirmed_through)} / ${number(pair.logical_parts)} 个逻辑片段`) : null,
-      ranges && member.carried_history_parts
-        ? fact("迁移沿用", `${number(member.carried_history_parts)} 项；逻辑进度至 ${number(member.continuation_through)}（不是新回执）`)
-        : null),
-    project && project.kind === "project" && /^claude-folder\//.test(project.evidence || "")
-      ? h("p", { class: "hint", text: "Claude 的项目名取自所选文件夹名。" }) : null,
-    project && project.kind === "unknown" && project.issue ? h("p", { class: "hint", text: codeText(project.issue) }) : null,
-    h("details", { class: "member-more" }, h("summary", { text: "详情" }),
-      h("dl", { class: "facts compact" },
-        fact("会话 ID", idTag(member.identity.session_id)),
-        member.branch && member.branch !== "main" ? fact("分支", member.branch) : null,
-        fact("采集边界", bytes(member.baseline_end))),
-      h("p", { class: "hint", text: "“本机已保存”是本工具在本机保存的日志快照，用于浏览和同步；不表示对方已收到，也不会移动或改动原客户端里的对话。" }),
-      ranges ? h("p", { class: "hint", text: "“已具备”包含这一端原有的内容和经原生读取回执核验送达的内容，不是本次收到了几段；具体回执见各批次。" }) : null));
-}
-
-function membersGrid(pair, options = {}) {
-  const hints = options.hints || {};
-  return h("div", { class: "members" },
-    memberPanel(pair, "left", { ...options, hint: hints.left }),
-    memberPanel(pair, "right", { ...options, hint: hints.right }));
-}
-
-function scopeText(pair) {
-  const scope = pair.project_scope;
-  if (!scope) return null;
-  if (scope.kind === "projectless") return "两端都明确未归入项目";
-  if (scope.kind === "project") return `同一项目：${scope.name}`;
-  return null;
-}
-
-/*
- * First-pair suggestion, cached per pair+revision so polling never re-parses the archive.
- * It only fills the default choice; the decision still posts an explicit choice.
- */
-function recommendationFor(pair) {
-  const key = `${pair.pair_id}:${pair.revision}`;
-  let entry = state.recommendations.get(key);
-  if (!entry) {
-    entry = { status: "loading" };
-    state.recommendations.set(key, entry);
-    api(`/v1/sync/pairs/${enc(pair.pair_id)}/recommendation?revision=${pair.revision}`)
-      .then((data) => {
-        entry.status = "ready";
-        entry.data = data;
-      })
-      .catch((error) => {
-        entry.status = "error";
-        entry.error = error;
-      })
-      .finally(() => {
-        if (ui.route !== "inbox") return;
-        if (ui.busy || editing()) ui.deferredRender = true;
-        else renderView();
-      });
-  }
-  return entry;
-}
-
-const ADVICE_REASON = {
-  // User decision (2026-10-05): with history on both sides nothing is preselected.
-  both_histories_present: "两端都已有对话内容，系统不替你预选。可以参考两端最后一条记录的时间，自己选择补齐方向，或从现在开始。",
-  history_unresolved: "有一端的历史含有尚未解析的部分，暂不给出建议。",
-  project_unavailable: "项目归属未知或不匹配，暂不给出建议。",
-};
-
-function choiceTitle(choice, L, R) {
-  return { full_to_left: `补齐到 ${L}`, full_to_right: `补齐到 ${R}`, from_boundaries: "从现在开始" }[choice] || choice;
-}
-
-function adviceText(data, L, R) {
-  return {
-    left_history_empty: `${L} 会话还没有普通内容，建议把 ${R} 的历史补齐到 ${L}。`,
-    right_history_empty: `${R} 会话还没有普通内容，建议把 ${L} 的历史补齐到 ${R}。`,
-    both_histories_empty: "两端都还没有普通内容，建议从现在开始同步。",
-  }[data.reason] || "";
-}
-
-function adviceBox(advice, L, R) {
-  if (advice.status === "loading") return h("p", { class: "hint", text: "正在读取系统建议…" });
-  if (advice.status === "error") {
-    return callout("warn", "读不到系统建议", `${explain(advice.error)} 可以在下方自己选择同步范围。`);
-  }
-  const data = advice.data;
-  if (!data.suggested_choice) {
-    if (data.reason === "both_histories_present") {
-      return callout("info", "两端都有内容，请自己选择", ADVICE_REASON.both_histories_present);
-    }
-    return callout("info", "系统没有给出建议", `${ADVICE_REASON[data.reason] || codeText(data.reason)} 请在下方选择同步范围。`);
-  }
-  return h("div", { class: "advice" },
-    h("div", { class: "advice-head" }, h("span", { class: "kind", text: "系统建议" }),
-      h("strong", { text: choiceTitle(data.suggested_choice, L, R) })),
-    h("p", { text: adviceText(data, L, R) }),
-    h("p", { class: "hint", text: "直接确认即按此建议，也可以在下方改选。两端最后一条记录的时间仅供参考，不参与建议，也不作同步边界。" }));
-}
-
-function pairingCard(pair) {
-  const key = `pair:${pair.pair_id}:${pair.revision}`;
-  const form = formFor(key, { choice: null, acknowledged: false, manualOpen: null });
-  const left = pair.members.left;
-  const right = pair.members.right;
-  const L = endpointName(left.identity.endpoint);
-  const R = endpointName(right.identity.endpoint);
-  const differ = pair.warnings.includes("project_directories_differ");
-  const available = pair.project_confirmation_available;
-  // Re-pairing after a retired binding: the user picks the range; no suggestion becomes the default,
-  // not even an empty-history one. The advice is still read for the last-record times it carries.
-  const repair = !!pair.successor_blocked || (pair.predecessor_pair_ids || []).length > 0 || retiredRelatives(pair).length > 0;
-  const advice = available ? recommendationFor(pair) : null;
-  const suggested = advice && advice.status === "ready" && !repair ? advice.data.suggested_choice : null;
-  const hints = advice && advice.status === "ready" ? { left: advice.data.left, right: advice.data.right } : {};
-  const card = h("article", { class: "card", id: `pair-${pair.pair_id}` },
-    cardHead("配对请求", pair.title, badge("待你决定", "warn"), scopeText(pair)),
-    h("p", { class: "lead", text: `${L} 和 ${R} 中有同名会话。确认后按所选范围同步；明确选择“不配对”后，不再为这一对会话提示。` }),
-    membersGrid(pair, { hints }));
-  const submit = button("确认配对", { tone: "primary", iconName: "check" });
-  const effective = () => form.choice || suggested;
-  const summary = h("p", { class: "hint" });
-  // Unverifiable copies from a retired binding: no range may be confirmed until resolved.
-  const blocked = !!pair.successor_blocked;
-  const update = () => {
-    const choice = effective();
-    submit.disabled = !available || !choice || (differ && !form.acknowledged) || blocked;
-    summary.textContent = available && choice && !blocked ? `确认后按「${choiceTitle(choice, L, R)}」建立配对。` : "";
-  };
-  const legacy = legacyById(pair.pair_id);
-  if (legacy && legacy.pristine_proposal === false) {
-    card.append(callout("danger", "这条提案的记录有矛盾",
-      "它缺少桌面身份，记录里又有过决定或批次，所以按已绑定处理，正在拦下所有未配对的 Claude 会话。它无法确认；不再需要的话，请选择“不配对”。"));
-  }
-  if (repair) card.append(repairNotice(pair));
-  if (blocked) card.append(successorBlock(pair));
-  if (pair.issue) card.append(callout("danger", codeTitle(pair.issue), pair.issue_message || codeText(pair.issue)));
-  if (!available) {
-    card.append(callout("warn", "暂不能确认配对", "项目归属未知或两端不匹配。可以重新读取项目归属；不会用工作目录或手填值代替。",
-      h("div", { class: "actions" }, button("重新读取项目归属", {
-        size: "small", iconName: "refresh",
-        onClick: () => act(card, () => api(`/v1/sync/pairs/${enc(pair.pair_id)}/refresh-projects`, { method: "POST" }),
-          { success: "已重新读取项目归属。" }),
-      }))));
-  }
-  if (pair.warnings.includes("project_directories_unknown")) {
-    card.append(callout("warn", "有一端的项目目录未知", "两端项目名相同，但无法核对目录是否一致。"));
-  }
-  if (differ) {
-    card.append(callout("warn", "同名项目的目录不同", h("dl", { class: "facts compact" },
-      fact(L, h("span", { class: "path", text: displayDirectory(left.client_project) || "未知" })),
-      fact(R, h("span", { class: "path", text: displayDirectory(right.client_project) || "未知" }))),
-    checkLine("我已核对，这两个目录属于同一个项目", form.acknowledged, (value) => {
-      form.acknowledged = value;
-      update();
-    })));
-  }
-  if (advice && !repair) card.append(adviceBox(advice, L, R));
-  const tag = (choice) => (choice === suggested ? "（系统建议）" : "");
-  const choices = choiceGroup("选择同步范围", key, [
-    ["full_to_left", `补齐到 ${L}${tag("full_to_left")}`, `${L} 会话接收 ${R} 会话的完整历史（本机已保存 ${number(right.baseline_parts)} 个普通片段）。${L} 已有的内容保留。`],
-    ["full_to_right", `补齐到 ${R}${tag("full_to_right")}`, `${R} 会话接收 ${L} 会话的完整历史（本机已保存 ${number(left.baseline_parts)} 个普通片段）。${R} 已有的内容保留。`],
-    ["from_boundaries", `从现在开始${tag("from_boundaries")}`, "两端都只同步此后的新内容。已有历史各自保留，不会标记为对方已收到。"],
-  ], effective(), (value) => {
-    form.choice = value;
-    update();
-  }, !available);
-  // Open by itself when there is nothing to follow; a suggestion keeps manual choice one click away.
-  const settled = repair || (advice && advice.status !== "loading");
-  const open = form.manualOpen ?? (available && settled && !suggested);
-  const fold = h("details", { class: "fold", open },
-    h("summary", { text: "修改同步范围（首次配对可以自己选择）" }), h("div", { class: "fold-body" }, choices));
-  fold.addEventListener("toggle", () => {
-    form.manualOpen = fold.open;
-  });
-  card.append(fold);
-  submit.addEventListener("click", () => act(card, () => api(`/v1/sync/pairs/${enc(pair.pair_id)}/decision`, {
-    method: "POST",
-    body: { revision: pair.revision, choice: effective(), directory_difference_acknowledged: differ && form.acknowledged },
-  }), { success: "配对已确认。回到原会话重新提交即可继续；面板不会替你提交消息。" }));
-  const actions = h("div", { class: "actions" }, submit);
-  actions.append(button("不配对", {
-    onClick: () => confirmInline(actions, "选择“不配对”后，这一对会话不会建立同步，以后也不再为它们提示。", "确定不配对",
-      () => act(card, () => api(`/v1/sync/pairs/${enc(pair.pair_id)}/decision`, {
-        method: "POST", body: { revision: pair.revision, choice: "reject" },
-      }), { success: "已记录“不配对”。不会再为这一对会话提示。" })),
-  }));
-  update();
-  card.append(actions, summary,
-    h("p", { class: "hint", text: "关闭页面或暂不选择，请求仍然保留；下次在原会话提交时会再次提示。" }),
-    metaLine([["配对", pair.pair_id], ["版本", pair.revision]]));
-  return card;
-}
-
-/* Re-pairing after a retired binding: the range is the user's choice, both risks stated. */
-function repairNotice(pair) {
-  const carried = (pair.predecessor_pair_ids || []).length > 0;
-  return callout("warn", "这两端以前配对过",
-    h("div", null,
-      h("p", { text: "旧配对已解除。系统不会替你选择范围，也不会把旧配对的回执算作这次收到的内容。请按需要自己选择：" }),
-      h("ul", null, RANGE_WARNINGS.map((code) => h("li", { text: RANGE_WARNING[code] }))),
-      carried ? h("p", { class: "hint", text: "两端的来源与旧配对一致：旧配对中能核验的读取副本会继续排除，不会重复带回，但也不计作新的接收回执。" }) : null));
-}
-
-function successorIssues(pair) {
-  const key = `${pair.pair_id}:${pair.revision}`;
-  let entry = state.successors.get(key);
-  if (!entry) {
-    entry = { status: "loading" };
-    state.successors.set(key, entry);
-    api(`/v1/legacy/successors/${enc(pair.pair_id)}?start=0&limit=100`)
-      .then((data) => {
-        entry.status = "ready";
-        entry.data = data;
-      })
-      .catch((error) => {
-        entry.status = "error";
-        entry.error = error;
-      })
-      .finally(() => {
-        if (ui.route !== "inbox") return;
-        if (ui.busy || editing()) ui.deferredRender = true;
-        else renderView();
-      });
-  }
-  return entry;
-}
-
-function successorBlock(pair) {
-  const entry = successorIssues(pair);
-  const body = [h("p", { text: `${codeText("legacy_copy_unresolved")} 可以选择“不配对”，或先保留请求。` })];
-  if (entry.status === "loading") body.push(h("p", { class: "hint", text: "正在读取问题位置…" }));
-  else if (entry.status === "error") body.push(h("p", { class: "hint", text: explain(entry.error) }));
-  else {
-    const data = entry.data;
-    const head = h("tr", null, ["端", "快照", "记录位置", "原因"].map((title) => h("th", { text: title })));
-    const rows = data.items.map((item) => h("tr", null,
-      h("td", null, endpointChip(item.endpoint)),
-      h("td", null, idTag(item.snapshot)),
-      h("td", null, idTag(item.origin)),
-      h("td", { class: "wrap", text: codeTitle(item.code) })));
-    body.push(h("div", { class: "table-wrap" }, h("table", null, h("thead", null, head), h("tbody", null, rows))));
-    if (data.total > data.items.length) body.push(h("p", { class: "hint", text: `共 ${number(data.total)} 处，只列出前 ${data.items.length} 处。` }));
-    body.push(h("p", { class: "hint", text: "这里只列位置标识，不含正文或路径。" }));
-  }
-  return callout("danger", "暂不能确认：旧读取副本无法核验", h("div", null, body));
-}
-
-/* ---------- Legacy bindings ---------- */
-
-function legacyFacts(item) {
-  const [assoc, , assocDetail] = LEGACY_ASSOCIATION[item.association_status] || [codeTitle(item.association_status), "plain", codeText(item.association_status)];
-  return h("dl", { class: "facts compact" },
-    fact("名称", `「${item.recorded_title}」（建立时保存的名称）`),
-    item.members.map((member) => fact(`${endpointName(member.endpoint)} 会话`, idTag(member.session_id))),
-    item.state === "retired" || item.unloaded ? null : fact("桌面身份", h("span", null, assoc, h("span", { class: "hint", text: ` ${assocDetail}` }))),
-    item.desktop_id ? fact("Claude 桌面任务", idTag(item.desktop_id)) : null,
-    fact("最后同步", "未记录（旧版本没有可靠的同步时间）"),
-    item.retirement ? fact("解除时间", when(item.retirement.retired_at)) : null);
-}
-
-/* Posts both displayed versions; the service rejects a stale binding or guard. */
-function retireAction(item, host, scope, after = null) {
-  return button("解除旧配对", {
-    tone: "danger", size: host === scope ? "small" : "",
-    onClick: () => confirmInline(host,
-      "解除后：停止这条旧配对，并作废它未完成的批次；原有范围、批次原文和回执都保留，不会恢复同步，也不会生成新回执。以后这两端再出现配对请求时，需要你重新选择同步范围。",
-      "确定解除",
-      async () => {
-        const ok = await act(scope, () => api(`/v1/legacy/pairs/${enc(item.pair_id)}/retire`, {
-          method: "POST", body: { revision: item.revision, guard_revision: item.guard_revision },
-        }), { success: "旧配对已解除，历史与回执都保留。回到原会话重新提交即可。" });
-        if (after) after(ok);
-      }),
-  });
-}
-
-function reverifyButton(scope) {
-  return button("重新核验身份", {
-    size: "small", iconName: "refresh",
-    onClick: (event) => act(scope || event.currentTarget.parentElement, () => api("/v1/legacy/refresh", { method: "POST" }),
-      { success: "已按客户端记录重新核验。结果只用来判断拦截，不会恢复旧配对的同步。" }),
-  });
-}
-
-const UNLOADED_NOTE = "还没读到这条旧配对的详情（列表很长或刚有变化），刷新后再处理。在此之前它仍按旧配对对待，不会当作可同步的配对。";
-
-function legacyCard(item) {
-  const [impact, tone] = item.unloaded ? ["旧配对", "warn"] : LEGACY_IMPACT[item.impact] || [item.impact, "plain"];
-  const lead = item.unloaded ? UNLOADED_NOTE
-    : item.impact === "members_only"
-      ? "这条配对建立于旧版本，没有记录桌面身份。现在已按客户端记录确定它的桌面任务，所以只拦它自己的两个会话，以及同一桌面任务换出的新日志；其他会话不受影响。它本身已不能继续同步。"
-      : "这条配对建立于旧版本，没有记录桌面身份。本工具无法排除某个新会话正是它换出的新日志，所以正在拦下所有未配对的 Claude 会话。它本身也已不能继续同步。";
-  const card = h("article", { class: "card", id: `legacy-${item.pair_id}` },
-    cardHead("旧配对", item.recorded_title, badge(impact, tone), "升级前建立，缺少桌面身份"),
-    h("p", { class: "lead", text: lead }),
-    legacyFacts(item));
-  const actions = h("div", { class: "actions" });
-  if (item.can_retire) actions.append(retireAction(item, actions, card));
-  actions.append(reverifyButton(card));
-  card.append(actions,
-    h("p", { class: "hint", text: "不再需要这条旧配对，就解除它；解除后历史保留，可以重新配对。“重新核验身份”只按客户端记录确定它属于哪个桌面任务，用来缩小拦截范围，不会恢复同步。" }),
-    metaLine([["配对", item.pair_id], ["版本", item.revision], item.unloaded ? null : ["守卫版本", item.guard_revision]]));
-  return card;
-}
-
-function legacyRow(item, after = null) {
-  const [impact, tone] = item.state === "retired" ? ["已解除", "plain"]
-    : item.unloaded ? ["旧配对", "warn"] : LEGACY_IMPACT[item.impact] || [item.impact, "plain"];
-  const note = item.state === "retired"
-    ? `已于 ${when(item.retirement && item.retirement.retired_at)} 解除，历史与回执保留。`
-    : item.unloaded ? UNLOADED_NOTE
-    : item.state === "proposed"
-      ? item.pristine_proposal
-        ? "尚未确认的提案：只在它自己的会话提交时提示，不影响其他会话。请在“待处理”中处理。"
-        : "提案的记录有矛盾，按已绑定处理。它无法确认；不再需要的话，请在“待处理”中选择“不配对”。"
-      : (LEGACY_ASSOCIATION[item.association_status] || ["", "", codeText(item.association_status)])[2];
-  const row = h("li", { class: "row" },
-    h("div", { class: "row-main" },
-      h("div", { class: "row-title" }, badge(impact, tone), h("strong", { text: `「${item.recorded_title}」` }),
-        item.members.map((member) => endpointChip(member.endpoint))),
-      h("div", { class: "row-sub", text: note })));
-  if (item.can_retire) row.append(retireAction(item, row, row, after));
-  else if (item.state === "proposed") row.append(h("a", { class: "btn secondary small", href: "#/inbox" }, "到待处理"));
-  return row;
-}
-
-/* The pair list captured by one blocked submission; rows show the current state. */
-async function showLegacyCheck(checkId, start = 0) {
-  const dialog = byId("dialog");
-  const body = byId("dialog-body");
-  byId("dialog-title").textContent = "拦下这次提交的旧配对";
-  body.replaceChildren(h("p", { class: "muted", text: "正在读取…" }));
-  if (!dialog.open) dialog.showModal();
-  // After a retirement, re-read only if the user is still looking at this dialog.
-  const reload = () => {
-    if (dialog.open) showLegacyCheck(checkId, start);
-  };
-  let data;
-  try {
-    data = await api(`/v1/legacy/checks/${enc(checkId)}?start=${start}&limit=20`);
-  } catch (error) {
-    const fallback = openLegacy();
-    setChildren(body,
-      callout("warn", "读取未完成", error.code === "not_found"
-        ? "这次的阻断记录已不在保留范围内：服务只保留每个入口最近一次、最多 64 份记录，重启后清空。下面是当前所有未解除的旧配对。"
-        : explain(error)),
-      error.code === "not_found" && fallback.length
-        ? h("ul", { class: "rows" }, fallback.map((item) => legacyRow(item, reload))) : null);
-    return;
-  }
-  const pager = h("div", { class: "actions" },
-    start > 0 ? button("上一页", { size: "small", onClick: () => showLegacyCheck(checkId, Math.max(0, start - 20)) }) : null,
-    data.next_start !== null ? button("下一页", { size: "small", onClick: () => showLegacyCheck(checkId, data.next_start) }) : null);
-  setChildren(body,
-    h("p", { class: "hint", text: `入口 ${data.scope_id} · ${when(data.observed_at)} · 共 ${number(data.total)} 条。名单是那次判定时的，每一行的状态是现在的。` }),
-    h("ul", { class: "rows" }, data.items.map((item) => legacyRow(item, reload))),
-    pager.childNodes.length ? pager : null,
-    h("p", { class: "hint", text: "解除后，回到原会话重新提交即可；解除不会恢复同步，也不会生成回执。" }));
-}
-
-function batchCard(delivery) {
-  const pair = pairById(delivery.pair_id);
-  const target = endpointName(delivery.target.endpoint);
-  const peer = pair ? pair.members[delivery.side === "left" ? "right" : "left"] : null;
-  const other = peer ? endpointName(peer.identity.endpoint) : "另一端";
-  const [label, tone] = DELIVERY_STATUS[delivery.status] || [delivery.status, "plain"];
-  const card = h("article", { class: "card", id: `delivery-${delivery.delivery_id}` },
-    cardHead("接收批次", pair ? pair.title : `配对 ${shortId(delivery.pair_id)}`, badge(label, tone)),
-    h("p", { class: "lead", text: BATCH_LEAD[delivery.status] ? BATCH_LEAD[delivery.status](target) : `批次状态：${delivery.status}` }),
-    h("dl", { class: "facts" },
-      fact("接收会话", [endpointChip(delivery.target.endpoint), " ", idTag(delivery.target.session_id)]),
-      fact("正文", `${bytes(delivery.body.size)} · ${number(delivery.chunk_count)} 个分块`),
-      fact("已核验接收", `${bytes(receivedBytes(delivery.received))} / ${bytes(delivery.body.size)}`),
-      delivery.exclusion_count ? fact("未随批次发送", `${number(delivery.exclusion_count)} 项（例如本工具的控制记录、已核验的读取副本、配置或思考内容、确认范围以外的记录）`) : null,
-      fact("剩余容量", delivery.capacity === "unknown" ? "无法可靠估计" : delivery.capacity)));
-  (delivery.warnings || []).forEach((code, index) => {
-    const title = codeTitle(code);
-    card.append(callout("warn", title === "已拦下" ? "提示" : title,
-      (delivery.warning_messages && delivery.warning_messages[index]) || codeText(code)));
-  });
-  card.append(callout("info", `${other} 端暂时也会被拦下`,
-    `本批次完成接收并核验之前，${other} 会话的新提交会因“对端批次未完成”被拦下。暂停本批次不会解除这项拦截；如需暂时不同步，请用离线暂停命令停用入口（见“服务”页）。`));
-  if (ACTIONABLE_BATCH.has(delivery.status)) {
-    const decide = (choice, success) => act(card, () => api(`/v1/sync/deliveries/${enc(delivery.delivery_id)}/decision`, {
-      method: "POST", body: { revision: delivery.revision, choice },
-    }), { success });
-    card.append(h("div", { class: "actions" },
-      button("使用引用，按需读取", {
-        tone: "primary",
-        onClick: () => decide("references", "已选择使用引用。下次在接收会话提交消息时，模型会按通知逐块读取；接收以原生读取证据核对。"),
-      }),
-      delivery.status === "blocked" ? null : button("暂停本批次", {
-        iconName: "pause",
-        onClick: () => decide("pause", "本批次已暂停。两端的新提交仍会被拦下，直到你改选“使用引用”。"),
-      })),
-    h("p", { class: "hint", text: "引用方式保留全文入口，由接收会话按需读取；不表示全文已进入当前窗口。结果未知时，重复读取可能产生重复输出。" }));
-  }
-  card.append(receiptsFold(delivery), metaLine([["批次", delivery.delivery_id], ["版本", delivery.revision]]));
-  return card;
-}
-
-function receiptsFold(delivery) {
-  const key = `receipts:${delivery.delivery_id}`;
-  const form = formFor(key, { open: false });
-  const body = h("div", { class: "fold-body" });
-  const fold = h("details", { class: "fold", open: form.open },
-    h("summary", { text: "原生读取证据" }), body);
-  const fill = () => {
-    const cached = state.receipts.get(delivery.delivery_id);
-    if (!cached) {
-      body.replaceChildren(h("p", { class: "muted", text: "正在读取…" }));
-      return;
-    }
-    if (cached.error) {
-      body.replaceChildren(h("p", { class: "muted", text: explain(cached.error) }));
-      return;
-    }
-    if (!cached.receipts.length) {
-      body.replaceChildren(h("p", { class: "muted", text: "还没有原生读取证据。只有目标会话自身日志中精确的原生读取才计为接收。" }));
-      return;
-    }
-    setChildren(body, h("div", { class: "table-wrap" }, h("table", null,
-      h("thead", null, h("tr", null, ["分块", "字节范围", "原生调用", "类型"].map((title) => h("th", { text: title })))),
-      h("tbody", null, cached.receipts.map((receipt) => h("tr", null,
-        h("td", { text: `#${receipt.chunk_index}` }),
-        h("td", { text: `${number(receipt.span.start)}–${number(receipt.span.end)}` }),
-        h("td", null, idTag(receipt.call_id)),
-        h("td", { text: receipt.kind })))))),
-    cached.total > cached.receipts.length ? h("p", { class: "hint", text: `共 ${number(cached.total)} 条，显示前 ${cached.receipts.length} 条。` }) : null);
-  };
-  const load = async () => {
-    try {
-      state.receipts.set(delivery.delivery_id, await api(`/v1/sync/deliveries/${enc(delivery.delivery_id)}/receipts?start=0&limit=50`));
-    } catch (error) {
-      state.receipts.set(delivery.delivery_id, { error });
-    }
-    if (fold.isConnected) fill();
-  };
-  // Only user toggles reload; a fold re-rendered open loads once below.
-  fold.addEventListener("toggle", () => {
-    if (fold.open === form.open) return;
-    form.open = fold.open;
-    if (fold.open) {
-      fill();
-      load();
-    }
-  });
-  if (form.open) {
-    fill();
-    load();
-  }
-  return fold;
-}
-
-function recoveryCard(pair) {
-  const plans = state.recoveries.get(pair.pair_id);
-  const now = Date.now() / 1000;
-  const live = (plans || []).filter((plan) => plan.state === "proposed" && plan.expires_at > now);
-  const card = h("article", { class: "card", id: `recovery-${pair.pair_id}` },
-    cardHead("日志实例迁移", pair.title, badge("同步已暂停", "danger"), scopeText(pair)),
-    h("p", { class: "lead", text: "Claude 桌面任务对应的日志实例已变化（例如客户端重启后改写到新日志）。同步已暂停；旧绑定、批次和回执都保留。是否改用新日志由你决定。" }));
-  if (plans === null) {
-    card.append(callout("warn", "迁移不可用", "当前服务没有启用日志实例迁移。配对保持暂停。"));
-    return card;
-  }
-  if (live.length) {
-    for (const plan of live) card.append(recoveryPlan(pair, plan));
-  } else {
-    card.append(h("p", { text: "还没有有效的迁移预览。生成预览会冻结旧日志、新日志和另一端的快照，5 分钟内有效，之后由你选择采用或取消。" }),
-      h("p", { class: "hint", text: "生成预览需要新日志的身份核验。若提示需要身份核验，请先在新的 Claude 会话中提交一次消息（会被拦下并保存原话），再回来生成。" }),
-      h("div", { class: "actions" }, button("生成迁移预览", {
-        tone: "primary",
-        onClick: () => act(card, () => api(`/v1/sync/pairs/${enc(pair.pair_id)}/recovery`, { method: "POST" }),
-          { success: "迁移预览已生成，请核对后选择。" }),
-      })));
-  }
-  const past = (plans || []).filter((plan) => !live.includes(plan));
-  if (past.length) card.append(recoveryHistory(past));
-  card.append(metaLine([["配对", pair.pair_id], ["版本", pair.revision]]));
-  return card;
-}
-
-function recoveryPlan(pair, plan) {
-  const key = `recovery:${plan.recovery_id}:${plan.revision}`;
-  const form = formFor(key, { history: null, order: null, acknowledged: false });
-  const L = endpointName(pair.members.left.identity.endpoint);
-  const R = endpointName(pair.members.right.identity.endpoint);
-  const wrap = h("section", { class: "subcard" },
-    h("div", { class: "subcard-head" }, h("h4", { text: "迁移预览" }),
-      h("span", { class: "badge warn", dataset: { expires: String(plan.expires_at) }, text: countdown(plan.expires_at) })),
-    h("dl", { class: "facts" },
-      fact("迁移的一端", endpointName(plan.old_target.endpoint)),
-      fact("原日志", idTag(plan.old_target.session_id)),
-      fact("新日志", idTag(plan.new_target.session_id)),
-      fact("已对应的记录", `${number(plan.mapped_origins)} 条`),
-      fact("旧的未决批次", plan.pending_deliveries.length
-        ? `${plan.pending_deliveries.length} 个（采用后标为已替代，正文与范围保留）` : "无"),
-      fact("可沿用的已确认历史", plan.eligible_history.length
-        ? `${number(plan.eligible_history.length)} 项 · ${bytes(plan.eligible_history_bytes)}` : "无"),
-      fact("继承差异", plan.difference_count ? `${number(plan.difference_count)} 处` : "无")));
-  if (plan.blocked_reason === "inheritance_unresolved") {
-    wrap.append(callout("danger", "仅预览差异，不能采用",
-      "新日志中有记录与旧日志的原生记录 ID 相同、内容却不同（已观察到的 Claude 重启后重录就是这种形态）。对应规则尚未商定，不能按时间或相似度跳过。差异和原文都已保留；可以取消迁移，配对保持暂停。"));
-  } else if (plan.blocked_reason === "stale_decision") {
-    wrap.append(callout("warn", "预览格式已过期", "这是旧格式的迁移预览，不能采用。请取消后重新生成预览。"));
-  } else if (plan.blocked_reason) {
-    wrap.append(callout("warn", "暂不能采用", codeText(plan.blocked_reason)));
-  }
-  if (plan.difference_count) wrap.append(differencesFold(plan));
-  const actions = h("div", { class: "actions" });
-  if (plan.can_adopt) {
-    const adopt = button("采用新日志", { tone: "primary", iconName: "check" });
-    const update = () => {
-      adopt.disabled = (plan.eligible_history.length > 0 && !form.history)
-        || (plan.order_required && !form.order)
-        || (plan.pending_deliveries.length > 0 && !form.acknowledged);
-    };
-    if (plan.eligible_history.length) {
-      wrap.append(choiceGroup("旧实例已确认的历史怎么处理", `${key}:history`, [
-        ["replay", "让新日志重新接收", "这些内容会重新发往新日志，需要新实例重新读取并核验。"],
-        ["carry_confirmed", "沿用旧实例的已确认范围", "不重新发送，也不生成新回执；只记为你选择沿用，不表示新实例已经读过。"],
-      ], form.history, (value) => {
-        form.history = value;
-        update();
-      }));
-    }
-    if (plan.order_required) {
-      wrap.append(choiceGroup("两端都有新增内容，选择先后顺序", `${key}:order`, [
-        ["left_first", `${L} 的新增在前`, ""],
-        ["right_first", `${R} 的新增在前`, ""],
-      ], form.order, (value) => {
-        form.order = value;
-        update();
-      }));
-    }
-    if (plan.pending_deliveries.length) {
-      wrap.append(checkLine("我了解：旧的未决批次会标为已替代；若它曾被读取一部分，新日志可能重复读取。", form.acknowledged, (value) => {
-        form.acknowledged = value;
-        update();
-      }));
-    }
-    adopt.addEventListener("click", () => act(wrap, () => api(`/v1/sync/recoveries/${enc(plan.recovery_id)}/decision`, {
-      method: "POST",
-      body: {
-        revision: plan.revision,
-        choice: "adopt_log",
-        acknowledge_unresolved: plan.pending_deliveries.length > 0 && form.acknowledged,
-        order: plan.order_required ? form.order : null,
-        history_choice: plan.eligible_history.length ? form.history : null,
-      },
-    }), { success: "已改用新日志。旧日志尾部和回执保留；回到原会话重新提交即可继续。" }));
-    update();
-    actions.append(adopt);
-  }
-  actions.append(button("取消迁移", {
-    onClick: () => act(wrap, () => api(`/v1/sync/recoveries/${enc(plan.recovery_id)}/decision`, {
-      method: "POST", body: { revision: plan.revision, choice: "cancel" },
-    }), { success: "已取消迁移，配对保持暂停。" }),
-  }));
-  wrap.append(actions,
-    h("p", { class: "hint", text: "关闭页面不作选择；预览过期后需要重新生成。" }),
-    metaLine([["迁移", plan.recovery_id], ["版本", plan.revision]]));
-  return wrap;
-}
-
-function differencesFold(plan) {
-  const key = `${plan.recovery_id}:${plan.revision}`;
-  const form = formFor(`diff:${key}`, { open: false });
-  if (!state.differences.has(key)) {
-    state.differences.set(key, { items: plan.difference_preview.slice(), next: plan.next_difference_start, loading: false });
-  }
-  const cache = state.differences.get(key);
-  const list = h("ol", { class: "diff-list" }, cache.items.map(differenceRow));
-  const body = h("div", { class: "fold-body" },
-    h("p", { class: "hint", text: "每一处都是旧、新日志中同一原生记录 ID 的不同内容。字段名来自原始记录；原文可按指针查看。" }),
-    list);
-  if (cache.next !== null && cache.next !== undefined) {
-    const more = button(`加载更多（已显示 ${cache.items.length} / ${number(plan.difference_count)}）`, { size: "small" });
-    more.addEventListener("click", async () => {
-      more.disabled = true;
-      try {
-        const page = await api(`/v1/sync/recoveries/${enc(plan.recovery_id)}/differences?start=${cache.next}&limit=50`);
-        if (page.revision !== plan.revision) throw new ApiError("stale_decision");
-        cache.items.push(...page.items);
-        cache.next = page.next_start;
-      } catch (error) {
-        reportError(error);
-      }
-      renderView();
-    });
-    body.append(h("div", { class: "load-more" }, more));
-  }
-  const fold = h("details", { class: "fold", open: form.open }, h("summary", { text: `继承差异（${number(plan.difference_count)} 处）` }), body);
-  fold.addEventListener("toggle", () => {
-    form.open = fold.open;
-  });
-  return fold;
-}
-
-function differenceRow(item) {
-  return h("li", { class: "diff" },
-    h("div", { class: "diff-head" },
-      h("span", { text: `旧记录 #${item.old.ordinal}` }), icon("arrow"), h("span", { text: `新记录 #${item.new.ordinal}` }),
-      item.ambiguous_identity ? badge("身份有歧义", "danger") : null,
-      h("span", { class: "diff-actions" },
-        button("旧原文", { size: "small", onClick: () => showRecord(item.old, "旧日志原文") }),
-        button("新原文", { size: "small", onClick: () => showRecord(item.new, "新日志原文") }))),
-    fieldChips("内容变动", item.changed_fields),
-    fieldChips("新增字段", item.added_fields),
-    fieldChips("删除字段", item.removed_fields));
-}
-
-function recoveryHistory(plans) {
-  const labels = { accepted: ["已采用", "ok"], cancelled: ["已取消", "plain"], proposed: ["已过期", "plain"] };
-  return h("details", { class: "fold" }, h("summary", { text: `迁移记录（${plans.length}）` }),
-    h("div", { class: "fold-body" }, h("ul", { class: "rows" }, plans.map((plan) => {
-      const [label, tone] = labels[plan.state] || [plan.state, "plain"];
-      return h("li", { class: "row" },
-        h("div", { class: "row-main" },
-          h("div", { class: "row-title" }, badge(label, tone), h("span", { text: `${endpointName(plan.old_target.endpoint)} 日志` })),
-          h("div", { class: "row-sub" }, "原 ", idTag(plan.old_target.session_id), " → 新 ", idTag(plan.new_target.session_id),
-            plan.history_choice ? ` · 历史：${plan.history_choice === "carry_confirmed" ? "沿用" : "重新接收"}` : "",
-            plan.difference_count ? ` · 差异 ${number(plan.difference_count)} 处` : "")),
-        plan.state === "proposed" ? h("span", { class: "hint", text: `已于 ${when(plan.expires_at)} 过期` }) : null);
-    }))));
-}
-
-function issueCard(pair) {
-  return h("article", { class: "card", id: `issue-${pair.pair_id}` },
-    cardHead("配对需要核对", pair.title, badge("已暂停", "danger"), scopeText(pair)),
-    callout("danger", codeTitle(pair.issue), pair.issue_message || codeText(pair.issue)),
-    h("p", { class: "hint", text: "面板不会自动改绑或放宽核对；请先在客户端核对两个会话，再回到原会话重新提交。" }),
-    metaLine([["配对", pair.pair_id], ["版本", pair.revision]]));
-}
-
-function orderCard(pairId) {
-  const pair = pairById(pairId);
-  if (!pair) return null;
-  const L = endpointName(pair.members.left.identity.endpoint);
-  const R = endpointName(pair.members.right.identity.endpoint);
-  const card = h("article", { class: "card", id: `order-${pairId}` });
-  const block = orderBlock(pairId);
-  if (!orderPending(pairId)) {
-    card.append(cardHead("接续顺序", pair.title, badge("已选择", "ok")),
-      h("p", { text: "顺序已保存。回到原会话重新提交即可继续；面板不会替你提交消息。" }));
-    return card;
-  }
-  card.append(cardHead("接续顺序", pair.title, badge("待你决定", "warn"), scopeText(pair)),
-    h("p", { class: "lead", text: "两端在上次同步后都有新工作，需要决定两边新增内容进入共享时间线的先后顺序。这只决定顺序：不生成回执，也不替你提交消息。" }));
-  let preview = state.orders.get(pairId);
-  // A preview frozen at an older pair version can no longer be decided; read it again.
-  if (preview && preview.revision !== pair.revision) {
-    state.orders.delete(pairId);
-    preview = undefined;
-  }
-  if (!preview) {
-    card.append(h("div", { class: "actions" }, button("读取两端新增", {
-      tone: "primary",
-      onClick: () => act(card, async () => {
-        state.orders.set(pairId, await api(`/v1/sync/pairs/${enc(pairId)}/order-preview`, { method: "POST" }));
-      }),
-    })), h("p", { class: "hint", text: "读取只冻结两端快照和新增记录指针，不改变接收区间。" }));
-    return card;
-  }
-  card.append(h("div", { class: "members" }, newWorkPanel(L, preview.left_new), newWorkPanel(R, preview.right_new)));
-  if (!preview.left_new.length || !preview.right_new.length) {
-    card.append(callout("info", "目前不需要选择顺序", "现在只有一端有新增内容（或两端都没有）。可以直接回到原会话继续。"));
-    return card;
-  }
-  const key = `order:${pairId}:${preview.revision}:${preview.left_snapshot}:${preview.right_snapshot}`;
-  const form = formFor(key, { choice: null });
-  const submit = button("确认顺序", { tone: "primary", iconName: "check", disabled: !form.choice });
-  card.append(choiceGroup("先接哪一端的新增", key, [
-    ["left_first", `${L} 的新增在前`, `${L} 的 ${preview.left_new.length} 条在前，随后是 ${R} 的 ${preview.right_new.length} 条。`],
-    ["right_first", `${R} 的新增在前`, `${R} 的 ${preview.right_new.length} 条在前，随后是 ${L} 的 ${preview.left_new.length} 条。`],
-  ], form.choice, (value) => {
-    form.choice = value;
-    submit.disabled = false;
-  }));
-  submit.addEventListener("click", () => act(card, async () => {
-    await api(`/v1/sync/pairs/${enc(pairId)}/order-decision`, {
-      method: "POST",
-      body: { revision: preview.revision, left_snapshot: preview.left_snapshot, right_snapshot: preview.right_snapshot, choice: form.choice },
-    });
-    state.orders.delete(pairId);
-    ui.ordersDone.set(pairId, { subject: block ? (block.subject_revision ?? null) : null });
-  }, { success: "顺序已保存。回到原会话重新提交即可继续。" }));
-  card.append(h("div", { class: "actions" }, submit, button("重新读取", {
-    onClick: () => {
-      state.orders.delete(pairId);
-      renderView();
-    },
-  })), metaLine([["配对", pairId], ["版本", preview.revision]]));
-  return card;
-}
-
-function newWorkPanel(name, items) {
-  const kinds = {};
-  for (const item of items) kinds[item.kind] = (kinds[item.kind] || 0) + 1;
-  return h("section", { class: "member" },
-    h("div", { class: "member-head" }, h("strong", { text: `${name} 新增` }), badge(`${items.length} 条`, items.length ? "info" : "plain")),
-    items.length
-      ? h("div", { class: "fields" }, Object.entries(kinds).map(([kind, count]) => h("span", { class: "chip", text: `${KIND_LABEL[kind] || kind} ${count}` })))
-      : h("p", { class: "hint", text: "没有新增内容。" }));
-}
-
-function diagnosticCard(request) {
-  const card = h("article", { class: "card", id: `request-${request.request_id}` },
-    cardHead("诊断确认", request.title, badge("待你决定", "warn")),
-    h("p", { class: "detail", text: request.detail }));
-  const decide = (choice) => act(card, () => api(`/v1/requests/${enc(request.request_id)}/decision`, {
-    method: "POST", body: { revision: request.revision, choice },
-  }), { success: "选择已保存。这不会自动提交原客户端中的消息。" });
-  card.append(h("div", { class: "actions" },
-    button("确认", { tone: "primary", iconName: "check", onClick: () => decide("confirm") }),
-    button("不采用", { onClick: () => decide("dismiss") })),
-  h("p", { class: "hint", text: "这是本机服务的合成检查请求，不会建立真实配对。" }),
-  metaLine([["请求", request.request_id], ["版本", request.revision]]));
-  return card;
-}
-
-/* ---------- Pairs ---------- */
-
-function pairLabels(pair) {
-  if (pair.state === "proposed") return ["待确认", "warn"];
-  if (pair.state === "rejected") return ["不配对", "plain"];
-  if (pair.state === "retired") return ["已解除", "plain"];
-  if (pair.state === "active" && legacyFor(pair)) return ["旧配对，不能同步", "danger"];
-  if (pair.issue) return ["已暂停", "danger"];
-  if (pair.state === "active") return ["已生效", "ok"];
-  return [pair.state, "plain"];
-}
-
-function modeText(pair) {
-  const L = endpointName(pair.members.left.identity.endpoint);
-  const R = endpointName(pair.members.right.identity.endpoint);
-  return {
-    full_to_left: `${L} 补齐 ${R} 的历史`,
-    full_to_right: `${R} 补齐 ${L} 的历史`,
-    from_boundaries: "从确认时开始同步",
-    reject: "已选择不配对",
-  }[pair.mode] || null;
-}
-
-function viewPairs() {
-  const page = h("div", { class: "page" },
-    pageHead("配对", "已提出、已生效和已排除的配对。确认进度按逻辑片段计算，只认原生读取回执；迁移沿用的历史不计为新回执。", refreshButton()));
-  const banner = connectionBanner();
-  if (banner) page.append(banner);
-  if (!state.loaded) return page;
-  if (!state.status.sync_controls_available) {
-    page.append(emptyState("当前服务没有启用同步", "配对与同步功能不可用。"));
-    return page;
-  }
-  const legacy = legacySection();
-  if (legacy) page.append(legacy);
-  const rank = { proposed: 0, active: 1, retired: 2, rejected: 3 };
-  const pairs = [...state.pairs].sort((a, b) => (rank[a.state] ?? 4) - (rank[b.state] ?? 4)
-    || Number(!!b.issue) - Number(!!a.issue) || String(a.title).localeCompare(String(b.title), "zh-CN"));
-  if (!pairs.length) {
-    page.append(emptyState("还没有配对", "两端出现同项目（或都无项目）的同名会话并提交消息时，会自动提出配对请求；也可以在“来源”页读取同名候选后提出。"));
-  } else {
-    page.append(h("div", { class: "stack" }, pairs.map(pairOverview)));
-  }
-  return page;
-}
-
-function pairOverview(pair) {
-  const [label, tone] = pairLabels(pair);
-  const card = h("article", { class: "card", id: `pairs-${pair.pair_id}` },
-    cardHead(modeText(pair) || "配对", pair.title, badge(label, tone), scopeText(pair)));
-  if (pair.state === "proposed") {
-    card.append(callout("warn", "等待你决定", "这一对还没有生效。", h("div", { class: "actions" },
-      h("a", { class: "btn secondary small", href: "#/inbox" }, "到待处理中选择"))));
-  }
-  if (pair.state === "retired") {
-    card.append(callout("info", "旧配对已解除",
-      `${pair.retirement ? `${when(pair.retirement.retired_at)} 解除。` : ""}原有范围、批次原文和回执都保留，不再投递正文，也不再推进接收；它的未完成批次已作废。`));
-  }
-  const legacy = pair.state === "active" ? legacyFor(pair) : null;
-  if (legacy) {
-    card.append(callout("danger", "缺少桌面身份的旧配对",
-      "它建立于旧版本，已不能继续同步，并会拦下相关的 Claude 会话。不再需要的话请解除；解除后历史保留，可以重新配对。",
-      h("div", { class: "actions" }, h("a", { class: "btn secondary small", href: "#/inbox" }, "到待处理中解除"))));
-  }
-  if (pair.issue && pair.state !== "retired") {
-    card.append(callout("danger", codeTitle(pair.issue), pair.issue_message || codeText(pair.issue),
-      pair.issue === "runtime_identity_changed"
-        ? h("div", { class: "actions" }, h("a", { class: "btn secondary small", href: "#/inbox" }, "到待处理中处理迁移")) : null));
-  }
-  card.append(membersGrid(pair, { ranges: pair.state === "active" }));
-  if (pair.state === "active") {
-    card.append(h("p", { class: "hint", text: `共享时间线共 ${number(pair.logical_parts)} 个逻辑片段。“已具备”包含该端原有的内容和经原生读取回执核验送达的内容，不是本次收到了几段；回执见各批次。当前窗口内容未知。` }));
-  }
-  const open = (state.syncRequests.capacity || []).filter((d) => d.pair_id === pair.pair_id && !TERMINAL_BATCH.has(d.status));
-  if (open.length) {
-    card.append(h("ul", { class: "rows" }, open.map((d) => {
-      const [statusLabel, statusTone] = DELIVERY_STATUS[d.status] || [d.status, "plain"];
-      return h("li", { class: "row" },
-        h("div", { class: "row-main" },
-          h("div", { class: "row-title" }, badge(statusLabel, statusTone), h("span", { text: `发往 ${endpointName(d.target.endpoint)} 的批次` })),
-          h("div", { class: "row-sub", text: `${bytes(d.body.size)} · ${number(d.chunk_count)} 个分块 · 已核验 ${bytes(receivedBytes(d.received))}` })),
-        h("a", { class: "btn secondary small", href: "#/inbox" }, ACTIONABLE_BATCH.has(d.status) ? "处理" : "查看"));
-    })));
-  }
-  if (pair.state === "active" && !pair.issue && !legacy) card.append(orderCheck(pair));
-  if (pair.state === "active" && !legacy) card.append(pairHistoryFold(pair));
-  card.append(metaLine([["配对", pair.pair_id], ["版本", pair.revision],
-    pair.claude_desktop_id ? ["Claude 桌面任务", pair.claude_desktop_id] : null]));
-  return card;
-}
-
-/* Open legacy items first; retired ones also appear in the pair list below with their history. */
-function legacySection() {
-  const data = state.legacy;
-  if (!data) return null;
-  const section = h("section", { class: "section" },
-    sectionHead("旧配对", "升级前留下、缺少桌面身份的配对和提案。它们已不能继续同步；不再需要时请解除，解除后历史保留，可以重新配对。", reverifyButton()));
-  const open = openLegacy();
-  if (data.error) {
-    section.append(callout("warn", "读不到旧配对的详情", `${explain(data.error)} 下面按配对列表列出缺少桌面身份的配对；读到详情之前不能解除。`));
-  }
-  if (!open.length) return data.error ? section : null;
-  section.append(h("ul", { class: "rows" }, open.map((item) => legacyRow(item))));
-  if ((data.missing || []).length) {
-    section.append(h("p", { class: "hint", text: `有 ${number(data.missing.length)} 条还没读到详情（列表很长或刚有变化），刷新后再处理；在此之前它们仍按旧配对对待。` }));
-  }
-  return section;
-}
-
-function orderCheck(pair) {
-  const preview = freshOrderPreview(pair.pair_id);
-  const host = h("div", { class: "actions" });
-  host.append(button("检查两端新增", {
-    size: "small",
-    onClick: () => act(host, async () => {
-      const result = await api(`/v1/sync/pairs/${enc(pair.pair_id)}/order-preview`, { method: "POST" });
-      if (result.left_new.length && result.right_new.length) {
-        state.orders.set(pair.pair_id, result);
-        toast("两端都有新增内容，请到待处理中选择顺序。", "info");
-      } else {
-        state.orders.delete(pair.pair_id);
-        toast(`两端没有同时出现新增（${endpointName(pair.members.left.identity.endpoint)} ${result.left_new.length} 条，${endpointName(pair.members.right.identity.endpoint)} ${result.right_new.length} 条），不需要选择顺序。`, "ok");
-      }
-    }),
-  }));
-  if (preview) host.append(h("a", { class: "btn primary small", href: "#/inbox" }, "选择顺序"));
-  return host;
-}
-
-function pairHistoryFold(pair) {
-  const form = formFor(`history:${pair.pair_id}`, { open: false });
-  const body = h("div", { class: "fold-body" });
-  const fold = h("details", { class: "fold", open: form.open }, h("summary", { text: "迁移记录" }), body);
-  const fill = () => {
-    const cached = state.pairHistory.get(pair.pair_id);
-    if (!cached) body.replaceChildren(h("p", { class: "muted", text: "正在读取…" }));
-    else if (cached.error) body.replaceChildren(h("p", { class: "muted", text: explain(cached.error) }));
-    else if (!cached.length) body.replaceChildren(h("p", { class: "muted", text: "没有迁移记录。" }));
-    else body.replaceChildren(recoveryHistory(cached).querySelector(".rows"));
-  };
-  const load = async () => {
-    try {
-      state.pairHistory.set(pair.pair_id, (await api(`/v1/sync/pairs/${enc(pair.pair_id)}/recoveries`)).recoveries);
-    } catch (error) {
-      state.pairHistory.set(pair.pair_id, { error });
-    }
-    if (fold.isConnected) fill();
-  };
-  fold.addEventListener("toggle", () => {
-    if (fold.open === form.open) return;
-    form.open = fold.open;
-    if (fold.open) {
-      fill();
-      load();
-    }
-  });
-  if (form.open) {
-    fill();
-    if (!state.pairHistory.has(pair.pair_id)) load();
-  }
-  return fold;
+  byId("view").replaceChildren((VIEWS[ui.route] || viewMessaging)());
 }
 
 /* ---------- Sources ---------- */
 
-async function loadSelected(refreshSources = false) {
+const SOURCE_PAGE_LIMIT = 50;
+
+// snapshot_state from GET /v1/sources. "present" only means the ledger row exists.
+const SNAPSHOT_STATE = {
+  none: ["尚无快照", "plain"],
+  present: ["有快照", "ok"],
+  pruned: ["快照已清理", "plain"],
+  missing: ["快照记录缺失", "danger"],
+};
+
+/*
+ * GET /v1/sources pages in source_key order and never captures or scans. A list that changed
+ * between pages answers 409 cursor_snapshot_changed: read again from the first page instead of
+ * splicing stale pages. Until next_cursor is null the list is partial, and the page says so.
+ */
+async function loadSources({ more = false } = {}) {
+  const current = state.sources;
+  const cursor = more && current ? current.nextCursor : null;
+  if (more && !cursor) return;
   try {
-    const result = refreshSources
-      ? await api("/v1/archive/refresh", { method: "POST" })
-      : await api("/v1/archive/selected");
-    state.selected = result.selected;
-    state.selectedError = null;
+    const page = await api(`/v1/sources?limit=${SOURCE_PAGE_LIMIT}${cursor ? `&cursor=${enc(cursor)}` : ""}`);
+    state.sources = {
+      items: cursor ? [...current.items, ...page.sources] : page.sources,
+      total: page.total,
+      nextCursor: page.next_cursor || null,
+    };
+    state.sourcesError = null;
   } catch (error) {
     if (error.code === "authentication" || error.code === "network") noteFailure(error);
-    state.selected = state.selected || [];
-    state.selectedError = error;
+    if (cursor && error.code === "cursor_snapshot_changed") {
+      toast(codeText(error.code), "info");
+      state.sources = null;
+      return loadSources();
+    }
+    state.sourcesError = error;
   }
   if (ui.route === "sources" || ui.route === "archive") renderView();
 }
 
 function viewSources() {
   const page = h("div", { class: "page" },
-    pageHead("来源", "已选择归档的会话、同名候选与客户端清单。发现会话和核查清单只读本机元数据，不会自动归档或开启 hook。"));
+    pageHead("来源", "本机已保存原文的对话来源，只读。读取对方上下文时按需保存，不做后台归档采集。",
+      refreshButton(() => loadSources())));
   const banner = connectionBanner();
   if (banner) page.append(banner);
-  page.append(selectedSection(), candidatesSection(), discoverySection(), inventorySection());
+  page.append(h("section", { class: "section" },
+    sourceList(() => true, "还没有来源", "读取对方上下文时会按需保存原文，之后会列在这里。")));
   return page;
 }
 
-function selectedSection() {
-  const section = h("section", { class: "section" },
-    sectionHead("已选来源", "服务存续期间会持续采集这些来源。", button("补采", {
-      size: "small", iconName: "refresh",
-      onClick: async (event) => {
-        event.currentTarget.disabled = true;
-        await loadSelected(true);
-        if (state.selectedError) toast(explain(state.selectedError), "error");
-        else toast("已补采已选来源；不会触发同步。", "ok");
-      },
-    })));
-  if (state.selected === null) {
-    section.append(h("p", { class: "muted", text: "正在读取…" }));
-    return section;
+/* The sources read so far that pass `filter`, plus where the list stands. */
+function sourceList(filter, emptyTitle, emptyText) {
+  const data = state.sources;
+  const wrap = h("div", { class: "source-list" });
+  if (state.sourcesError) wrap.append(callout("warn", "读取未完成", explain(state.sourcesError)));
+  if (!data) {
+    if (!state.sourcesError) wrap.append(h("p", { class: "muted", text: "正在读取…" }));
+    return wrap;
   }
-  if (state.selectedError) section.append(callout("warn", "读取未完成", explain(state.selectedError)));
-  if (!state.selected.length) {
-    section.append(emptyState("还没有选择来源", "可以在下方“发现会话”中查找并归档；配对流程也会自动归档唯一的同名候选。"));
-    return section;
+  const items = data.items.filter(filter);
+  if (items.length) wrap.append(h("ul", { class: "rows" }, items.map(sourceRow)));
+  else if (!data.nextCursor) wrap.append(emptyState(emptyTitle, emptyText));
+  if (data.nextCursor) {
+    wrap.append(h("div", { class: "actions" },
+      h("span", { class: "hint", text: `已读取 ${number(data.items.length)} 个，共 ${number(data.total)} 个来源，还没有读完。` }),
+      button("继续读取", {
+        size: "small",
+        onClick: async (event) => {
+          event.currentTarget.disabled = true;
+          await loadSources({ more: true });
+        },
+      })));
+  } else {
+    wrap.append(h("p", { class: "hint", text: `共 ${number(data.total)} 个来源，已全部读取。` }));
   }
-  section.append(h("ul", { class: "rows" }, state.selected.map(selectedRow)));
-  return section;
+  return wrap;
 }
 
-function selectedRow(item) {
-  const source = item.source;
+function captureText(item) {
+  // capture_mode is a historical value; nothing is captured in the background any more.
+  return item.capture_mode === "continuous" ? "按需读取（原为持续采集，已停）" : "按需读取";
+}
+
+function sourceRow(item) {
+  const source = item.source || {};
+  const [stateLabel, stateTone] = SNAPSHOT_STATE[item.snapshot_state] || [`快照状态：${item.snapshot_state}`, "warn"];
+  const openable = item.snapshot_state === "present" && !!item.latest_snapshot;
   return h("li", { class: "row" },
     h("div", { class: "row-main" },
-      h("div", { class: "row-title" }, endpointChip(source.identity.endpoint), h("strong", { text: source.title || "（未命名）" }),
-        item.last_error ? badge("采集出错", "danger") : null),
-      h("div", { class: "row-sub" }, "会话 ", idTag(source.identity.session_id), ` · ${source.source_format} · 上次检查 ${ago(item.last_checked)}`),
+      h("div", { class: "row-title" }, endpointChip(source.endpoint), h("strong", { text: source.title || "（未命名）" }),
+        openable ? null : badge(stateLabel, stateTone),
+        item.last_error ? badge("读取出错", "danger") : null),
+      h("div", { class: "row-sub" }, "会话 ", idTag(source.session_id),
+        ` · ${source.source_format || "格式未知"} · ${captureText(item)}`),
+      source.project ? h("div", { class: "row-sub" }, "项目 ", h("span", { class: "path", text: source.project })) : null,
+      h("div", { class: "row-sub", text: `最近保存 ${when(item.last_captured_at)} · 最近核对 ${ago(item.last_checked)}` }),
       item.last_error ? h("div", { class: "row-sub warn-text", text: codeText(item.last_error) }) : null),
     h("div", { class: "row-side" },
-      item.latest
-        ? h("a", { class: "btn secondary small", href: `#/archive/${enc(item.latest)}` }, icon("archive"), "查看原文")
-        : h("span", { class: "hint", text: "尚无快照" })));
-}
-
-function candidatesSection() {
-  const data = state.candidates;
-  const section = h("section", { class: "section" },
-    sectionHead("同名候选", "按客户端项目归属匹配的同名会话。读取会重新解析本机客户端元数据。", button(data ? "重新读取" : "读取候选与归属", {
-      size: "small", iconName: "refresh",
-      onClick: async (event) => {
-        event.currentTarget.disabled = true;
-        try {
-          state.candidates = await api("/v1/sync/candidates");
-        } catch (error) {
-          state.candidates = { error };
-        }
-        renderView();
-      },
-    })));
-  if (!data) return section;
-  if (data.error) {
-    section.append(callout("warn", "读取未完成", explain(data.error)));
-    return section;
-  }
-  const sourceByKey = new Map(data.sources.map((source) => [source.source_key, source]));
-  if (data.warnings.length) {
-    section.append(callout("warn", "有同名但归属未知的来源", h("ul", null, data.warnings.map((warning) => {
-      const source = sourceByKey.get(warning.source_key);
-      return h("li", null, source ? [endpointChip(source.identity.endpoint), " ", source.title || "（未命名）"] : warning.source_key.slice(0, 12));
-    })), h("p", { text: "这些来源尚不能排除，也不能计入配对。请核对客户端元数据后重新读取。" })));
-  }
-  if (data.candidates.length) {
-    section.append(h("ul", { class: "rows" }, data.candidates.map(candidateRow)));
-  } else {
-    section.append(h("p", { class: "muted", text: "已选来源中没有可配对的同名候选。已配对或已选择不配对的组合不会再列出。" }));
-  }
-  if (data.sources.length) {
-    const rows = data.sources.map((source) => {
-      const project = source.client_project;
-      const notes = [...source.blockers, ...source.warnings].map((code) => h("div", { class: "hint", text: codeText(code) }));
-      return h("tr", null,
-        h("td", { class: "wrap" }, endpointChip(source.identity.endpoint), " ", source.title || "（未命名）"),
-        h("td", { class: "wrap" }, membershipText(project),
-          project.kind === "unknown" && source.project_issue_message ? h("div", { class: "hint", text: source.project_issue_message }) : null),
-        h("td", { class: "wrap" }, h("span", { class: "path", text: displayDirectory(project) || "—" })),
-        h("td", { text: number(source.ordinary_parts) }),
-        h("td", { class: "wrap" }, notes));
-    });
-    const head = h("tr", null, ["会话", "项目归属", "目录（原样大小写）", "普通片段", "提示"].map((title) => h("th", { text: title })));
-    const table = h("div", { class: "table-wrap" }, h("table", null, h("thead", null, head), h("tbody", null, rows)));
-    section.append(h("details", { class: "fold" },
-      h("summary", { text: `全部已选来源的归属（${data.sources.length}）` }),
-      h("div", { class: "fold-body" }, table)));
-  }
-  return section;
-}
-
-function candidateRow(candidate) {
-  const left = candidate.left;
-  const right = candidate.right;
-  const row = h("li", { class: "row" },
-    h("div", { class: "row-main" },
-      h("div", { class: "row-title" }, h("strong", { text: left.title || "（未命名）" }), h("span", { class: "chip", text: membershipText(left.client_project) })),
-      h("div", { class: "row-sub" }, endpointChip(left.identity.endpoint), " ", idTag(left.identity.session_id), "  ",
-        endpointChip(right.identity.endpoint), " ", idTag(right.identity.session_id))));
-  row.append(h("div", { class: "row-side" }, button("提出配对请求", {
-    size: "small",
-    onClick: () => act(row, async () => {
-      const pair = await api("/v1/sync/link", {
-        method: "POST",
-        body: { left_snapshot: left.snapshot, right_snapshot: right.snapshot, left_branch: left.branch, right_branch: right.branch },
-      });
-      if (pair.state === "proposed") {
-        toast("已提出配对请求，请在待处理中确认范围。", "ok");
-        location.hash = "#/inbox";
-      } else {
-        toast(pair.state === "rejected" ? "这一对会话此前已选择不配对。" : "这一对会话已经配对。", "info");
-      }
-    }),
-  })));
-  return row;
-}
-
-function discoverySection() {
-  const form = formFor("discovery", { roots: "" });
-  const data = state.discovery;
-  const textarea = h("textarea", { id: "discovery-roots", rows: 3, placeholder: "每行一个目录，例如 Codex 或 Claude 的本机会话记录目录" });
-  textarea.value = form.roots;
-  textarea.addEventListener("input", () => {
-    form.roots = textarea.value;
-  });
-  const section = h("section", { class: "section" },
-    sectionHead("发现会话", "只读列出目录中的会话；选择归档后，服务存续期间会持续采集该来源。"),
-    h("div", { class: "field" }, h("label", { for: "discovery-roots", text: "来源目录" }), textarea),
-    h("div", { class: "actions" }, button("查找会话", {
-      size: "small", iconName: "search",
-      onClick: async (event) => {
-        const roots = form.roots.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-        if (!roots.length) {
-          toast("请先填写至少一个目录。", "error");
-          return;
-        }
-        event.currentTarget.disabled = true;
-        try {
-          const query = roots.map((root) => `roots=${enc(root)}`).join("&");
-          state.discovery = await api(`/v1/archive/sessions?${query}`);
-        } catch (error) {
-          state.discovery = { error };
-        }
-        renderView();
-      },
-    })));
-  if (!data) return section;
-  if (data.error) {
-    section.append(callout("warn", "查找未完成", explain(data.error)));
-    return section;
-  }
-  if (data.issues.length) {
-    const counts = {};
-    for (const issue of data.issues) counts[issue.code] = (counts[issue.code] || 0) + 1;
-    section.append(callout("warn", `有 ${data.issues.length} 个文件未能识别`, h("ul", null,
-      Object.entries(counts).map(([code, count]) => h("li", { text: `${codeText(code)}（${count}）` })))));
-  }
-  if (!data.sessions.length) {
-    section.append(h("p", { class: "muted", text: "没有找到可识别的会话。" }));
-    return section;
-  }
-  section.append(h("p", { class: "hint", text: "查找结果 5 分钟内可用于归档；过期后请重新查找。" }),
-    h("ul", { class: "rows" }, data.sessions.map((session) => {
-      const row = h("li", { class: "row" },
-        h("div", { class: "row-main" },
-          h("div", { class: "row-title" }, endpointChip(session.identity.endpoint), h("strong", { text: session.title || "（未命名）" })),
-          h("div", { class: "row-sub" }, "会话 ", idTag(session.identity.session_id), ` · ${session.source_format}`)));
-      row.append(h("div", { class: "row-side" }, button("归档此来源", {
-        size: "small",
-        onClick: () => act(row, async () => {
-          await api("/v1/archive/select-key", { method: "POST", body: { source_key: session.source_key } });
-          await loadSelected();
-        }, { success: "已保存到本机。服务运行期间会持续采集这个来源；原客户端里的对话不受影响。" }),
-      })));
-      return row;
-    })));
-  return section;
-}
-
-const OUTCOME = {
-  unrelated: ["无关，已放行", "ok"],
-  unique: ["唯一同名候选", "info"],
-  ambiguous: ["同名候选有歧义", "warn"],
-  unverified: ["无法核验", "danger"],
-  unavailable: ["清单不可用", "danger"],
-};
-
-const PROBLEM_CODE = {
-  candidate_fields_unknown: "可能同名，但名称、项目或身份读不出",
-  duplicate_inventory_identity: "身份重复，无法判断是哪一条",
-  multiple_same_title_members: "同名同项目的会话不止一个",
-  current_identity_unknown: "当前会话的身份读不出",
-  current_project_unknown: "当前会话的项目读不出",
-  current_title_unknown: "当前会话的名称读不出",
-  current_missing_from_inventory: "清单里找不到当前会话",
-  current_inventory_conflict: "清单与当前会话的读取结果不一致",
-  codex_inventory_unavailable: "Codex 会话没有读全",
-  claude_inventory_unavailable: "Claude 会话没有读全",
-  inventory_timeout: "读取超时",
-};
-
-const FIELD_LABEL = { identity: "身份", title: "名称", project: "项目" };
-
-function titleLabel(title, titleState) {
-  if (titleState === "unnamed") return "（未命名）";
-  if (titleState === "unknown" || !title) return "（名称读不出）";
-  return `「${title}」`;
-}
-
-function projectLabel(kind, name) {
-  if (kind === "projectless") return "明确未归入项目";
-  if (kind === "project") return name || "未命名项目";
-  return "读不出";
-}
-
-function problemsTable(items) {
-  const head = h("tr", null, ["端", "名称", "项目", "标识", "读不出的字段", "原因"].map((title) => h("th", { text: title })));
-  const rows = items.map((item) => h("tr", null,
-    h("td", null, endpointChip(item.endpoint)),
-    h("td", { class: "wrap", text: titleLabel(item.title, item.title_state) }),
-    h("td", { class: "wrap", text: projectLabel(item.project_kind, item.project_name) }),
-    h("td", null, idTag((item.identity && item.identity.session_id) || item.actor_id)),
-    h("td", { text: (item.fields || []).map((field) => FIELD_LABEL[field] || field).join("、") || "—" }),
-    h("td", { class: "wrap", text: PROBLEM_CODE[item.code] || codeText(item.code) })));
-  return h("div", { class: "table-wrap" }, h("table", null, h("thead", null, head), h("tbody", null, rows)));
-}
-
-function diagnosisView(data) {
-  const [label, tone] = OUTCOME[data.outcome] || [data.outcome, "plain"];
-  const current = data.current;
-  const nodes = [
-    h("div", { class: "actions" }, badge(label, tone), h("span", { class: "hint", text: reasonInfo(data.reason)[1] })),
-    h("dl", { class: "facts" },
-      fact("当前会话", [endpointChip(current.endpoint), " ", titleLabel(current.title, current.title_state)]),
-      fact("项目", projectLabel(current.project_kind, current.project_name)),
-      fact("相关会话", data.relevant_complete ? "都能核验" : "有读不出的项"),
-      fact("整份清单", data.complete ? "完整" : "有读不出的项（不一定影响这个会话）"),
-      fact("读取时间", when(data.observed_at)),
-      data.pair_id ? fact("配对", idTag(data.pair_id)) : null),
-  ];
-  if (data.items && data.items.length) nodes.push(problemsTable(data.items));
-  if (data.problems_truncated) {
-    nodes.push(h("p", { class: "hint", text: `共 ${number(data.problem_count)} 项，只保留并列出前 ${number(data.retained_problem_count)} 项。` }));
-  }
-  nodes.push(h("p", { class: "hint", text: "诊断只在本次服务运行期间保留最近的有限记录，服务重启后清空；不含工作目录、来源路径、正文或原始错误。" }));
-  return nodes;
-}
-
-async function showDiagnosis(diagnosisId) {
-  const dialog = byId("dialog");
-  const body = byId("dialog-body");
-  byId("dialog-title").textContent = "清单诊断";
-  body.replaceChildren(h("p", { class: "muted", text: "正在读取…" }));
-  if (!dialog.open) dialog.showModal();
-  try {
-    body.replaceChildren(...diagnosisView(await api(`/v1/inventory/diagnostics/${enc(diagnosisId)}?start=0&limit=100`)));
-  } catch (error) {
-    body.replaceChildren(callout("warn", "读取未完成", error.code === "not_found"
-      ? "这份诊断已不在保留范围内：服务只保留最近的有限诊断，重启后清空。重新在原会话提交一次即可生成新的诊断。"
-      : explain(error)));
-  }
-}
-
-function coverageText(item) {
-  if (item.complete && !(item.issues || []).length) {
-    return item.identities && item.identities.length ? `已读取配置的 ${item.identities.length} 个身份（不代表整个客户端）` : "已读全";
-  }
-  return `没有读全：${(item.issues || []).map((code) => PROBLEM_CODE[code] || codeText(code)).join("；") || "原因未知"}`;
-}
-
-function diagnosesFold() {
-  const form = formFor("diagnoses", { open: false });
-  const body = h("div", { class: "fold-body" });
-  const fold = h("details", { class: "fold", open: form.open }, h("summary", { text: "最近的入口诊断" }), body);
-  const fill = () => {
-    const cached = state.diagnoses;
-    if (!cached) {
-      body.replaceChildren(h("p", { class: "muted", text: "正在读取…" }));
-      return;
-    }
-    if (cached.error) {
-      body.replaceChildren(h("p", { class: "muted", text: explain(cached.error) }));
-      return;
-    }
-    if (!cached.items.length) {
-      body.replaceChildren(h("p", { class: "muted", text: "本次服务运行期间还没有入口诊断。" }));
-      return;
-    }
-    const head = h("tr", null, ["时间", "入口", "当前会话", "判定", "问题项", ""].map((title) => h("th", { text: title })));
-    const rows = cached.items.map((item) => {
-      const [label, tone] = OUTCOME[item.outcome] || [item.outcome, "plain"];
-      return h("tr", null,
-        h("td", { text: when(item.observed_at) }),
-        h("td", { class: "wrap" }, h("code", { text: item.scope_id })),
-        h("td", { class: "wrap" }, endpointChip(item.current.endpoint), " ", titleLabel(item.current.title, item.current.title_state)),
-        h("td", null, badge(label, tone)),
-        h("td", { text: number(item.problem_count) }),
-        h("td", null, button("查看", { size: "small", onClick: () => showDiagnosis(item.diagnosis_id) })));
-    });
-    setChildren(body, h("div", { class: "table-wrap" }, h("table", null, h("thead", null, head), h("tbody", null, rows))),
-      cached.total > cached.items.length ? h("p", { class: "hint", text: `共 ${number(cached.total)} 份，显示最新的 ${cached.items.length} 份。` }) : null);
-  };
-  const load = async () => {
-    try {
-      state.diagnoses = await api("/v1/inventory/diagnostics?start=0&limit=20");
-    } catch (error) {
-      state.diagnoses = { error };
-    }
-    if (fold.isConnected) fill();
-  };
-  fold.addEventListener("toggle", () => {
-    if (fold.open === form.open) return;
-    form.open = fold.open;
-    if (fold.open) {
-      fill();
-      load();
-    }
-  });
-  if (form.open) {
-    fill();
-    load();
-  }
-  return fold;
-}
-
-function inventorySection() {
-  const data = state.inventory;
-  const section = h("section", { class: "section" },
-    sectionHead("客户端清单", "只读两端本机会话元数据。已证明无关的会话不影响提交；当前或相关会话无法核验、所需范围没有读全，或同名候选有歧义时，才会拦下，具体原因见那次的诊断。", button("核查清单", {
-      size: "small", iconName: "refresh",
-      onClick: async (event) => {
-        event.currentTarget.disabled = true;
-        try {
-          state.inventory = { ...(await api("/v1/inventory/refresh", { method: "POST" })), checked_at: Date.now() / 1000 };
-        } catch (error) {
-          state.inventory = { error };
-        }
-        renderView();
-      },
-    })));
-  if (data && data.error) section.append(callout("warn", "核查未完成", explain(data.error)));
-  if (data && !data.error) {
-    // Rows with an unverified native mapping arrive separately and carry no invented identity.
-    const all = [...(data.members || []), ...(data.unverified_members || [])];
-    const endpointOf = (member) => (member.identity ? member.identity.endpoint : member.endpoint_hint || "unknown");
-    const unreadable = (member) => !member.identity || member.identity_issue || member.fields_trusted === false
-      || member.title_state === "unknown" || member.project.kind === "unknown";
-    const perEndpoint = {};
-    for (const member of all) perEndpoint[endpointOf(member)] = (perEndpoint[endpointOf(member)] || 0) + 1;
-    section.append(data.complete
-      ? callout("ok", "清单完整", `本次读取的会话都能核验，约 ${Math.round(data.expires_in_seconds)} 秒内有效；服务心跳不会延长，重启后须重新读取。`)
-      : callout("warn", "清单不完整", "这不一定影响提交：只有与某个会话相关的会话无法核验、所需范围没有读全或存在歧义时，那个会话才会被拦下。被拦时可在“待处理”里查看那次的诊断。",
-        data.issues && data.issues.length ? h("ul", null, data.issues.map((code) => h("li", { text: PROBLEM_CODE[code] || codeText(code) }))) : null));
-    section.append(h("dl", { class: "facts" },
-      (data.coverage || []).map((item) => fact(`${endpointName(item.endpoint)} 读取范围`, coverageText(item))),
-      Object.entries(perEndpoint).map(([endpoint, count]) => fact(endpointName(endpoint), `${number(count)} 个会话`)),
-      fact("名称读不出", `${number(all.filter((m) => m.title_state === "unknown").length)} 个`),
-      fact("项目读不出", `${number(all.filter((m) => m.project.kind === "unknown").length)} 个`),
-      fact("读取时间", when(data.observed_at || data.checked_at))));
-    const problems = all.filter(unreadable);
-    if (problems.length) {
-      const rows = problems.map((member) => h("li", { class: "row" }, h("div", { class: "row-main" },
-        h("div", { class: "row-title" }, endpointChip(endpointOf(member)), h("strong", { text: titleLabel(member.title, member.title_state) })),
-        h("div", { class: "row-sub" }, "标识 ", idTag((member.identity && member.identity.session_id) || member.actor_id),
-          ` · 项目：${projectLabel(member.project.kind, member.project.name)}`,
-          member.identity_issue ? ` · ${codeText(member.identity_issue)}` : "",
-          member.project.issue ? ` · ${codeText(member.project.issue)}` : ""))));
-      section.append(h("details", { class: "fold" },
-        h("summary", { text: `读不出的会话（${problems.length}）` }),
-        h("div", { class: "fold-body" },
-          h("p", { class: "hint", text: "只有与某个会话可能同名的条目才会影响那个会话的提交；其余仅供核对。" }),
-          h("ul", { class: "rows" }, rows))));
-    }
-  }
-  section.append(diagnosesFold());
-  return section;
+      openable
+        ? h("a", { class: "btn secondary small", href: `#/archive/${enc(item.latest_snapshot)}` }, icon("archive"), "查看原文")
+        : h("span", { class: "hint", text: stateLabel })));
 }
 
 /* ---------- Archive ---------- */
@@ -2439,20 +710,11 @@ function viewArchive() {
 }
 
 function archiveIndex() {
-  const page = h("div", { class: "page" }, pageHead("原文", "选择一个本机已保存来源的最新快照，查看原始记录、检索原文或核对缺口。"));
+  const page = h("div", { class: "page" }, pageHead("原文", "选择一个来源的最新快照，查看原始记录、检索原文或核对缺口。"));
   const banner = connectionBanner();
   if (banner) page.append(banner);
-  if (state.selected === null) {
-    page.append(h("p", { class: "muted", text: "正在读取…" }));
-    return page;
-  }
-  if (state.selectedError) page.append(callout("warn", "读取未完成", explain(state.selectedError)));
-  const ready = state.selected.filter((item) => item.latest);
-  if (!ready.length) {
-    page.append(emptyState("还没有可查看的快照", "在“来源”页选择归档后，这里会列出它们的最新快照。"));
-    return page;
-  }
-  page.append(h("ul", { class: "rows" }, ready.map(selectedRow)));
+  page.append(sourceList((item) => item.snapshot_state === "present" && !!item.latest_snapshot,
+    "还没有可查看的快照", "读取对方上下文时会按需保存快照，之后会列在这里。"));
   return page;
 }
 
@@ -2685,7 +947,7 @@ function archiveVerify() {
     renderView();
   };
   const wrap = h("div", { class: "stack" },
-    h("p", { class: "hint", text: "校验只说明归档完整性，与对方是否收到、模型是否理解无关；不推进同步位置。" }),
+    h("p", { class: "hint", text: "校验只说明归档完整性，与对方是否收到、模型是否理解无关。" }),
     h("div", { class: "actions" },
       button("校验归档", { tone: "primary", onClick: () => run(false) }),
       button("同时核对源文件", { onClick: () => run(true) })));
@@ -2786,60 +1048,59 @@ async function showRecord(pointer, label) {
 
 /* ---------- Service ---------- */
 
+// Shared capabilities reported by /v1/status. Retired ones are always false and not listed.
+const CAPABILITY_ROWS = [
+  ["messaging_dispatch", "传话", "本机对话之间发任务、收回复。"],
+  ["message_context", "读对方上下文", "按需保存并读取对方对话的原文。"],
+  ["archive_read", "原文读取", "打开已保存的快照和 ach:// 原文指针。"],
+  ["archive_search", "原文检索", "在固定快照里按原文字串检索。"],
+  ["hidden_reply_wake", "隐藏回复通知", "服务和自有钩子配置可用；不保证每个对话都已加载或都能被唤醒。"],
+];
+
+const RUN_COMMAND = "& $ProjectPython -B -X utf8 scripts/run_hub.py";
+
 function viewService() {
   const status = state.status;
   const page = h("div", { class: "page" },
-    pageHead("服务", "本机服务、实际数据目录、功能开关和各入口的最近判定。", refreshButton()));
+    pageHead("服务", "本机服务、数据目录、功能和常用命令。", refreshButton()));
   const banner = connectionBanner();
   if (banner) page.append(banner);
   if (!status) return page;
   const store = status.store_directory;
-  page.append(h("section", { class: "section" }, sectionHead("本机服务"),
+  const generation = status.generation === null || status.generation === undefined ? "—" : String(status.generation);
+  page.append(h("section", { class: "section" }, sectionHead(status.product_name || "Agent Pigeon"),
     h("div", { class: "card" }, h("dl", { class: "facts" },
       fact("连接", ui.connection === "online" ? "已连接（只监听本机）" : "未连接"),
       fact("数据目录", store ? h("span", { class: "id" }, h("span", { class: "path", text: store }), copyButton(store, "复制数据目录")) : "未提供"),
+      fact("服务实例", idTag(status.instance_id)),
       fact("存储 ID", idTag(status.store_id)),
-      fact("状态版本", String(status.generation))))));
+      fact("状态版本", generation),
+      fact("兼容资格", status.compatibility_generation ? idTag(status.compatibility_generation) : "未提供"),
+      fact("后台归档采集", status.background_capture ? "开启" : "已停（读取时按需保存）")))));
   const capabilities = status.capabilities || {};
-  const capabilityRows = [
-    ["explicit_sync", "显式同步", "配对、批次、回执核对与恢复用例。"],
-    ["native_hooks", "原生入口", "服务配置了原生入口；不代表客户端已加载插件或完成验收。"],
-    ["native_identity", "原生身份采集", "用 hook 观察当前会话身份，有效期 5 分钟。"],
-    ["search_pack", "检索与上下文包", "固定快照的原文检索与目录。"],
-  ];
-  page.append(h("section", { class: "section" }, sectionHead("功能"),
-    h("ul", { class: "rows" }, capabilityRows.map(([key, title, detail]) => h("li", { class: "row" },
+  page.append(h("section", { class: "section" }, sectionHead("功能", "服务报告的功能是否可用。"),
+    h("ul", { class: "rows" }, CAPABILITY_ROWS.map(([key, title, detail]) => h("li", { class: "row" },
       h("div", { class: "row-main" }, h("div", { class: "row-title" }, h("strong", { text: title })), h("div", { class: "row-sub", text: detail })),
-      capabilities[key] ? badge("已启用", "ok") : badge("未启用", "plain"))))));
-  page.append(nativeSection(), offlineSection(store), diagnosticsHistory());
+      capabilities[key] === true ? badge("可用", "ok") : capabilities[key] === false ? badge("不可用", "plain") : badge("服务没有提供", "warn"))))));
+  page.append(upgradeSection(), commandSection());
   return page;
 }
 
-function nativeSection() {
-  const rows = nativeResults();
+/* The upgrade/installation facts come from /v2/messaging/status, read when this page opens. */
+function upgradeSection() {
   const section = h("section", { class: "section" },
-    sectionHead("入口最近判定", "只记录本次服务运行期间各入口的最后一次判定，不代表正文回执。"));
-  if (!rows.length) {
-    section.append(h("p", { class: "muted", text: "本次运行中还没有入口触发。" }));
+    sectionHead("升级与暂停", "客户端升级后的自动核对和暂停原因。安装情况和详细排查在「传话」页。",
+      h("a", { class: "btn secondary small", href: "#/messaging" }, "到传话页")));
+  const model = state.messaging;
+  if (!model) {
+    section.append(h("p", { class: "muted", text: "正在读取…" }));
     return section;
   }
-  section.append(h("div", { class: "table-wrap" }, h("table", null,
-    h("thead", null, h("tr", null, ["入口", "判定", "原因", "关联"].map((title) => h("th", { text: title })))),
-    h("tbody", null, rows.map(([scope, result]) => {
-      const [title, detail] = reasonInfo(result.reason);
-      return h("tr", null,
-        h("td", { class: "wrap" }, h("code", { text: scope })),
-        h("td", null, result.allowed ? badge("放行", "ok") : badge("拦截", "warn")),
-        h("td", { class: "wrap" }, h("strong", { text: title }), h("div", { class: "hint", text: detail })),
-        h("td", { class: "wrap" },
-          result.pair_id ? h("div", null, "配对 ", idTag(result.pair_id)) : null,
-          result.delivery_id ? h("div", null, "批次 ", idTag(result.delivery_id)) : null,
-          result.open_panel ? h("div", { class: "hint", text: "已请求打开面板" }) : null,
-          result.inventory_check_id
-            ? button("查看诊断", { size: "small", onClick: () => showDiagnosis(result.inventory_check_id) }) : null,
-          result.legacy_check_id
-            ? button(`查看旧配对（${number(result.legacy_total)}）`, { size: "small", onClick: () => showLegacyCheck(result.legacy_check_id) }) : null));
-    })))));
+  if (model.error) {
+    section.append(callout("warn", "读取未完成", explain(model.error)));
+    return section;
+  }
+  section.append(upgradeBlock(model.status.upgrade) || h("p", { class: "muted", text: "没有需要处理的升级或暂停。" }));
   return section;
 }
 
@@ -2847,43 +1108,26 @@ function commandLine(text) {
   return h("div", { class: "command-line" }, h("pre", { class: "command", text }), copyButton(text, "复制命令"));
 }
 
-function offlineSection(store) {
-  const quoted = store ? `"${store}"` : "<数据目录>";
-  const scopes = nativeResults().map(([scope]) => scope);
-  const scope = scopes.length === 1 ? scopes[0] : "<入口 ID>";
+function commandSection() {
   return h("section", { class: "section" },
-    sectionHead("离线解除与草稿", "服务不在线或需要暂时停用本工具时使用。只影响本工具，不表示已同步，也不改变接收水位。"),
+    sectionHead("常用命令", "在仓库目录下的 PowerShell 里运行。$ProjectPython 指本项目所选环境里 Python 的绝对路径（见 README），不要换成全局 Python。"),
     h("div", { class: "card" },
-      h("p", { text: "停用一条原生入口（服务离线时也有效）；处理完毕后恢复：" }),
-      commandLine(`agent-context-hub --store ${quoted} pause --scope ${scope}`),
-      commandLine(`agent-context-hub --store ${quoted} resume --scope ${scope}`),
-      h("p", { text: "取回被拦下的原话（不会自动重发）。草稿保留 30 天，到期后清理；列表会显示到期时间，取回不会删除草稿：" }),
-      commandLine(`agent-context-hub --store ${quoted} drafts`),
-      commandLine(`agent-context-hub --store ${quoted} draft <草稿 ID>`),
-      scopes.length > 1 ? h("p", { class: "hint", text: `本次运行中出现过的入口：${scopes.join("、")}` }) : null,
-      h("p", { class: "hint", text: "源码运行时把 agent-context-hub 换成 python -X utf8 scripts/run_hub.py。显式指定 --store 时，这些命令不解析客户端配置；恢复暂停不会修复配置，也不会提交原话。" })));
-}
-
-function diagnosticsHistory() {
-  const decided = (state.requests || []).filter((request) => request.state !== "pending");
-  const section = h("section", { class: "section" }, sectionHead("诊断请求记录", "doctor --request-confirmation 生成的合成请求。"));
-  if (!decided.length) {
-    section.append(h("p", { class: "muted", text: "尚无已记录的选择。" }));
-    return section;
-  }
-  section.append(h("ul", { class: "rows" }, decided.map((request) => h("li", { class: "row" },
-    h("div", { class: "row-main" }, h("div", { class: "row-title" }, h("strong", { text: request.title })),
-      h("div", { class: "row-sub", text: `${when(request.decided_at)} · 版本 ${request.revision}` })),
-    request.choice === "confirm" ? badge("已确认", "ok") : badge("不采用", "plain")))));
-  return section;
+      h("p", { text: "查看安装和服务状态：" }),
+      commandLine(`${RUN_COMMAND} status`),
+      h("p", { text: "核对安装和兼容资格：" }),
+      commandLine(`${RUN_COMMAND} check`),
+      h("p", { text: "只读检查正在运行的服务：" }),
+      commandLine(`${RUN_COMMAND} doctor`),
+      h("p", { text: "重新打开这个面板：" }),
+      commandLine(`${RUN_COMMAND} open`)));
 }
 
 /* ---------- Startup ---------- */
 
-/* ---------- Messaging (mode B) ---------- */
+/* ---------- Messaging ---------- */
 
 /*
- * Installing B for a project is the consent: its conversations message each other directly,
+ * Installing Agent Pigeon for a project is the consent: its conversations message each other directly,
  * with no join, binding or confirmation step here. The panel shows the directory, the queues
  * and whole-round replies, and offers only the service's three decisions: cancel an unsent
  * task, abandon an issued one, continue a paused chain. A verified route, a configured
@@ -2946,7 +1190,7 @@ const TASK_REASON = {
   origin_chain_ambiguous: "来源不能唯一归到一条任务链，不会发出",
   runtime_generation_changed: "对话已换代（例如清空过），任务停止",
   outside_installed_project: "旧版服务限制了项目范围，请核对服务版本",
-  messaging_not_enabled: "B 尚未启用",
+  messaging_not_enabled: "传话尚未启用",
   session_identity_unverified: "核对不了对话的身份，先不发",
   target_not_found: "找不到目标对话",
   receiver_writing: "对方正在接收另一条消息，稍后再发",
@@ -3000,7 +1244,7 @@ const NOTICE_STATE = {
 // Codes the service may add later still show, as their raw code.
 const UPGRADE_REASON = {
   version_changed: "有一端的程序升级了",
-  code_changed: "B 用到的代码改过了，要复查后重启",
+  code_changed: "程序代码改过了，要复查后重启",
   compatibility_unavailable: "读不到兼容记录",
   compatibility_disabled: "兼容记录还没启用",
   profile_changed: "资格文件变了",
@@ -3240,7 +1484,7 @@ function viewMessaging() {
   }
   const enabled = model.status.messaging_enabled ?? !!model.status.installed_projects.length;
   if (!enabled) {
-    page.append(emptyState("B 尚未启用", "通过 b 命令完成安装后，本机不同项目和无项目对话都可以互发。"));
+    page.append(emptyState("还没有安装", "按 README 用 enable 命令完成安装后，本机不同项目和无项目的对话都可以互发。"));
     return page;
   }
   const view = messagingView(model);
@@ -3295,14 +1539,14 @@ function upgradeBlock(upgrade) {
     return block;
   }
   if (upgrade.state !== "paused") {
-    return callout("info", "正式资格还没配置，B 不会发出任务",
+    return callout("info", "正式资格还没配置，不会发出任务",
       "按启用步骤核对两端版本、写入资格之后才会开始投递。读取原文和已有回复不受影响。");
   }
   const reason = UPGRADE_REASON[upgrade.reason] || codeText(upgrade.reason || "unknown");
   const rows = (list) => h("ul", { class: "lines" }, (list || []).map((item) => h("li", null,
     h("strong", { text: item.component }), " ", item.version || "（无版本号）", " · ",
     h("span", { class: "path", text: item.path }))));
-  const block = callout("danger", `B 已暂停发出新任务：${reason}`,
+  const block = callout("danger", `已暂停发出新任务：${reason}`,
     h("p", { text: `检测于 ${upgrade.observed_at ? ago(upgrade.observed_at) : "—"}。排队的任务、原回执和回复都还在，可以照常查看；已经发出的不会重发。把下面这段摘要复制给 Codex，由它适配；兼容的客户端版本变化会由服务自动核对并恢复，无需人工批准。` }),
     upgrade.summary ? h("pre", { class: "text-block", text: upgrade.summary }) : null,
     h("div", { class: "actions" },
@@ -3352,7 +1596,7 @@ function messagingIssues(view) {
   const installation = view.status.installation;
   if (installation && installation.state === "partial") {
     const missing = Object.entries(installation.parts || {}).filter(([, done]) => !done).map(([part]) => INSTALL_PART[part] || part);
-    issues.push({ label: "没装全", tone: "warn", title: "B 只装了一部分",
+    issues.push({ label: "没装全", tone: "warn", title: "只装了一部分",
       text: `还缺：${missing.join("、") || "（未列出）"}。装全之前，缺的那一端收不到也发不出任务。` });
   }
   const scan = view.status.human_message_scan;
@@ -3884,7 +2128,7 @@ function taskCounts(view, session) {
 
 function parseRoute() {
   const parts = location.hash.replace(/^#\/?/, "").split("/");
-  ui.route = ROUTES.includes(parts[0]) ? parts[0] : "inbox";
+  ui.route = ROUTES.includes(parts[0]) ? parts[0] : "messaging";
   let param = null;
   if (parts.length > 1 && parts[1]) {
     try {
@@ -3902,8 +2146,12 @@ async function onRoute() {
   byId("view").focus({ preventScroll: true });
   window.scrollTo(0, 0);
   if (ui.connection !== "online") return;
-  if ((ui.route === "sources" || ui.route === "archive") && state.selected === null) await loadSelected();
+  if ((ui.route === "sources" || ui.route === "archive") && state.sources === null) await loadSources();
   if (ui.route === "messaging") await loadMessaging();
+  if (ui.route === "service") {
+    await loadMessaging({ quiet: true });
+    if (ui.route === "service") renderView();
+  }
   if (ui.route === "archive" && ui.param) await openSnapshot(ui.param);
 }
 
@@ -3915,10 +2163,10 @@ async function start() {
     }, 0);
   });
   const token = new URLSearchParams(location.hash.slice(1)).get("session");
-  if (token) history.replaceState(null, "", "/#/inbox");
+  if (token) history.replaceState(null, "", "/#/messaging");
   parseRoute();
   window.addEventListener("hashchange", () => {
-    // A link inside the dialog (e.g. "到待处理") leaves the page it was opened over.
+    // A link inside the dialog leaves the page it was opened over.
     if (byId("dialog").open) byId("dialog").close();
     parseRoute();
     onRoute();
@@ -3938,13 +2186,12 @@ async function start() {
     return;
   }
   await refresh({ force: true });
-  if (ui.route === "sources" || ui.route === "archive" || ui.route === "messaging") await onRoute();
+  await onRoute();
   setInterval(() => {
     if (document.hidden || ui.busy || ui.connection === "expired") return;
     refresh();
     if (ui.route === "messaging") loadMessaging({ quiet: true });
   }, POLL_MS);
-  setInterval(updateCountdowns, 1000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && !ui.busy && ui.connection !== "expired") refresh();
   });

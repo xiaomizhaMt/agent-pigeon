@@ -1,6 +1,7 @@
+"""Shared archive and runtime interfaces, with no synchronization state."""
+
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
 from typing import Protocol
 
 from agent_context_hub.domain.archive import (
@@ -12,18 +13,8 @@ from agent_context_hub.domain.archive import (
     SnapshotEntry,
     SnapshotManifest,
 )
-from agent_context_hub.domain.gating import GateProject, GateSnapshot
-from agent_context_hub.domain.legacy import LegacyBinding
-from agent_context_hub.domain.models import (
-    ByteRange,
-    NativeIdentity,
-    ObjectRef,
-    Receipt,
-    RequestId,
-    ReviewRequest,
-    SourceSession,
-    UserDecision,
-)
+from agent_context_hub.domain.models import ByteRange, ObjectRef, SourceSession
+from agent_context_hub.domain.source_catalog import ArchiveSourceInfo
 
 
 class SourceReader(Protocol):
@@ -59,6 +50,8 @@ class ArchiveCatalogPort(Protocol):
 
     async def selected(self) -> tuple[SelectedSource, ...]: ...
 
+    async def sources(self) -> tuple[ArchiveSourceInfo, ...]: ...
+
     async def latest(self, source_key: str) -> SnapshotEntry | None: ...
 
     async def get_snapshot(self, snapshot_id: str) -> SnapshotEntry: ...
@@ -68,18 +61,6 @@ class ArchiveCatalogPort(Protocol):
     async def checked(self, source_key: str, at: float, error: str | None) -> None: ...
 
     async def indexed(self, snapshot_id: str) -> Projection | None: ...
-
-@dataclass(frozen=True)
-class TargetCapabilities:
-    identity: NativeIdentity
-    notices_supported: bool
-    body_evidence_supported: bool
-
-
-class TargetPort(Protocol):
-    async def probe(self, identity: NativeIdentity) -> TargetCapabilities: ...
-
-    async def receipts(self, identity: NativeIdentity) -> tuple[Receipt, ...]: ...
 
 
 class ArchivePort(Protocol):
@@ -104,33 +85,6 @@ class ArchiveCodecPort(Protocol):
     def encode_projection(self, value: Projection) -> bytes: ...
 
     def decode_projection(self, raw: bytes) -> Projection: ...
-
-
-@dataclass(frozen=True)
-class StateView:
-    store_id: str
-    generation: int
-    requests: tuple[ReviewRequest, ...]
-    projects: tuple[GateProject, ...]
-    legacy_bindings: tuple[LegacyBinding, ...] = ()
-
-
-class StatePort(Protocol):
-    async def open(self) -> None: ...
-
-    async def view(self) -> StateView: ...
-
-    async def create_request(self, request: ReviewRequest, generation: int) -> None: ...
-
-    async def decide(self, decision: UserDecision, generation: int) -> ReviewRequest: ...
-
-    async def get_request(self, request_id: RequestId) -> ReviewRequest: ...
-
-    async def close(self) -> None: ...
-
-
-class GateIndexPort(Protocol):
-    async def publish(self, snapshot: GateSnapshot) -> None: ...
 
 
 class Clock(Protocol):

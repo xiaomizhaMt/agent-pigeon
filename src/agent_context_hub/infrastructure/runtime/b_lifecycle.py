@@ -1,6 +1,5 @@
-"""Portable B setup plans. Mutations are explicit and only touch owned resources."""
+"""Portable Agent Pigeon setup plans. Mutations are explicit and only touch owned resources."""
 
-import json
 import os
 from pathlib import Path
 from typing import Any, cast
@@ -22,6 +21,7 @@ from .b_state import (
 from .b_state import (
     code_location as code_location,
 )
+from .b_state import codex_cwd_mode
 from .b_state import (
     installation as installation,
 )
@@ -31,11 +31,25 @@ from .b_state import (
 from .compatibility import read_document
 from .files import json_bytes
 from .lifecycle_files import (
+    NAME,
+    SERVER_NAMES,
     json_doc,
-    own_entry,
     raw_file,
     sha,
-    transform_client,
+)
+from .mcp_names import (
+    archive_plan,
+    local_names,
+    pending_entry_update,
+    pending_plan,
+    registered_projects,
+    registration_plan,
+    registration_status,
+    rewrite,
+    write_name_record,
+)
+from .mcp_names import (
+    plan_fingerprint as plan_fingerprint,
 )
 from .native_versions import (
     code_files,
@@ -140,10 +154,15 @@ def plan(
     tasks: WindowsTasks | None = None,
     sid: str | None = None,
     notifications: bool = True,
+    server_name: str | None = None,
+    codex_cwd: str | None = None,
 ) -> dict[str, Any]:
     project = project.resolve()
     if not project.is_dir() or part not in ("service", "codex", "claude"):
         raise RouteError("invalid_input")
+    if server_name is not None and (part == "service" or server_name not in SERVER_NAMES):
+        raise RouteError("invalid_server_name")
+    cwd_mode = codex_cwd_mode(part, codex_cwd)
     facts = facts if facts is not None else discover(layout)
     current = installation(layout)
     resource: dict[str, Any]
@@ -176,27 +195,42 @@ def plan(
     else:
         path = client_path(part)
         before = raw_file(path)
-        entry = client_entry(facts["prefix"], layout, part)
+        entry = client_entry(
+            facts["prefix"], layout, part, code_root=facts["code_root"], codex_cwd=codex_cwd
+        )
         owned = current.get("parts", {}).get(part, {})
-        old = own_entry(before, part, str(project), scope)
-        owned_entry = owned.get("entry", owned.get("resource", {}).get("entry"))
-        if old is not None and (old != entry or owned_entry != entry):
-            raise RouteError("owned_entry_conflict")
-        if (
-            old is not None
-            and scope == "local"
-            and str(project) not in owned.get("owned_projects", [owned.get("project")])
-        ):
-            raise RouteError("owned_entry_conflict")
-        after = transform_client(before, part, entry, str(project), scope)
+        if pending_entry_update(owned):
+            raise RouteError("entry_update_resume_required")
+        target = server_name or NAME
+        registration = registration_plan(
+            before,
+            part,
+            str(project),
+            scope,
+            str(path),
+            entry,
+            owned,
+            target,
+        )
+        previous_entry = owned.get("entry") if "previous_entry_sha256" in registration else None
+        after = rewrite(before, entry, registration, previous_entry=previous_entry)
         resource = {
             "path": str(path),
             "entry": entry,
-            "existing_entry": old,
             "scope": scope,
+            "server_name": target,
+            "registration": registration,
             "before_sha256": sha(before) if before is not None else None,
             "after_sha256": sha(after),
         }
+        if part == "codex":
+            resource["codex_cwd"] = cwd_mode
+        if previous_entry is not None:
+            resource.update(
+                previous_entry=previous_entry,
+                previous_entry_sha256=registration["previous_entry_sha256"],
+                entry_sha256=registration["entry_sha256"],
+            )
     result = {
         "format": "ach.b.lifecycle/1",
         "action": "plan",
@@ -221,16 +255,6 @@ def plan(
     return result
 
 
-def plan_fingerprint(value: dict[str, Any]) -> str:
-    stable = json.loads(json.dumps(value))
-    stable.pop("plan_sha256", None)
-    if value["part"] != "service":
-        stable["resource"].pop("before_sha256", None)
-        stable["resource"].pop("after_sha256", None)
-    stable.pop("outside_repo_creations", None)
-    return sha(json_bytes(stable))
-
-
 def resume_or_plan(
     layout: StoreLayout,
     project: Path,
@@ -239,7 +263,12 @@ def resume_or_plan(
     expected: str,
     *,
     notifications: bool = True,
+    server_name: str | None = None,
+    codex_cwd: str | None = None,
 ) -> dict[str, Any]:
+    if server_name is not None and (part == "service" or server_name not in SERVER_NAMES):
+        raise RouteError("invalid_server_name")
+    cwd_mode = codex_cwd_mode(part, codex_cwd)
     old = installation(layout).get("parts", {}).get(part, {})
     saved = old.get("plan")
     if saved and old.get("plan_sha256") == expected and old.get("state") in ("planned", "failed"):
@@ -247,10 +276,28 @@ def resume_or_plan(
             raise RouteError("installation_plan_changed")
         if part != "service" and saved["resource"]["scope"] != scope:
             raise RouteError("installation_plan_changed")
+        if part != "service" and saved["resource"].get("server_name") != (server_name or NAME):
+            raise RouteError("installation_plan_changed")
+        if (
+            part == "codex"
+            and saved["resource"].get(
+                "codex_cwd", "code-root" if "cwd" in saved["resource"]["entry"] else "none"
+            )
+            != cwd_mode
+        ):
+            raise RouteError("installation_plan_changed")
         if saved.get("notifications", True) != notifications:
             raise RouteError("installation_plan_changed")
         return cast(dict[str, Any], saved)
-    return plan(layout, project, part, scope, notifications=notifications)
+    return plan(
+        layout,
+        project,
+        part,
+        scope,
+        notifications=notifications,
+        server_name=server_name,
+        codex_cwd=codex_cwd,
+    )
 
 
 def apply_plan(
@@ -267,15 +314,51 @@ def apply_plan(
         state = installation(layout)
         previous = state.setdefault("parts", {}).get(part, {})
         resource = value["resource"]
+        client_before: bytes | None = None
+        client_after = b""
+        if part != "service":
+            client_before = raw_file(Path(resource["path"]))
+            observed = registration_plan(
+                client_before,
+                part,
+                value["project"],
+                resource["scope"],
+                resource["path"],
+                resource["entry"],
+                previous,
+                resource["server_name"],
+            )
+            same = observed == resource.get("registration")
+            completed = (
+                previous.get("state") == "installed"
+                and observed["action"] == "already_installed"
+                and value["project"] in state.get("projects", [])
+                and (same or previous.get("plan_sha256") == expected)
+            )
+            if completed:
+                return {
+                    "state": "already_installed",
+                    "part": part,
+                    "server_name": resource["server_name"],
+                }
+            saved = pending_plan(
+                previous,
+                part,
+                value["project"],
+                resource["scope"],
+                resource["path"],
+                resource["entry"],
+            )
+            if not same and (saved is None or saved.get("plan_sha256") != expected):
+                raise RouteError("owned_entry_changed")
+            # Validate before journaling: a new plan cannot claim a concurrent same-value key.
+            client_after = rewrite(
+                client_before,
+                resource["entry"],
+                observed,
+                previous_entry=resource.get("previous_entry"),
+            )
         if previous.get("state") == "installed" and value["project"] in state.get("projects", []):
-            if (
-                part != "service"
-                and own_entry(
-                    raw_file(Path(resource["path"])), part, value["project"], resource["scope"]
-                )
-                == resource["entry"]
-            ):
-                return {"state": "already_installed", "part": part}
             if part == "service" and raw_file(Path(resource["path"])) == json_bytes(
                 resource["config"]
             ):
@@ -284,6 +367,9 @@ def apply_plan(
                     raise RouteError("owned_task_conflict")
                 if same_task(task["xml"], resource["task_xml"]):
                     return {"state": "already_installed", "part": part}
+        if isinstance(previous.get("plan"), dict):
+            archive_plan(layout, previous["plan"])
+        archive_plan(layout, value)
         state["parts"][part] = {
             **previous,
             "state": "planned",
@@ -292,6 +378,14 @@ def apply_plan(
             "resource": value["resource"],
             "plan": value,
         }
+        if part != "service":
+            state["parts"][part].update(
+                server_name=resource["registration"]["source_name"] or resource["server_name"],
+                registration_stage="planned",
+                owned_projects=registered_projects(previous),
+            )
+            if resource["scope"] == "local":
+                state["parts"][part]["server_names"] = local_names(previous)
         _save(layout, state)
         resource = value["resource"]
         try:
@@ -364,22 +458,21 @@ def apply_plan(
                     manager.change("start", resource["task_name"], expected=task["sha256"])
             else:
                 path = Path(resource["path"])
-                before = raw_file(path)
-                existing_entry = own_entry(before, part, value["project"], resource["scope"])
-                if (
-                    existing_entry != resource["existing_entry"]
-                    and existing_entry != resource["entry"]
-                ):
-                    raise RouteError("owned_entry_changed")
-                after = transform_client(
-                    before, part, resource["entry"], value["project"], resource["scope"]
-                )
-                _write(layout, path, before, after, part + "-install")
+                _write(layout, path, client_before, client_after, part + "-install")
+                state["parts"][part]["registration_stage"] = "configuration_written"
+                _save(layout, state)
                 state["parts"][part].update(
                     entry=resource["entry"], scope=resource["scope"], path=str(path)
                 )
                 state["parts"][part]["owned_projects"] = sorted(
-                    set(previous.get("owned_projects", []) + [value["project"]])
+                    set(registered_projects(previous) + [value["project"]])
+                )
+                write_name_record(
+                    state["parts"][part],
+                    previous,
+                    value["project"],
+                    resource["scope"],
+                    resource["server_name"],
                 )
             state["parts"][part]["state"] = "installed"
             state["code_root"] = value["code_root"]
@@ -392,6 +485,7 @@ def apply_plan(
                 "state": "installed",
                 "part": part,
                 "restart_clients_once_after_both_installed": True,
+                **({"server_name": resource["server_name"]} if part != "service" else {}),
             }
         except Exception as error:
             state["parts"][part].update(
@@ -430,6 +524,9 @@ def status(layout: StoreLayout, *, tasks: WindowsTasks | None = None) -> dict[st
                     "task_name",
                     "error",
                     "plan_sha256",
+                    "server_name",
+                    "server_names",
+                    "registration_stage",
                 )
             }
             for k, v in parts.items()
@@ -437,6 +534,10 @@ def status(layout: StoreLayout, *, tasks: WindowsTasks | None = None) -> dict[st
         "state": status_name,
         "service": "unavailable",
     }
+    for endpoint in ("codex", "claude"):
+        owned = parts.get(endpoint, {})
+        if owned.get("state") in ("installed", "planned", "failed", "remove_failed"):
+            result["installation"][endpoint].update(registration_status(owned, endpoint))
     # Only own fixed filenames, never enumerate development folders in this store.
     for filename, key in (
         ("b-upgrade-status.json", "upgrade"),
