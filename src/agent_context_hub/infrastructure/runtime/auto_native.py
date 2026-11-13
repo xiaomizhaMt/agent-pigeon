@@ -11,7 +11,6 @@ from typing import Any
 
 from agent_context_hub.adapters.native_capabilities import native_method_table
 from agent_context_hub.adapters.version_numbers import same_version
-
 from agent_context_hub.domain.errors import HubError
 from agent_context_hub.domain.message_routes import RouteError
 
@@ -42,14 +41,35 @@ $answer | ConvertTo-Json -Depth 6 -Compress
 """
 
 
+def _packaged_codex_cli(cli: Path, desktop: Path) -> bool:
+    # Layout only. The caller still verifies the installed package, signatures,
+    # file identities and process ownership before admitting this source.
+    return (
+        any(part.casefold() == "windowsapps" for part in desktop.parts)
+        and desktop.parent.name.casefold() == "app"
+        and desktop.name.casefold() == "chatgpt.exe"
+        and cli == desktop.parent / "resources" / "codex.exe"
+    )
+
+
 def rules_from_binaries(binaries: dict[str, Any]) -> dict[str, Any]:
     codex = Path(str(binaries["codex_cli"]["path"]))
     claude = Path(str(binaries["claude_cli"]["path"]))
     parts = list(claude.parts)
     indices = [i for i, part in enumerate(parts) if part.casefold() == "claude-code"]
-    if len(indices) != 1 or codex.parent.parent.name.casefold() != "bin":
+    if len(indices) != 1:
         raise RouteError("native_layout_unverified")
-    roots = {"codex": str(codex.parent.parent), "claude": str(Path(*parts[: indices[0] + 1]))}
+    codex_root: str | None
+    if any(part.casefold() == "windowsapps" for part in codex.parts):
+        desktop = Path(str(binaries["codex_desktop"]["path"]))
+        if not _packaged_codex_cli(codex, desktop):
+            raise RouteError("native_layout_unverified")
+        codex_root = None
+    else:
+        if codex.parent.parent.name.casefold() != "bin":
+            raise RouteError("native_layout_unverified")
+        codex_root = str(codex.parent.parent)
+    roots = {"codex": codex_root, "claude": str(Path(*parts[: indices[0] + 1]))}
     return {
         name: {"publisher": PUBLISHERS[name], "family": FAMILIES[name], "cli_root": roots[name]}
         for name in ("codex", "claude")
@@ -58,9 +78,12 @@ def rules_from_binaries(binaries: dict[str, Any]) -> dict[str, Any]:
 
 def allowed_cli(path: str, endpoint: str, rules: dict[str, Any]) -> bool:
     try:
+        cli_root = rules[endpoint]["cli_root"]
+        if cli_root is None:
+            return False
         value = Path(path)
         file_identity(value)
-        root = Path(str(rules[endpoint]["cli_root"]))
+        root = Path(str(cli_root))
         relative = value.relative_to(root)
         parts = relative.parts
         if endpoint == "codex":
@@ -131,13 +154,19 @@ def process_context(endpoint: str, owner: int) -> dict[str, Any]:
             continue
         path = image_path(item.pid)
         is_package = any(part.casefold() == "windowsapps" for part in Path(path).parts)
-        if cli is None and item.name == cli_name and not is_package:
+        if cli is None and item.name == cli_name and (endpoint == "codex" or not is_package):
             cli = item
         if item.name == desktop_name and is_package:
             desktop = item
             break
     if not chain or cli is None or desktop is None:
         raise RouteError("native_process_identity_unverified")
+    if endpoint == "codex":
+        cli_path = Path(image_path(cli.pid))
+        if any(part.casefold() == "windowsapps" for part in cli_path.parts) and not (
+            _packaged_codex_cli(cli_path, Path(image_path(desktop.pid)))
+        ):
+            raise RouteError("native_process_identity_unverified")
     if any(process_sid(item.pid) != own_sid for item in (chain[0], cli, desktop)):
         raise RouteError("native_process_identity_unverified")
     result: dict[str, Any] = {"endpoint": endpoint, "observed_at": time.time()}
@@ -233,7 +262,20 @@ class NativeInspector:
             raise RouteError("native_process_identity_unverified")
         cli, desktop = context["cli"], context["desktop"]
         package = packages[endpoint]
-        if not allowed_cli(cli["path"], endpoint, self.rules):
+        if (
+            endpoint == "codex"
+            and _packaged_codex_cli(Path(cli["path"]), Path(desktop["path"]))
+            and Path(desktop["path"]) != Path(package["path"]) / "app" / "ChatGPT.exe"
+        ):
+            # An older, internally consistent packaged process pair must wait for
+            # restart; it is not a broken layout in the newly installed package.
+            raise RouteError("client_update_waiting")
+        if not allowed_cli(cli["path"], endpoint, self.rules) and not (
+            endpoint == "codex"
+            and _packaged_codex_cli(
+                Path(cli["path"]), Path(package["path"]) / "app" / "ChatGPT.exe"
+            )
+        ):
             raise RouteError("native_layout_unverified")
         executable = "ChatGPT.exe" if endpoint == "codex" else "claude.exe"
         if Path(desktop["path"]) != Path(package["path"]) / "app" / executable:
