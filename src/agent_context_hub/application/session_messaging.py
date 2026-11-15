@@ -51,6 +51,17 @@ async def claim_lock(lock: asyncio.Lock, deadline: float) -> AsyncIterator[bool]
             lock.release()
 
 
+def never_permitted(task: RouteTask) -> bool:
+    """An unresolved admission with no chain, reserved budget or write permit."""
+    return (
+        task.state == "blocked"
+        and task.reason == "origin_chain_ambiguous"
+        and task.chain_id is None
+        and not task.budget_reserved
+        and task.permit_id is None
+    )
+
+
 def predecessor(tasks: tuple[RouteTask, ...], task: RouteTask) -> RouteTask | None:
     earlier = [
         t
@@ -58,6 +69,7 @@ def predecessor(tasks: tuple[RouteTask, ...], task: RouteTask) -> RouteTask | No
         if t.sequence < task.sequence
         and t.receiver.session_id == task.receiver.session_id
         and t.state not in TERMINAL
+        and not never_permitted(t)
     ]
     # Unknown inserts also block later writes. A queue must wait for an earlier
     # issued insert's whole native round, even when no Hub queue task owns that round.
