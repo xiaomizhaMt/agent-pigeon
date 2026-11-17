@@ -1,7 +1,6 @@
 """Verified local native conversations. Installation records do not restrict project membership."""
 
 import asyncio
-import os
 import re
 import sqlite3
 from collections.abc import Callable
@@ -307,11 +306,3 @@ def codex_round_status(
     return "running_idle" if latest is not None else "unknown"
 
 
-def project_installations(values: tuple[str, ...]) -> tuple[str, ...]:
-    result = []
-    for value in values:
-        normalized = windows_directory(value)
-        if normalized is None or not Path(value).is_absolute():
-            raise RouteError("configuration")
-        result.append(os.path.normpath(value))
-    return tuple(sorted(set(result)))

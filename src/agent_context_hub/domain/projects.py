@@ -39,7 +39,3 @@ class ClientProject:
             raise HubError(ErrorCode.INVALID_INPUT)
 
 
-def matching_projects(left: ClientProject, right: ClientProject) -> bool:
-    if left.kind == right.kind == "projectless":
-        return True
-    return left.kind == right.kind == "project" and left.name == right.name

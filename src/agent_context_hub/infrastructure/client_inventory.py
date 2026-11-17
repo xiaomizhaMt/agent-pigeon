@@ -403,6 +403,3 @@ class LocalInventory:
         return await finish_io(lambda: LocalInventory(self.projects, self.scopes)._read(timeout))
 
 
-class UnavailableInventory:
-    async def inventory(self, timeout: float = 1.0) -> InventoryRead:
-        return InventoryRead((), False, ("inventory_not_configured",))

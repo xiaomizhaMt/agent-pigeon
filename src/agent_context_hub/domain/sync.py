@@ -1,11 +1,10 @@
 """Sync state and rules. Native formats, persistence and transport stay outside this module."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
-from .archive import ArchiveGap, RecordPointer
+from .archive import RecordPointer
 from .errors import ErrorCode, HubError
-from .intervals import advance_confirmed_prefix, merge_coverage
-from .inventory import inventory_scope
+from .intervals import advance_confirmed_prefix
 from .models import ByteRange, ConfirmedByteOffset, NativeIdentity, ObjectRef, ProjectKey
 from .projects import ClientProject
 
@@ -35,38 +34,8 @@ class Exclusion:
     reason: str
 
 
-@dataclass(frozen=True)
-class SourceView:
-    source_key: str
-    snapshot: str
-    generation: str
-    identity: NativeIdentity
-    project: ProjectKey
-    title: str | None
-    branch: str
-    anchors: tuple[Anchor, ...]
-    items: tuple[WorkItem, ...]
-    excluded: tuple[tuple[int, str, str], ...]
-    blockers: tuple[str, ...]
-    complete_end: int
-    blocking_issues: tuple[ArchiveGap, ...] = ()
-    client_project: ClientProject = ClientProject()
-    warnings: tuple[str, ...] = ()
-    legacy_copy_issues: tuple[str, ...] = ()
 
 
-def blockers_after(view: SourceView, boundary: int) -> tuple[str, ...]:
-    if not view.blocking_issues:
-        return view.blockers
-    return tuple(
-        sorted(
-            {
-                issue.code
-                for issue in view.blocking_issues
-                if issue.start is None or issue.start >= boundary
-            }
-        )
-    )
 
 
 @dataclass(frozen=True)
@@ -297,263 +266,27 @@ class SyncDecision:
     project_scope: ProjectScope | None = None
 
 
-@dataclass(frozen=True)
-class CapacityObservation:
-    target: NativeIdentity
-    snapshot: str
-    observed_at: float
-    total: int | None
-    used: int | None
-    increment_upper_bound: int | None
-    reserve: int
-    method: str
 
 
-def assess_capacity(
-    value: CapacityObservation | None, target: NativeIdentity, snapshot: str, now: float
-) -> str:
-    if value is None or value.target != target or value.snapshot != snapshot:
-        return "unknown"
-    if not 0 <= now - value.observed_at <= 30 or not value.method:
-        return "unknown"
-    values = (value.total, value.used, value.increment_upper_bound, value.reserve)
-    if any(type(x) is not int or x < 0 for x in values if x is not None) or None in values:
-        return "unknown"
-    assert value.total is not None and value.used is not None
-    assert value.increment_upper_bound is not None
-    if value.total <= 0 or value.used > value.total:
-        return "unknown"
-    return (
-        "fits"
-        if value.used + value.increment_upper_bound + value.reserve <= value.total
-        else "insufficient"
-    )
 
 
-def check_titles(left: SourceView, right: SourceView) -> None:
-    if (
-        {left.identity.endpoint, right.identity.endpoint} != {"codex", "claude"}
-        or not left.title
-        or not right.title
-        or not left.title.strip()
-        or left.title.strip() != right.title.strip()
-        or left.identity == right.identity
-    ):
-        raise HubError(ErrorCode.INVALID_INPUT)
 
 
-def bind(view: SourceView) -> BoundSource:
-    origins = tuple(item.origin for item in view.items)
-    return BoundSource(
-        view.source_key,
-        view.identity,
-        view.generation,
-        view.snapshot,
-        view.branch,
-        view.anchors,
-        origins,
-        origins,
-        view.complete_end,
-        view.project,
-        view.client_project.workspace_key if view.identity.endpoint == "claude" else None,
-        stable_scope(view.client_project),
-    )
 
 
-def stable_scope(project: ClientProject) -> ProjectKey | None:
-    return inventory_scope(project)
 
 
-def confirm_pair(
-    pair: Pair,
-    choice: str,
-    revision: int,
-    left: SourceView,
-    right: SourceView,
-    project_scope: ProjectScope | None = None,
-) -> Pair:
-    if pair.state != "proposed":
-        if (
-            pair.decided_revision == revision
-            and pair.decision == choice
-            and pair.project_scope == project_scope
-        ):
-            return pair
-        raise HubError(ErrorCode.STALE_DECISION)
-    if pair.revision != revision or choice not in (
-        "full_to_left",
-        "full_to_right",
-        "from_boundaries",
-        "reject",
-    ):
-        raise HubError(ErrorCode.STALE_DECISION)
-    # The panel approves these exact snapshots, not whatever a later scan happens to find.
-    if (left.snapshot, right.snapshot) != (pair.left.snapshot, pair.right.snapshot):
-        raise HubError(ErrorCode.STALE_DECISION)
-    check_titles(left, right)
-    if choice != "reject" and project_scope is None:
-        raise HubError(ErrorCode.PAIRING_REQUIRED)
-    if choice != "reject":
-        left_start = 0 if choice == "full_to_right" else left.complete_end
-        right_start = 0 if choice == "full_to_left" else right.complete_end
-        if blockers_after(left, left_start) or blockers_after(right, right_start):
-            raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
-    timeline = (
-        right.items if choice == "full_to_left" else left.items if choice == "full_to_right" else ()
-    )
-    return replace(
-        pair,
-        left=bind(left),
-        right=bind(right),
-        timeline=timeline,
-        state="rejected" if choice == "reject" else "active",
-        mode=choice,
-        decision=choice,
-        decided_revision=revision,
-        revision=revision + 1,
-        project_scope=project_scope,
-        scope_evidence="panel_confirmation" if project_scope else "unknown",
-    )
 
 
-def check_extension(bound: BoundSource, view: SourceView) -> None:
-    if (bound.source_key, bound.identity, bound.generation) != (
-        view.source_key,
-        view.identity,
-        view.generation,
-    ):
-        raise HubError(ErrorCode.TARGET_CHANGED)
-    if bound.identity.endpoint == "claude" and bound.workspace_key is not None:
-        if view.client_project.kind == "unknown":
-            raise HubError(ErrorCode.PROJECT_UNKNOWN)
-        if bound.workspace_key != view.client_project.workspace_key:
-            raise HubError(ErrorCode.TARGET_CHANGED)
-    elif bound.workdir != view.project:
-        raise HubError(ErrorCode.TARGET_CHANGED)
-    anchors = {item.ordinal: item.sha256 for item in view.anchors}
-    if any(anchors.get(a.ordinal) != a.sha256 for a in bound.anchors):
-        raise HubError(ErrorCode.TARGET_CHANGED)
 
 
-def extend_pair(
-    pair: Pair,
-    left: SourceView,
-    right: SourceView,
-    copies: frozenset[str],
-    *,
-    order: str | None = None,
-) -> Pair:
-    if pair.state != "active":
-        raise HubError(ErrorCode.PAIRING_REQUIRED)
-    check_extension(pair.left, left)
-    check_extension(pair.right, right)
-    if left.title is None or right.title is None or left.title.strip() != right.title.strip():
-        raise HubError(ErrorCode.TARGET_CHANGED)
-    if blockers_after(left, pair.left.boundary) or blockers_after(right, pair.right.boundary):
-        raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
-    additions = []
-    members = []
-    for old, view in ((pair.left, left), (pair.right, right)):
-        fresh = tuple(
-            i
-            for i in view.items
-            if i.origin not in old.seen
-            and i.origin not in copies
-            and i.source_span.end > old.boundary
-        )
-        additions.append(fresh)
-        known = tuple(dict.fromkeys((*old.known, *(i.origin for i in fresh))))
-        members.append(
-            replace(
-                old,
-                snapshot=view.snapshot,
-                branch=view.branch,
-                anchors=view.anchors,
-                seen=tuple(i.origin for i in view.items),
-                known=known,
-            )
-        )
-    if order is not None and (
-        order not in ("left_first", "right_first") or not additions[0] or not additions[1]
-    ):
-        raise HubError(ErrorCode.STALE_DECISION)
-    if additions[0] and additions[1] and order is None:
-        raise HubError(ErrorCode.DIVERGED)
-    ordered = additions if order != "right_first" else list(reversed(additions))
-    return replace(
-        pair,
-        left=members[0],
-        right=members[1],
-        title=left.title.strip(),
-        timeline=(*pair.timeline, *ordered[0], *ordered[1]),
-        revision=pair.revision + 1,
-    )
 
 
-def missing_items(pair: Pair, side: str) -> tuple[WorkItem, ...]:
-    member = pair.member(side)
-    known = frozenset((*member.known, *member.carried_known))
-    return tuple(item for item in pair.timeline if item.origin not in known)
 
 
-def apply_receipts(delivery: Delivery, receipts: tuple[NativeReceipt, ...]) -> Delivery:
-    spans = list(delivery.received)
-    for receipt in receipts:
-        if (receipt.delivery_id, receipt.target) != (delivery.delivery_id, delivery.target):
-            raise HubError(ErrorCode.INSUFFICIENT_EVIDENCE)
-        if not 0 <= receipt.chunk_index < len(delivery.chunks):
-            raise HubError(ErrorCode.INSUFFICIENT_EVIDENCE)
-        chunk = delivery.chunks[receipt.chunk_index]
-        if receipt.span != chunk.span or receipt.body_sha256 != chunk.body.sha256:
-            raise HubError(ErrorCode.INSUFFICIENT_EVIDENCE)
-        spans.append(receipt.span)
-    received = merge_coverage(tuple(spans))
-    prefix = int(advance_confirmed_prefix(ConfirmedByteOffset(0), received))
-    status = (
-        "confirmed"
-        if prefix == delivery.body.size
-        else "partial"
-        if received
-        else "delivery_unknown"
-    )
-    return replace(
-        delivery,
-        received=received,
-        confirmed_through=prefix,
-        status=status,
-        revision=delivery.revision + 1,
-    )
 
 
-def credit_pair(pair: Pair, delivery: Delivery) -> Pair:
-    member = pair.member(delivery.side)
-    if member.identity != delivery.target or member.generation != delivery.target_generation:
-        raise HubError(ErrorCode.TARGET_CHANGED)
-    credited = tuple(
-        item.origin
-        for item, span in zip(delivery.items, delivery.item_spans, strict=True)
-        if any(r.start <= span.start and r.end >= span.end for r in delivery.received)
-    )
-    known = tuple(dict.fromkeys((*member.known, *credited)))
-    if known == member.known:
-        return pair
-    updated = replace(member, known=known)
-    if delivery.side == "left":
-        return replace(pair, left=updated, revision=pair.revision + 1)
-    return replace(pair, right=updated, revision=pair.revision + 1)
 
 
-def logical_prefix(pair: Pair, side: str) -> int:
-    known = frozenset(pair.member(side).known)
-    for index, item in enumerate(pair.timeline):
-        if item.origin not in known:
-            return index
-    return len(pair.timeline)
 
 
-def continuation_prefix(pair: Pair, side: str) -> int:
-    member = pair.member(side)
-    known = frozenset((*member.known, *member.carried_known))
-    return next(
-        (i for i, item in enumerate(pair.timeline) if item.origin not in known), len(pair.timeline)
-    )

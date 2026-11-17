@@ -5,13 +5,7 @@ from typing import NewType
 from .errors import ErrorCode, HubError
 
 ProjectKey = NewType("ProjectKey", str)
-SnapshotId = NewType("SnapshotId", str)
-OriginId = NewType("OriginId", str)
-LogicalId = NewType("LogicalId", str)
-DeliveryId = NewType("DeliveryId", str)
 RequestId = NewType("RequestId", str)
-SourceByteOffset = NewType("SourceByteOffset", int)
-LogicalPosition = NewType("LogicalPosition", int)
 ConfirmedByteOffset = NewType("ConfirmedByteOffset", int)
 
 
@@ -79,85 +73,22 @@ class SourceSession:
     session_ids: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
-class LogicalSegment:
-    snapshot_id: SnapshotId
-    origin_ids: tuple[OriginId, ...]
-    start: LogicalPosition
 
 
-@dataclass(frozen=True)
-class LogicalConversation:
-    logical_id: LogicalId
-    revision: int
-    segments: tuple[LogicalSegment, ...]
 
 
-class BaselineMode(StrEnum):
-    FULL_TO_NEW_TARGET = "full_to_new_target"
-    FROM_BOUNDARIES = "from_boundaries"
 
 
-@dataclass(frozen=True)
-class PairingBaseline:
-    mode: BaselineMode
-    left: NativeIdentity
-    right: NativeIdentity
-    left_snapshot: SnapshotId
-    left_boundary: SourceByteOffset
-    right_snapshot: SnapshotId
-    right_boundary: SourceByteOffset
-    decision_id: RequestId
 
 
-class DeliveryStatus(StrEnum):
-    PREPARED = "prepared"
-    WAITING_USER = "waiting_user"
-    OFFERED = "offered"
-    RECEIVING = "receiving"
-    PARTIAL = "partial"
-    CONFIRMED = "confirmed"
-    REFERENCE_COMPLETE = "reference_complete"
-    UNKNOWN = "delivery_unknown"
-    BLOCKED = "blocked"
 
 
-@dataclass(frozen=True)
-class DeliveryBatch:
-    delivery_id: DeliveryId
-    target: NativeIdentity
-    logical_id: LogicalId
-    logical_revision: int
-    snapshots: tuple[SnapshotId, ...]
-    origins: tuple[OriginId, ...]
-    body: ObjectRef
-    transform_version: int
 
 
-class EvidenceKind(StrEnum):
-    NATIVE_TOOL_RESULT = "native_tool_result"
-    OBSERVED_REQUEST = "observed_request"
-    REFERENCE_ACCESSIBLE = "reference_accessible"
-    AGENT_CLAIM = "agent_claim"
 
 
-@dataclass(frozen=True)
-class Receipt:
-    delivery_id: DeliveryId
-    target: NativeIdentity
-    tool_call_id: str
-    evidence_locator: str
-    body_range: ByteRange
-    body_sha256: str
-    kind: EvidenceKind
 
 
-@dataclass(frozen=True)
-class Coverage:
-    body_received: tuple[ByteRange, ...] = ()
-    reference_available: tuple[ByteRange, ...] = ()
-    current_window_known: bool = False
-    confirmed_through: ConfirmedByteOffset = ConfirmedByteOffset(0)
 
 
 class RequestState(StrEnum):
@@ -179,10 +110,3 @@ class ReviewRequest:
     decided_at: float | None = None
 
 
-@dataclass(frozen=True)
-class UserDecision:
-    request_id: RequestId
-    displayed_revision: int
-    choice: str
-    decided_at: float
-    channel: str = "panel"

@@ -26,17 +26,3 @@ def advance_confirmed_prefix(
     return ConfirmedByteOffset(cursor)
 
 
-def missing_ranges(required: ByteRange, received: tuple[ByteRange, ...]) -> tuple[ByteRange, ...]:
-    missing: list[ByteRange] = []
-    cursor = required.start
-    for interval in merge_coverage(received):
-        if interval.end <= cursor:
-            continue
-        if interval.start >= required.end:
-            break
-        if interval.start > cursor:
-            missing.append(ByteRange(cursor, min(interval.start, required.end)))
-        cursor = min(required.end, max(cursor, interval.end))
-    if cursor < required.end:
-        missing.append(ByteRange(cursor, required.end))
-    return tuple(missing)

@@ -32,17 +32,6 @@ class HookScope:
             raise HubError(ErrorCode.INVALID_INPUT)
 
 
-@dataclass(frozen=True)
-class ExcludedCandidate:
-    left: NativeIdentity
-    right: NativeIdentity
-    title: str
-
-    def matches(self, identity: NativeIdentity, peer: NativeIdentity | None, title: str) -> bool:
-        return title.strip() == self.title.strip() and (
-            (identity == self.left and peer == self.right)
-            or (identity == self.right and peer == self.left)
-        )
 
 
 @dataclass(frozen=True)
@@ -87,25 +76,8 @@ class InventoryRead:
     format_version: int = 1
 
 
-@dataclass(frozen=True)
-class CandidateProblem:
-    endpoint: str
-    code: str
-    identity: NativeIdentity | None = None
-    actor_id: str | None = None
-    title: str | None = None
-    title_state: TitleState = TitleState.UNKNOWN
-    project_kind: str = "unknown"
-    project_name: str | None = None
-    fields: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
-class InventoryDecision:
-    kind: str
-    reason: str
-    candidates: tuple[InventoryMember, ...] = ()
-    problems: tuple[CandidateProblem, ...] = ()
 
 
 def inventory_scope(project: ClientProject) -> ProjectKey | None:
@@ -116,10 +88,3 @@ def inventory_scope(project: ClientProject) -> ProjectKey | None:
     return None
 
 
-def same_scopes(left: tuple[HookScope, ...], right: tuple[HookScope, ...]) -> bool:
-    def keys(scopes: tuple[HookScope, ...]) -> tuple[tuple[str, str, str, tuple[str, ...]], ...]:
-        return tuple(
-            sorted((s.scope_id, s.endpoint, s.project, tuple(sorted(s.identities))) for s in scopes)
-        )
-
-    return keys(left) == keys(right)

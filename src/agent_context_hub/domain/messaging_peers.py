@@ -8,7 +8,6 @@ from .projects import ClientProject
 
 PEER_TTL = 20
 JOIN_TTL = 600
-PREVIEW_TTL = 120
 
 
 @dataclass(frozen=True)
@@ -157,19 +156,5 @@ class MemberApproval:
         )
 
 
-@dataclass(frozen=True)
-class JoinPreview:
-    preview_id: str
-    candidate: JoinCandidate
-    previous_revision: int
-    expires_at: float
 
 
-@dataclass(frozen=True)
-class BindingPreview:
-    preview_id: str
-    codex: MemberApproval
-    claude: MemberApproval
-    receiver: ReceiverSnapshot
-    previous_revision: int
-    expires_at: float

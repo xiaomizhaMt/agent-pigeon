@@ -13,7 +13,6 @@ from agent_context_hub.domain.recovery import NativeRecovery
 from .sync_codec import decode
 from .ticket_codec import decode_ticket, minimized_payload
 
-DAYS = 7 * 86400
 OBSERVATION = TypeAdapter(HookObservation)
 AUTHORIZATION = TypeAdapter(HookAuthorization)
 RECOVERY = TypeAdapter(NativeRecovery)
@@ -90,48 +89,3 @@ def migrate(db: sqlite3.Connection) -> None:
         )
 
 
-def prune(db: sqlite3.Connection, now: float, *, limit: int = 64) -> dict[str, int]:
-    if not math.isfinite(now) or now < 0:
-        return {"observations": 0, "authorizations": 0}
-    previous = db.execute(
-        "SELECT last_seen,last_cleaned FROM retention_runs WHERE kind='identity'"
-    ).fetchone()
-    if previous and (now < previous[0] or now - previous[1] < 3600):
-        if now >= previous[0]:
-            db.execute("UPDATE retention_runs SET last_seen=? WHERE kind='identity'", (now,))
-        return {"observations": 0, "authorizations": 0}
-    db.execute("PRAGMA secure_delete=ON")
-    expired = db.execute(
-        "SELECT authorization_id FROM hook_authorizations WHERE expires_at>=0 AND expires_at<=? "
-        "ORDER BY expires_at, rowid LIMIT ?",
-        (now - DAYS, limit),
-    ).fetchall()
-    for (identifier,) in expired:
-        db.execute(
-            "DELETE FROM hook_authorizations WHERE authorization_id=? AND expires_at<=?",
-            (identifier, now - DAYS),
-        )
-    observations = db.execute(
-        "SELECT o.observation_id,o.observed_at,o.instance_id FROM hook_observations o "
-        "WHERE o.observed_at>=0 AND o.observed_at<=? AND o.instance_id IS NOT NULL "
-        "AND EXISTS (SELECT 1 FROM hook_observations newer WHERE newer.endpoint=o.endpoint "
-        "AND ((o.endpoint='claude' AND newer.desktop_id IS o.desktop_id) "
-        "OR (o.endpoint='codex' AND newer.native_id=o.native_id)) AND newer.rowid>o.rowid) "
-        "AND NOT EXISTS (SELECT 1 FROM hook_authorizations a "
-        "WHERE a.observation_id=o.observation_id "
-        "AND a.expires_at>?) AND NOT EXISTS (SELECT 1 FROM native_recoveries r "
-        "WHERE r.observation_id=o.observation_id AND r.state='proposed' AND r.expires_at>?) "
-        "ORDER BY o.observed_at,o.rowid LIMIT ?",
-        (now - DAYS, now, now, limit),
-    ).fetchall()
-    for identifier, at, instance in observations:
-        db.execute(
-            "INSERT INTO hook_observation_tombstones VALUES(?,?,?)", (identifier, at, instance)
-        )
-        db.execute("DELETE FROM hook_observations WHERE observation_id=?", (identifier,))
-    db.execute(
-        "INSERT INTO retention_runs VALUES('identity',?,?) ON CONFLICT(kind) DO UPDATE "
-        "SET last_seen=excluded.last_seen,last_cleaned=excluded.last_cleaned",
-        (now, now),
-    )
-    return {"observations": len(observations), "authorizations": len(expired)}

@@ -1,6 +1,5 @@
 """Routine metadata is deliberately smaller than explicitly requested archive bytes."""
 
-import hashlib
 from dataclasses import asdict
 
 from agent_context_hub.application.archives import SnapshotOverview
@@ -34,5 +33,3 @@ def overview_summary(overview: SnapshotOverview) -> dict[str, object]:
     return result
 
 
-def locator_key(locator: str) -> str:
-    return hashlib.sha256(locator.encode("utf-8", errors="surrogatepass")).hexdigest()

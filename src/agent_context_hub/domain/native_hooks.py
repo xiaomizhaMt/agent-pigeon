@@ -2,8 +2,9 @@
 
 from dataclasses import dataclass
 
+from agent_context_hub.domain.inventory_types import TitleState
+
 from .errors import ErrorCode, HubError
-from .gating import TitleState
 from .inventory_types import HookScope as HookScope
 from .models import NativeIdentity, SourceSession
 from .projects import ClientProject
@@ -74,19 +75,3 @@ class HookAuthorization:
     format_version: int = 1
 
 
-@dataclass(frozen=True)
-class HookReply:
-    allowed: bool
-    reason: str
-    open_panel: bool = False
-    pair_id: str | None = None
-    delivery_id: str | None = None
-    target_session: str | None = None
-    body_receipt: bool = False
-    # Version used for this blocked decision: delivery when present, otherwise pair.
-    # This is observational UI metadata, never authority to approve or receive.
-    subject_revision: int | None = None
-    inventory_check_id: str | None = None
-    legacy_check_id: str | None = None
-    legacy_pair_ids: tuple[str, ...] = ()
-    legacy_total: int = 0

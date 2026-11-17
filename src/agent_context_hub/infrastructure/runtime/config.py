@@ -1,4 +1,3 @@
-import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,25 +54,6 @@ class Settings:
             raise HubError(ErrorCode.CONFIGURATION)
 
 
-def legacy_configuration(settings: Settings) -> str:
-    value = {
-        "version": 1,
-        "scopes": sorted(
-            (s.scope_id, s.endpoint, str(s.project), sorted(s.identities))
-            for s in settings.native_scopes
-        ),
-        "codex_state": str(settings.codex_state) if settings.codex_state is not None else None,
-        "claude_roots": sorted(map(str, settings.claude_metadata_roots))
-        if settings.claude_metadata_roots is not None
-        else None,
-        "claude_ids": sorted(settings.claude_desktop_ids)
-        if settings.claude_desktop_ids is not None
-        else None,
-        "source_roots": sorted(settings.source_roots),
-    }
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    ).hexdigest()
 
 
 def load_settings(

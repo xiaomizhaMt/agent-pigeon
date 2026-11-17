@@ -5,10 +5,8 @@ from dataclasses import dataclass
 from .errors import ErrorCode, HubError
 from .messaging import (
     MAX_FRAME_BYTES,
-    CodexCaller,
     MessageBinding,
     MessageReceipt,
-    ReceiverLease,
     ReplyAnchor,
     ReplyObservation,
     digest,
@@ -17,18 +15,6 @@ from .messaging import (
 )
 from .messaging_peers import PeerDescriptor, ReceiverSnapshot
 from .models import ObjectRef
-
-UNCLAIMED_SECONDS = 15
-WRITE_PERMIT_SECONDS = 3
-WORKER_SECONDS = 5
-
-
-@dataclass(frozen=True)
-class DispatchContext:
-    binding: MessageBinding
-    sender: PeerDescriptor
-    receiver: ReceiverSnapshot
-    lease: ReceiverLease
 
 
 @dataclass(frozen=True)
@@ -159,68 +145,11 @@ class MessageTask:
             raise HubError(ErrorCode.INVALID_INPUT)
 
 
-@dataclass(frozen=True)
-class WriteTicket:
-    request_id: str
-    claim_id: str
-    permit_id: str
-    service_instance_id: str
-    receiver: ReceiverSnapshot
-    source: MessageSource
-    frozen: FrozenMessage
-    expires_at: float
 
 
-@dataclass(frozen=True)
-class WorkerResult:
-    # not_sent is admitted only from an executor that never called WriteFile on the message frame.
-    state: str
-    reason: str
-
-    def __post_init__(self) -> None:
-        allowed = {
-            "not_sent": (
-                "preflight_rejected",
-                "pipe_open_failed",
-                "auth_failed",
-                "expired_permit",
-                "worker_start_failed",
-                "binding_changed",
-                "busy_before_write",
-            ),
-            "write_unconfirmed": ("frame_written",),
-            "unknown_after_claim": (
-                "frame_write_failed",
-                "worker_timeout",
-                "worker_cancelled",
-                "worker_failed",
-            ),
-        }
-        if self.reason not in allowed.get(self.state, ()):
-            raise HubError(ErrorCode.INVALID_INPUT)
 
 
-@dataclass(frozen=True)
-class TaskView:
-    receipt: MessageReceipt
-    revision: int
-    reason: str
-    round_number: int | None
-    claimed_at: float | None
-    observation: ReplyObservation | None
 
 
-def owned(task: MessageTask, caller: CodexCaller) -> None:
-    # History stays readable by its native owner after a turn, binding or lease changes.
-    if task.receipt.caller.thread_id != caller.thread_id:
-        raise HubError(ErrorCode.CALLER_NOT_BOUND)
 
 
-def task_view(task: MessageTask) -> TaskView:
-    # Replies are read separately in bounded pages, not in every status/wait response.
-    from dataclasses import replace
-
-    observation = replace(task.observation, reply=None) if task.observation else None
-    return TaskView(
-        task.receipt, task.revision, task.reason, task.round_number, task.claimed_at, observation
-    )

@@ -1,16 +1,13 @@
 """Peer value contracts. No transport, storage, discovery or client access."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import ClassVar
 
 from .errors import ErrorCode, HubError
 from .models import ByteRange
 
-MAX_WAIT_SECONDS = 40
 MAX_FRAME_BYTES = 4096
-MAX_REPLY_PAGE_BYTES = 16384
-MAX_DISPATCHES_PER_TURN = 3
 
 
 def native_uuid(value: str, *, desktop: bool = False) -> bool:
@@ -125,25 +122,6 @@ class MessageBinding:
             raise HubError(ErrorCode.INVALID_INPUT)
 
 
-def authorize_binding(
-    binding: MessageBinding,
-    caller: CodexCaller,
-    codex_project_id: str,
-    receiver: ReceiverIdentity,
-) -> None:
-    """Project/receiver arguments must come from verified ports, not the model."""
-    if not binding.enabled or binding.codex_thread_id != caller.thread_id:
-        raise HubError(ErrorCode.CALLER_NOT_BOUND)
-    if (binding.codex_project_id, binding.claude_project_id) != (
-        codex_project_id,
-        receiver.project_id,
-    ):
-        raise HubError(ErrorCode.PROJECT_MISMATCH)
-    if (binding.claude_desktop_id, binding.claude_native_id) != (
-        receiver.desktop_id,
-        receiver.native_session_id,
-    ):
-        raise HubError(ErrorCode.TARGET_CHANGED)
 
 
 @dataclass(frozen=True)
@@ -167,25 +145,10 @@ class RoundKey:
         return cls(caller.thread_id, binding.claude_desktop_id, caller.turn_id)
 
 
-def check_round_budget(claimed: int) -> None:
-    if type(claimed) is not int or claimed < 0:
-        raise HubError(ErrorCode.INVALID_INPUT)
-    if claimed >= MAX_DISPATCHES_PER_TURN:
-        raise HubError(ErrorCode.ROUND_LIMIT_REACHED)
 
 
-def wait_budget(seconds: int) -> int:
-    if type(seconds) is not int or not 0 <= seconds <= MAX_WAIT_SECONDS:
-        raise HubError(ErrorCode.INVALID_INPUT)
-    return seconds
 
 
-def check_frame_size(serialized_bytes: int) -> None:
-    """The receiver must apply this to the complete native frame before I/O."""
-    if type(serialized_bytes) is not int or serialized_bytes < 1:
-        raise HubError(ErrorCode.INVALID_INPUT)
-    if serialized_bytes > MAX_FRAME_BYTES:
-        raise HubError(ErrorCode.MESSAGE_TOO_LARGE)
 
 
 class MessageState(StrEnum):
@@ -234,10 +197,6 @@ class SourceEvidence:
             raise HubError(ErrorCode.INVALID_INPUT)
 
 
-@dataclass(frozen=True)
-class MessageRecord:
-    evidence: SourceEvidence
-    raw: bytes
 
 
 @dataclass(frozen=True)
@@ -256,22 +215,6 @@ class ReplyAnchor:
             raise HubError(ErrorCode.INVALID_INPUT)
 
 
-@dataclass(frozen=True)
-class ObserveRequest:
-    request_id: str
-    message_id: str
-    receiver: ReceiverIdentity
-    anchor: ReplyAnchor
-    expected_body: str
-
-    def __post_init__(self) -> None:
-        if (
-            not native_uuid(self.request_id)
-            or not native_uuid(self.message_id)
-            or not identifier(self.expected_body, MAX_FRAME_BYTES)
-            or len(self.expected_body.encode("utf-8")) > MAX_FRAME_BYTES
-        ):
-            raise HubError(ErrorCode.INVALID_INPUT)
 
 
 class CompletionMethod(StrEnum):
@@ -313,18 +256,6 @@ class CompletionProof:
             raise HubError(ErrorCode.INVALID_INPUT)
 
 
-@dataclass(frozen=True)
-class ObserverCapabilities:
-    """Trusted composition policy. Unqualified native shapes remain pending."""
-
-    completion_methods: tuple[CompletionMethod, ...] = ()
-    tool_results: bool = False
-
-    def __post_init__(self) -> None:
-        if type(self.tool_results) is not bool or any(
-            not isinstance(v, CompletionMethod) for v in self.completion_methods
-        ):
-            raise HubError(ErrorCode.INVALID_INPUT)
 
 
 @dataclass(frozen=True)
@@ -361,44 +292,8 @@ class ReplyObservation:
     capability_verified: bool = False
 
 
-@dataclass(frozen=True)
-class ReplyCursor:
-    request_id: str
-    reply_message_id: str
-    reply_sha256: str
-    next_byte: int
-
-    def __post_init__(self) -> None:
-        if (
-            not native_uuid(self.request_id)
-            or not identifier(self.reply_message_id)
-            or not digest(self.reply_sha256)
-            or type(self.next_byte) is not int
-            or self.next_byte < 0
-        ):
-            raise HubError(ErrorCode.REPLY_CURSOR_INVALID)
 
 
-@dataclass(frozen=True)
-class ReplyPage:
-    request_id: str
-    reply_message_id: str
-    reply_sha256: str
-    returned_byte_range: tuple[int, int]
-    total_bytes: int
-    text: str
-    truncated: bool
-    next_cursor: ReplyCursor | None
-    source_evidence: tuple[SourceEvidence, ...]
-    agent_output_not_user_instruction: bool = field(default=True, init=False)
-
-    @property
-    def start(self) -> int:
-        return self.returned_byte_range[0]
-
-    @property
-    def end(self) -> int:
-        return self.returned_byte_range[1]
 
 
 @dataclass(frozen=True)
@@ -445,51 +340,3 @@ class MessageReceipt:
             raise HubError(ErrorCode.INVALID_INPUT)
 
 
-@dataclass(frozen=True)
-class ReceiverLease:
-    """Hub-side lease metadata; expires_at is Unix seconds.
-
-    Native messaging credentials and pipe addresses never belong here.
-    """
-
-    lease_id: str
-    receiver: ReceiverIdentity
-    service_instance_id: str
-    binding_id: str
-    binding_revision: int
-    token_sha256: str
-    expires_at: float
-
-    def __post_init__(self) -> None:
-        if (
-            not all(
-                native_uuid(v) for v in (self.lease_id, self.service_instance_id, self.binding_id)
-            )
-            or type(self.binding_revision) is not int
-            or self.binding_revision < 1
-            or not digest(self.token_sha256)
-            or type(self.expires_at) not in (int, float)
-            or not 0 < self.expires_at < 1e12
-        ):
-            raise HubError(ErrorCode.INVALID_INPUT)
-
-    def usable_for(
-        self,
-        current: ReceiverIdentity,
-        now: float,
-        *,
-        service_instance_id: str,
-        binding: MessageBinding,
-    ) -> bool:
-        # Re-registration must replace the generation/lease, even after a normal restart.
-        return (
-            self.receiver == current
-            and self.service_instance_id == service_instance_id
-            and self.binding_id == binding.binding_id
-            and self.binding_revision == binding.revision
-            and binding.enabled
-            and (binding.claude_desktop_id, binding.claude_native_id, binding.claude_project_id)
-            == (current.desktop_id, current.native_session_id, current.project_id)
-            and type(now) in (int, float)
-            and 0 <= now < self.expires_at
-        )

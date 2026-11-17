@@ -44,38 +44,9 @@ class SearchPage:
     scope: str = "ordinary_native_string_values"
 
 
-@dataclass(frozen=True)
-class ExistingNote:
-    text: str
-    evidence: tuple[RecordPointer, ...]
 
 
-@dataclass(frozen=True)
-class CoverageRun:
-    first: int
-    last: int
 
 
-@dataclass(frozen=True)
-class PackCoverage:
-    counted_kinds: tuple[str, ...]
-    total_records: int
-    referenced_records: int
-    unreferenced: tuple[CoverageRun, ...]
 
 
-def coverage(ordinals: tuple[int, ...], referenced: frozenset[int]) -> PackCoverage:
-    runs: list[CoverageRun] = []
-    for ordinal in ordinals:
-        if ordinal in referenced:
-            continue
-        if runs and runs[-1].last + 1 == ordinal:
-            runs[-1] = CoverageRun(runs[-1].first, ordinal)
-        else:
-            runs.append(CoverageRun(ordinal, ordinal))
-    return PackCoverage(
-        tuple(k.value for k in ORDINARY_KINDS),
-        len(ordinals),
-        len(set(ordinals) & referenced),
-        tuple(runs),
-    )

@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 
-READ_OPERATIONS = frozenset(("read_session", "read", "search", "read_delivery"))
 MESSAGE_OPERATIONS = frozenset(("list_message_peers", "dispatch_task", "await_reply", "read_reply"))
 
 
@@ -20,16 +19,6 @@ class ControlTicket:
     normalization_version: int = 1
 
 
-@dataclass(frozen=True)
-class ControlCandidate:
-    control_id: str
-    transport: str
-    operation: str
-    arguments: dict[str, object]
-    result: dict[str, object]
-    call_origin: str
-    result_origin: str
-    command: str | None = None
 
 
 @dataclass(frozen=True)

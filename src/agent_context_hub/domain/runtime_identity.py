@@ -46,13 +46,5 @@ class RuntimeProbe:
             raise HubError(ErrorCode.INVALID_INPUT)
 
 
-@dataclass(frozen=True)
-class ProbeEvidence:
-    probe_id: str
-    origins: frozenset[str]
 
 
-@dataclass(frozen=True)
-class RuntimeAuthorization:
-    probe_id: str
-    desktop_id: str
