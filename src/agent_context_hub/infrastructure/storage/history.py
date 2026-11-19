@@ -105,9 +105,9 @@ def validate_payload(table: str, raw: str, *, column: str = "payload") -> str:
 
             decode_ticket(raw)
         elif table == "archive_sources":
-            from .archive_codec import source_session
+            from .archive_codec import archived_source
 
-            source_session(json.loads(raw))
+            archived_source(raw)
         elif table == "messaging_tasks":
             from pydantic import TypeAdapter
 

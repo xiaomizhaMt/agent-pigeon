@@ -5,9 +5,10 @@ from dataclasses import asdict
 from agent_context_hub.application.archives import SnapshotOverview
 from agent_context_hub.domain.archive import SelectedSource
 from agent_context_hub.domain.models import SourceSession
+from agent_context_hub.domain.record_sources import RecordSource
 
 
-def source_summary(source: SourceSession) -> dict[str, object]:
+def source_summary(source: SourceSession | RecordSource) -> dict[str, object]:
     return {
         "identity": asdict(source.identity),
         "title": source.title,

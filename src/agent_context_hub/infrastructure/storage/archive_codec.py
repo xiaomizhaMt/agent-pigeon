@@ -23,6 +23,8 @@ from agent_context_hub.domain.models import (
     RecordKind,
     SourceSession,
 )
+from agent_context_hub.domain.record_snapshots import RecordManifest
+from agent_context_hub.domain.record_sources import RecordSource
 from agent_context_hub.infrastructure.runtime.files import json_bytes
 from agent_context_hub.infrastructure.runtime.values import (
     boolean,
@@ -33,6 +35,9 @@ from agent_context_hub.infrastructure.runtime.values import (
     sequence,
     string,
 )
+
+from . import record_format
+from .record_archive import RecordArchiveFormat
 
 
 def nullable_string(value: object) -> str | None:
@@ -54,6 +59,15 @@ def source_session(value: object) -> SourceSession:
 def reference(value: object) -> ObjectRef:
     d = mapping(value)
     return ObjectRef(string(d["sha256"]), integer(d["size"]))
+
+
+def archived_source(raw: str) -> SourceSession | RecordSource:
+    if raw.startswith('{"format_version":'):
+        return record_format.decode_source(raw)
+    data = json.loads(raw)
+    if isinstance(data, dict) and "format_version" in data:
+        return record_format.decode_source(raw)
+    return source_session(data)
 
 
 def gap(value: object) -> ArchiveGap:
@@ -112,6 +126,8 @@ def record(value: object) -> RecordInfo:
 
 
 class ArchiveCodec:
+    records = RecordArchiveFormat()
+
     @staticmethod
     def encode_projection(value: Projection) -> bytes:
         data = asdict(value)
@@ -167,7 +183,9 @@ class ArchiveCodec:
             raise HubError(ErrorCode.STORAGE_CORRUPT) from exc
 
     @staticmethod
-    def encode_manifest(value: SnapshotManifest) -> bytes:
+    def encode_manifest(value: SnapshotManifest | RecordManifest) -> bytes:
+        if isinstance(value, RecordManifest):
+            return record_format.encode_manifest(value)
         data = asdict(value)
         if value.format_version == 1:
             data["source"].pop("session_ids")
@@ -179,10 +197,14 @@ class ArchiveCodec:
         return json_bytes(data)
 
     @staticmethod
-    def decode_manifest(raw: bytes) -> SnapshotManifest:
+    def decode_manifest(raw: bytes) -> SnapshotManifest | RecordManifest:
+        if raw.startswith(b'{"format_version":3,'):
+            return record_format.decode_manifest(raw)
         try:
             d = mapping(json.loads(raw.decode("utf-8")))
             version = integer(d["format_version"])
+            if version == 3:
+                return record_format.decode_manifest(raw)
             if version not in (1, 2):
                 raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
             e = mapping(d["evidence"])

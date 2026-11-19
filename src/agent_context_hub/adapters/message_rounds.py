@@ -108,11 +108,13 @@ def claude_input(task: RouteTask, rows: tuple[Record, ...]) -> tuple[str, str, s
         if record.get("sessionId") != task.receiver.native_id or record.get("isSidechain") is True:
             continue
         message, origin = obj(record.get("message")), obj(record.get("origin"))
+        uid = record.get("uuid")
         if (
             claude_prompt(record)
-            and record.get("uuid") == task.envelope.message_id
             and origin.get("kind") == "peer"
             and origin.get("msg_id") == task.envelope.message_id
+            and isinstance(uid, str)
+            and uid
         ):
             valid = (
                 origin["body"] == task.envelope.body
@@ -121,7 +123,7 @@ def claude_input(task: RouteTask, rows: tuple[Record, ...]) -> tuple[str, str, s
             )
             if not valid:
                 raise RouteError("native_body_mismatch")
-            matches.append((task.envelope.message_id, task.envelope.message_id, "queue"))
+            matches.append((uid, uid, "queue"))
         attachment = obj(record.get("attachment"))
         source = obj(attachment.get("origin"))
         if (

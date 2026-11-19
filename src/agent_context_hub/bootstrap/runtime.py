@@ -20,6 +20,7 @@ from agent_context_hub.application.project_ports import ClientProjects
 from agent_context_hub.application.service import HubService
 from agent_context_hub.application.session_messaging import SessionMessaging
 from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.endpoints.registry import builtins
 from agent_context_hub.infrastructure.client_projects import LocalClientProjects, metadata_scope
 from agent_context_hub.infrastructure.native_clients import LocalCurrentClients
 from agent_context_hub.infrastructure.runtime.auto_compatibility import AutoQualificationGuard
@@ -119,7 +120,9 @@ async def assembled(
         state = SqliteState(layout, store_id)
         service = HubService(state, SystemClock(), RandomIds(), FileDiagnostics(layout))
         objects = FileObjects(layout)
-        local_sources = LocalSources(settings.source_roots, forbidden=layout.root)
+        local_sources = LocalSources(
+            settings.source_roots, forbidden=layout.root, registry=builtins()
+        )
         archives = ArchiveService(
             local_sources,
             objects,

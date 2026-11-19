@@ -4,6 +4,7 @@ from collections.abc import Iterator
 
 from agent_context_hub.domain.archive import RecordInfo
 from agent_context_hub.domain.browsing import ORDINARY_KINDS
+from agent_context_hub.domain.record_snapshots import MaterializedRecordInfo
 
 from .native_content import at
 from .records import strict_json
@@ -25,5 +26,5 @@ class NativeTextFields:
     def strings(self, record: RecordInfo, raw: bytes) -> Iterator[tuple[str, str]]:
         value = strict_json(raw)
         for part in record.parts:
-            if part.kind in ORDINARY_KINDS:
+            if isinstance(record, MaterializedRecordInfo) or part.kind in ORDINARY_KINDS:
                 yield from strings(at(value, part.pointer), part.pointer)

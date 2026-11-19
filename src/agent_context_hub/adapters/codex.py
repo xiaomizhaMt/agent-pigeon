@@ -19,7 +19,18 @@ def desktop_task_seed(payload: dict[str, object]) -> bool:
     )
 
 
+def is_context_delegation(value: dict[str, object]) -> bool:
+    """Historical tool-result shape used as a context window boundary."""
+    return obj(value.get("payload")).get("name") in ("peer_message", "send_message_to_thread")
+
+
 class CodexRecords:
+    def session_identifier(self, value: dict[str, object]) -> object:
+        if value.get("type") == "session_meta":
+            payload = obj(value.get("payload"))
+            return payload.get("id", payload.get("session_id"))
+        return value.get("sessionId")
+
     def interpret(self, value: dict[str, object], ordinal: int) -> Interpretation:
         kind = value.get("type")
         payload = obj(value.get("payload"))

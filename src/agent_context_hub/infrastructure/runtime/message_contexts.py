@@ -4,13 +4,14 @@ import base64
 import json
 from dataclasses import asdict
 
-from agent_context_hub.adapters.message_rounds import obj
 from agent_context_hub.adapters.search import NativeTextFields
+from agent_context_hub.application.archive_selection import select_recent
 from agent_context_hub.application.archives import ArchiveService
 from agent_context_hub.application.message_route_ports import RouteDirectory
 from agent_context_hub.domain.browsing import ORDINARY_KINDS
 from agent_context_hub.domain.message_routes import CallerOrigin, RouteError
 from agent_context_hub.domain.models import RecordKind
+from agent_context_hub.domain.record_snapshots import RecordManifest
 from agent_context_hub.infrastructure.storage.sqlite import SqliteState
 
 
@@ -93,8 +94,11 @@ class MessageContexts:
             )
             if bound is None or bound[0] != target.project_key:
                 raise RouteError("invalid_cursor")
-            snapshot = await self.archives.manifest(sid)
-        projection = await self.archives._projection(snapshot)
+        reader = await self.archives.snapshot_reader(sid)
+        if isinstance(reader.manifest, RecordManifest):
+            raise RouteError("invalid_cursor")
+        snapshot = reader.manifest
+        projection = reader.projection
         visible = tuple(
             r
             for r in projection.records
@@ -116,12 +120,18 @@ class MessageContexts:
                 ):
                     prompts.append(index)
                 elif any(p.kind == RecordKind.TOOL_RESULT for p in record.parts):
-                    raw = await self.archives.record_bytes(sid, record)
-                    payload = obj(obj(json.loads(raw)).get("payload"))
-                    if payload.get("name") in ("peer_message", "send_message_to_thread"):
+                    raw = await reader.record_bytes(record)
+                    if self.archives.sources.tool_starts_turn(snapshot.source, raw):
                         prompts.append(index)
-            if len(prompts) > last_turns:
-                start = prompts[-last_turns]
+            start = select_recent(
+                len(visible),
+                last_turns=last_turns,
+                prompts=tuple(prompts),
+                representation="native_bytes",
+                native_unit="record",
+                coverage_complete=True,
+                limits=(),
+            ).start
         base: dict[str, object] = {"snapshot_id": sid, "session_id": session_id, "query": query}
 
         def position(record: int, field: int, byte: int, end: int) -> str:
@@ -136,7 +146,7 @@ class MessageContexts:
         scanned = 0
         for index in range(start, end_record):
             record = visible[index]
-            raw = await self.archives.record_bytes(sid, record)
+            raw = await reader.record_bytes(record)
             fields = list(self.fields.strings(record, raw))
             scanned += len(raw)
             for field, (pointer, value) in enumerate(fields):

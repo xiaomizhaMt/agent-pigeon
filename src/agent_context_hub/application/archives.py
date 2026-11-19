@@ -1,7 +1,8 @@
 """Selected-source capture and independent browsing. No pairing or delivery side effects."""
 
 import asyncio
-from collections.abc import AsyncIterator, Coroutine
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Coroutine, Iterator
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -28,9 +29,13 @@ from agent_context_hub.domain.archive import (
     page_records,
     summarize_gaps,
 )
+from agent_context_hub.domain.endpoints import ContextSourceIdentity
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.models import ByteRange, ObjectRef, SourceSession
+from agent_context_hub.domain.record_snapshots import RecordEvidence, RecordManifest, RecordView
+from agent_context_hub.domain.record_sources import MAX_INDEX, RecordSource
 
+from .archive_selection import ContextSelection, select_recent
 from .core_ports import (
     ArchiveCatalogPort,
     ArchiveCodecPort,
@@ -81,11 +86,11 @@ class SessionPage:
 class SnapshotOverview:
     snapshot_id: str
     source_key: str
-    source: SourceSession
+    source: SourceSession | RecordSource
     source_generation: str
     previous_snapshot: str | None
     captured_at: float
-    evidence: ReadEvidence
+    evidence: ReadEvidence | RecordEvidence
     record_count: int
     object_count: int
     dependency_count: int
@@ -116,6 +121,75 @@ class Verification:
     gap_total: int
     interpretation_complete: bool
     active_view_confirmed: bool = False
+
+
+def _object_spans(
+    references: tuple[ObjectRef, ...], span: ByteRange
+) -> Iterator[tuple[ObjectRef, ByteRange]]:
+    position = 0
+    for ref in references:
+        start = max(0, span.start - position)
+        end = min(ref.size, span.end - position)
+        if start < end:
+            yield ref, ByteRange(start, end)
+        position += ref.size
+        if position >= span.end:
+            break
+
+
+_READ_CACHE_OBJECTS = 4
+_READ_CACHE_BYTES = 4 * 1024 * 1024
+
+
+class SnapshotReader:
+    """Read indexed records using the verified manifest and projection for one operation."""
+
+    def __init__(
+        self, objects: ArchivePort, manifest: SnapshotManifest | RecordManifest,
+        projection: Projection, *, materialized: tuple[bytes, ...] | None = None,
+    ) -> None:
+        self.manifest = manifest
+        self.projection = projection
+        self._objects = objects
+        self._materialized = materialized
+        self._cache: OrderedDict[ObjectRef, bytes] = OrderedDict()
+
+    async def _block(self, ref: ObjectRef) -> bytes:
+        block = self._cache.get(ref)
+        if block is not None:
+            self._cache.move_to_end(ref)
+            return block
+        # A whole-object read verifies its length and digest before it can enter the cache.
+        block = await self._objects.read(ref)
+        if ref.size <= _READ_CACHE_BYTES:
+            self._cache[ref] = block
+            while (
+                len(self._cache) > _READ_CACHE_OBJECTS
+                or sum(key.size for key in self._cache) > _READ_CACHE_BYTES
+            ):
+                self._cache.popitem(last=False)
+        return block
+
+    async def record_bytes(self, record: RecordInfo) -> bytes:
+        records = self.projection.records
+        if not 1 <= record.ordinal <= len(records):
+            raise HubError(ErrorCode.NOT_FOUND)
+        if records[record.ordinal - 1] != record:
+            raise HubError(ErrorCode.INSUFFICIENT_EVIDENCE)
+        if self._materialized is not None:
+            raw = self._materialized[record.ordinal - 1]
+        else:
+            data = bytearray()
+            for ref, local in _object_spans(self.manifest.objects, record.position):
+                block = await self._block(ref)
+                data.extend(memoryview(block)[local.start : local.end])
+            raw = bytes(data)
+        if (
+            len(raw) != record.position.end - record.position.start
+            or self._objects.digest(raw) != record.sha256
+        ):
+            raise HubError(ErrorCode.STORAGE_CORRUPT)
+        return raw
 
 
 class ArchiveService:
@@ -208,22 +282,90 @@ class ArchiveService:
         for reference in references:
             yield await self.objects.read(reference)
 
-    async def manifest(self, snapshot_id: str) -> SnapshotManifest:
+    async def archive_records(self, identity: ContextSourceIdentity) -> RecordManifest:
+        return await self._complete(self._capture_records(identity))
+
+    async def _capture_records(self, identity: ContextSourceIdentity) -> RecordManifest:
+        async with self._lock:
+            key = self.codec.records.source_key(identity)
+            selected = self.sources.open(identity)
+            previous = await self.catalog.latest_record_id(key)
+            async with selected as reader:
+                staged = await self.codec.records.prepare(
+                    reader,
+                    identity,
+                    self.ids.new(),
+                    self.ids.new(),
+                    previous,
+                    self.clock.now(),
+                )
+            # The reader is closed and the whole capture validated before the first publication.
+            for packet in (*staged.objects, staged.manifest_object):
+                if await self._store(packet.data) != packet.reference:
+                    raise HubError(ErrorCode.STORAGE_CORRUPT)
+            manifest = staged.manifest
+            entry = SnapshotEntry(
+                manifest.snapshot_id,
+                key,
+                staged.manifest_object.reference,
+                manifest.captured_at,
+                manifest.evidence.materialized_size,
+                identity,
+            )
+            await self.catalog.commit_records(manifest.source, entry, manifest.previous_snapshot)
+            return manifest
+
+    async def record_view(self, manifest: RecordManifest) -> RecordView:
+        return await self.codec.records.view(manifest, self.objects)
+
+    @staticmethod
+    def select_record_scope(
+        manifest: RecordManifest, last_turns: int | None = None
+    ) -> ContextSelection:
+        info = manifest.evidence
+        return select_recent(
+            manifest.record_count,
+            last_turns=last_turns,
+            prompts=None,
+            representation=info.representation,
+            native_unit=info.selection_unit,
+            coverage_complete=info.coverage_complete,
+            limits=info.limits,
+        )
+
+    async def manifest(self, snapshot_id: str) -> SnapshotManifest | RecordManifest:
         entry = await self.catalog.get_snapshot(snapshot_id)
+        if entry.record_source is not None and entry.manifest.size > MAX_INDEX:
+            raise HubError(ErrorCode.SNAPSHOT_LIMIT)
         manifest = self.codec.decode_manifest(await self.objects.read(entry.manifest))
+        if isinstance(manifest, RecordManifest):
+            if (
+                entry.record_source != manifest.source.identity
+                or manifest.source_key != self.codec.records.source_key(manifest.source.identity)
+            ):
+                raise HubError(ErrorCode.STORAGE_CORRUPT)
+            end = manifest.evidence.materialized_size
+        else:
+            if entry.record_source is not None:
+                raise HubError(ErrorCode.STORAGE_CORRUPT)
+            end = manifest.evidence.complete_end
         if (
             manifest.snapshot_id != snapshot_id
             or manifest.source_key != entry.source_key
-            or manifest.evidence.complete_end != entry.complete_end
+            or end != entry.complete_end
         ):
             raise HubError(ErrorCode.STORAGE_CORRUPT)
         return manifest
 
     async def evidence(
         self, snapshot_id: str
-    ) -> tuple[SnapshotManifest, Projection, tuple[tuple[RecordInfo, bytes], ...]]:
+    ) -> tuple[SnapshotManifest | RecordManifest, Projection, tuple[tuple[RecordInfo, bytes], ...]]:
         """Internal bounded-record evidence; public browsing remains paginated."""
         manifest = await self.manifest(snapshot_id)
+        if isinstance(manifest, RecordManifest):
+            view = await self.record_view(manifest)
+            records_with_lines = zip(view.projection.records, view.lines, strict=True)
+            return manifest, view.projection, tuple(records_with_lines)
         projection = await self._projection(manifest)
         records = []
         for record in projection.records:
@@ -233,21 +375,20 @@ class ArchiveService:
             records.append((record, raw))
         return manifest, projection, tuple(records)
 
+    async def snapshot_reader(self, snapshot_id: str) -> SnapshotReader:
+        manifest = await self.manifest(snapshot_id)
+        if isinstance(manifest, RecordManifest):
+            view = await self.record_view(manifest)
+            return SnapshotReader(self.objects, manifest, view.projection, materialized=view.lines)
+        return SnapshotReader(self.objects, manifest, await self._projection(manifest))
+
     async def record_bytes(self, snapshot_id: str, record: RecordInfo) -> bytes:
         """Verify one indexed record without materializing the whole native log."""
-        manifest = await self.manifest(snapshot_id)
-        projection = await self._projection(manifest)
-        if not 1 <= record.ordinal <= len(projection.records):
-            raise HubError(ErrorCode.NOT_FOUND)
-        if projection.records[record.ordinal - 1] != record:
-            raise HubError(ErrorCode.INSUFFICIENT_EVIDENCE)
-        raw = await self._range(manifest.objects, record.position)
-        if self.objects.digest(raw) != record.sha256:
-            raise HubError(ErrorCode.STORAGE_CORRUPT)
-        return raw
+        reader = await self.snapshot_reader(snapshot_id)
+        return await reader.record_bytes(record)
 
     @staticmethod
-    def overview(manifest: SnapshotManifest) -> SnapshotOverview:
+    def overview(manifest: SnapshotManifest | RecordManifest) -> SnapshotOverview:
         return SnapshotOverview(
             manifest.snapshot_id,
             manifest.source_key,
@@ -311,7 +452,9 @@ class ArchiveService:
         except OSError as exc:
             raise HubError(ErrorCode.STORAGE_UNAVAILABLE) from exc
 
-    async def _projection(self, manifest: SnapshotManifest) -> Projection:
+    async def _projection(self, manifest: SnapshotManifest | RecordManifest) -> Projection:
+        if isinstance(manifest, RecordManifest):
+            return (await self.record_view(manifest)).projection
         try:
             projection = self.codec.decode_projection(await self.objects.read(manifest.projection))
         except HubError as error:
@@ -404,6 +547,8 @@ class ArchiveService:
     async def _capture(self, key: str, source: SourceSession) -> SnapshotManifest:
         previous_entry = await self.catalog.latest(key)
         previous = await self.manifest(previous_entry.snapshot_id) if previous_entry else None
+        if isinstance(previous, RecordManifest):
+            raise HubError(ErrorCode.STORAGE_CORRUPT)
         refs: list[ObjectRef] = []
         async with self.sources.open(source.source_locator) as reader:
             while raw := await reader.read():
@@ -584,16 +729,8 @@ class ArchiveService:
 
     async def _range(self, references: tuple[ObjectRef, ...], span: ByteRange) -> bytes:
         result = bytearray()
-        position = 0
-        for ref in references:
-            stop = position + ref.size
-            start_local = max(0, span.start - position)
-            end_local = min(ref.size, span.end - position)
-            if start_local < end_local:
-                result.extend(await self.objects.read(ref, ByteRange(start_local, end_local)))
-            position = stop
-            if position >= span.end:
-                break
+        for ref, local in _object_spans(references, span):
+            result.extend(await self.objects.read(ref, local))
         if len(result) != span.end - span.start:
             raise HubError(ErrorCode.STORAGE_CORRUPT)
         return bytes(result)
@@ -646,6 +783,18 @@ class ArchiveService:
 
     async def verify(self, snapshot_id: str, *, check_source: bool = False) -> Verification:
         manifest = await self.manifest(snapshot_id)
+        if isinstance(manifest, RecordManifest):
+            await self.record_view(manifest)
+            return Verification(
+                snapshot_id,
+                "integrity_verified",
+                "not_compared" if check_source else "not_checked",
+                summarize_gaps(manifest.gaps),
+                len(manifest.gaps),
+                manifest.evidence.coverage_complete
+                and not manifest.evidence.limits
+                and not any(g.blocking for g in manifest.gaps),
+            )
         raw = await self.objects.digest_parts(manifest.objects)
         if raw.sha256 != manifest.evidence.sha256 or raw.size != manifest.evidence.observation.size:
             raise HubError(ErrorCode.STORAGE_CORRUPT)

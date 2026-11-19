@@ -11,6 +11,7 @@ from agent_context_hub.domain.browsing import (
     SearchPage,
 )
 from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.domain.record_snapshots import RecordManifest
 
 from .archives import ArchiveService
 
@@ -22,15 +23,6 @@ class TextFields(Protocol):
 class BrowseService:
     def __init__(self, archives: ArchiveService, fields: TextFields) -> None:
         self.archives, self.fields = (archives, fields)
-
-    async def _records(self, snapshot: str, branch: str) -> tuple[RecordInfo, ...]:
-        manifest = await self.archives.manifest(snapshot)
-        projection = await self.archives._projection(manifest)
-        return tuple(
-            r
-            for r in branch_records(projection, branch)
-            if any(p.kind in ORDINARY_KINDS for p in r.parts)
-        )
 
     async def search(
         self,
@@ -47,7 +39,14 @@ class BrowseService:
             query_hash = self.archives.objects.digest(query.encode("utf-8"))
         except UnicodeEncodeError as exc:
             raise HubError(ErrorCode.INVALID_INPUT) from exc
-        records = await self._records(snapshot, branch)
+        reader = await self.archives.snapshot_reader(snapshot)
+        records = branch_records(reader.projection, branch)
+        scope: str
+        if isinstance(reader.manifest, RecordManifest):
+            scope = reader.manifest.evidence.representation
+        else:
+            scope = "ordinary_native_string_values"
+            records = tuple(r for r in records if any(p.kind in ORDINARY_KINDS for p in r.parts))
         current = cursor or SearchCursor(snapshot, branch, query_hash, 0)
         if (
             (current.snapshot_id, current.branch, current.query_sha256)
@@ -62,7 +61,7 @@ class BrowseService:
         for index in range(current.record_index, len(records)):
             record = records[index]
             evidence = RecordPointer(snapshot, record.ordinal, record.sha256)
-            raw = await self.archives.record_bytes(snapshot, record)
+            raw = await reader.record_bytes(record)
             scanned += 1
             scanned_bytes += len(raw)
             match_index = 0
@@ -81,6 +80,7 @@ class BrowseService:
                                 scanned,
                                 len(records),
                                 False,
+                                scope=scope,
                             )
                         start = max(0, found - 80)
                         hits.append(
@@ -107,5 +107,8 @@ class BrowseService:
                     scanned,
                     len(records),
                     False,
+                    scope=scope,
                 )
-        return SearchPage(snapshot, branch, tuple(hits), None, scanned, len(records), True)
+        return SearchPage(
+            snapshot, branch, tuple(hits), None, scanned, len(records), True, scope=scope
+        )

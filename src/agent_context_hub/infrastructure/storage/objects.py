@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import os
 from pathlib import Path
 
 from agent_context_hub.domain.errors import ErrorCode, HubError
@@ -21,7 +22,10 @@ class FileObjects:
 
     def _read(self, reference: ObjectRef, byte_range: ByteRange | None) -> bytes:
         try:
-            data = self._path(reference).read_bytes()
+            with self._path(reference).open("rb") as stream:
+                if os.fstat(stream.fileno()).st_size != reference.size:
+                    raise HubError(ErrorCode.STORAGE_CORRUPT)
+                data = stream.read(reference.size + 1)
         except OSError as exc:
             raise HubError(ErrorCode.STORAGE_CORRUPT) from exc
         if len(data) != reference.size or hashlib.sha256(data).hexdigest() != reference.sha256:

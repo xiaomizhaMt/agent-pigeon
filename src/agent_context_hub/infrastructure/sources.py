@@ -6,21 +6,25 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
+from typing import overload
 from urllib.parse import unquote, urlsplit
 
-from agent_context_hub.adapters.claude import ClaudeRecords
-from agent_context_hub.adapters.codex import CodexRecords
 from agent_context_hub.adapters.records import (
     MAX_RECORD_BYTES,
-    obj,
-    project_records,
     strict_json,
     text,
 )
-from agent_context_hub.application.core_ports import SourceReader
+from agent_context_hub.application.core_ports import (
+    FileSourceReader,
+    RecordSourceReader,
+    SourceReader,
+)
 from agent_context_hub.domain.archive import Discovery, DiscoveryIssue, FileObservation, Projection
+from agent_context_hub.domain.endpoints import ContextSourceIdentity
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.models import NativeIdentity, ProjectKey, SourceSession
+from agent_context_hub.endpoints.registry import EndpointRegistry, builtins
+from agent_context_hub.endpoints.shared.jsonl import project_records
 from agent_context_hub.infrastructure.runtime.paths import normalized_project
 from agent_context_hub.infrastructure.runtime.source_files import (
     observe_file,
@@ -36,12 +40,14 @@ class LocalSources:
         *,
         home: Path | None = None,
         forbidden: Path | None = None,
+        registry: EndpointRegistry | None = None,
     ) -> None:
         user_home = home or Path.home()
-        self.roots = roots or (
-            str(user_home / ".codex" / "sessions"),
-            str(user_home / ".codex" / "archived_sessions"),
-            str(user_home / ".claude" / "projects"),
+        self.registry = registry if registry is not None else builtins()
+        self.roots = roots or tuple(
+            str(path)
+            for provider in self.registry.files.values()
+            for path in provider.default_roots(user_home)
         )
         self.forbidden = forbidden
 
@@ -71,8 +77,7 @@ class LocalSources:
         session_id = None
         session_ids: list[str] = []
         cwd = None
-        title = None
-        agent_name = None
+        labels: dict[str, str | None] = {}
         source_format = None
         # Bounded line buffers; scan metadata without retaining message bodies.
         with shared_read(path) as stream:
@@ -91,45 +96,35 @@ class LocalSources:
                     value = strict_json(raw)
                 except ValueError, RecursionError:
                     continue
-                if value.get("type") == "session_meta":
-                    payload = obj(value.get("payload"))
-                    candidate = text(payload.get("id", payload.get("session_id")))
-                    if candidate:
-                        if source_format not in (None, "codex") or session_id not in (
-                            None,
-                            candidate,
-                        ):
-                            raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
-                        session_id, source_format = candidate, "codex"
-                        if candidate not in session_ids:
-                            session_ids.append(candidate)
-                        cwd = text(payload.get("cwd")) or cwd
-                elif isinstance(value.get("sessionId"), str) and "type" in value:
-                    candidate = text(value.get("sessionId"))
-                    if source_format not in (None, "claude"):
-                        raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
-                    if not candidate:
+                for name, provider in self.registry.files.items():
+                    header = provider.header(value)
+                    if header is None:
                         continue
-                    session_id, source_format = candidate, "claude"
-                    if candidate not in session_ids:
-                        session_ids.append(candidate)
-                    cwd = text(value.get("cwd")) or cwd
-                    if value.get("type") == "custom-title":
-                        title = text(value.get("customTitle"))
-                    if value.get("type") == "agent-name":
-                        agent_name = text(value.get("agentName"))
+                    if source_format not in (None, name):
+                        raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
+                    if not header.session_id:
+                        continue
+                    if not provider.multiple_session_ids and session_id not in (
+                        None,
+                        header.session_id,
+                    ):
+                        raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
+                    session_id, source_format = header.session_id, name
+                    if session_id not in session_ids:
+                        session_ids.append(session_id)
+                    cwd = header.cwd or cwd
+                    if header.rename is not None:
+                        field, value_text = header.rename
+                        labels[field] = value_text
         if not session_id or not source_format:
             raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
-        if source_format == "codex":
-            # Read only a nearby native index; never search the entire user profile.
-            for parent in path.parents:
-                if parent.name in ("sessions", "archived_sessions"):
-                    title = self._codex_title(parent.parent / "session_index.jsonl", session_id)
-                    break
+        title = self.registry.file(source_format).title(
+            path, session_id, labels.get("title") or labels.get("agent_name"), self._codex_title
+        )
         return SourceSession(
             NativeIdentity(source_format, session_id),
             normalized_project(cwd) if cwd and Path(cwd).is_absolute() else ProjectKey("unknown"),
-            title or agent_name,
+            title,
             str(path),
             source_format,
             tuple(session_ids),
@@ -219,18 +214,30 @@ class LocalSources:
 
         return await asyncio.to_thread(discover)
 
-    def open(self, locator: str) -> AbstractAsyncContextManager[SourceReader]:
+    @overload
+    def open(self, locator: str) -> AbstractAsyncContextManager[FileSourceReader]: ...
+
+    @overload
+    def open(
+        self, locator: ContextSourceIdentity
+    ) -> AbstractAsyncContextManager[RecordSourceReader]: ...
+
+    def open(
+        self, locator: str | ContextSourceIdentity
+    ) -> AbstractAsyncContextManager[SourceReader]:
+        if isinstance(locator, ContextSourceIdentity):
+            return self.registry.records(locator).open(locator.native_id)
         return open_bounded(str(self._path(locator)))
 
     async def observe(self, locator: str) -> FileObservation:
         return await observe_file(str(self._path(locator)))
 
     async def project(self, source: SourceSession, chunks: AsyncIterator[bytes]) -> Projection:
-        if source.source_format == "codex":
-            return await project_records(source, chunks, CodexRecords())
-        if source.source_format == "claude":
-            return await project_records(source, chunks, ClaudeRecords())
-        raise HubError(ErrorCode.UNSUPPORTED_FORMAT)
+        parser = self.registry.file(source.source_format).parser
+        return await project_records(source, chunks, parser)
+
+    def tool_starts_turn(self, source: SourceSession, raw: bytes) -> bool:
+        return self.registry.file(source.source_format).tool_starts_turn(raw)
 
     def dependency_path(
         self, source: SourceSession, locator: str, session_id: str | None = None
@@ -243,29 +250,8 @@ class LocalSources:
             if os.name == "nt" and len(locator) > 2 and locator[0] == "/" and locator[2] == ":":
                 locator = locator[1:]
         path = self._path(locator)
-        session_path = Path(source.source_locator)
-        if source.source_format == "claude":
-            observed = source.session_ids or (source.identity.session_id,)
-            owner = session_id or (observed[0] if len(observed) == 1 else None)
-            if (
-                owner is None
-                or owner not in observed
-                or owner in (".", "..")
-                or any(c in owner for c in "/\\:")
-            ):
-                raise HubError(ErrorCode.PATH_UNAVAILABLE)
-            allowed = session_path.parent / owner / "tool-results"
-            base = session_path.parent
-        else:
-            homes = [
-                p.parent
-                for p in session_path.parents
-                if p.name in ("sessions", "archived_sessions")
-            ]
-            if not homes:
-                raise HubError(ErrorCode.PATH_UNAVAILABLE)
-            allowed = homes[0] / "attachments"
-            base = homes[0]
+        provider = self.registry.file(source.source_format)
+        base, allowed = provider.dependency_roots(source, session_id)
         # resolve handles traversal/junction escape. No network fetch or generic paths in prose.
         if not allowed.resolve().is_relative_to(base) or not path.is_relative_to(allowed.resolve()):
             raise HubError(ErrorCode.PATH_UNAVAILABLE)

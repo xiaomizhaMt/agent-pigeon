@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from .endpoints import ContextSourceIdentity
 from .errors import ErrorCode, HubError
 from .models import ByteRange, ObjectRef, RecordKind, SourceSession
 
@@ -121,6 +122,7 @@ class SnapshotEntry:
     manifest: ObjectRef
     captured_at: float
     complete_end: int
+    record_source: ContextSourceIdentity | None = None
 
 
 @dataclass(frozen=True)

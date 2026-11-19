@@ -60,6 +60,9 @@ def instructions_snapshot(attachment: dict[str, object]) -> bool:
 
 
 class ClaudeRecords:
+    def session_identifier(self, value: dict[str, object]) -> object:
+        return value.get("sessionId")
+
     def interpret(self, value: dict[str, object], ordinal: int) -> Interpretation:
         kind = value.get("type")
         parts: list[ContentPart] = []
