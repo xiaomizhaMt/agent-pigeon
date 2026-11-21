@@ -6,6 +6,9 @@ import xml.etree.ElementTree as ET
 from typing import cast
 
 from agent_context_hub.domain.message_routes import (
+    INTERRUPTED_REASONS,
+    PERMIT_CLAUDE_CLI,
+    POSSIBLE_INTERRUPTION,
     CallerOrigin,
     OriginKind,
     ReplyGroup,
@@ -18,6 +21,7 @@ from agent_context_hub.domain.message_routes import (
 from .codex_delegation import unbubble
 from .compact_peer import memory_citation_span
 from .route_envelope import digest, extract_peer
+from .version_numbers import same_version
 
 Record = tuple[dict[str, object], dict[str, object]]
 
@@ -375,6 +379,124 @@ def claude_input_count(rows: tuple[Record, ...], root: str) -> int:
     return len(found)
 
 
+def _codex_interruption(
+    task: RouteTask, rows: tuple[Record, ...], root: str | None, native_input: str | None
+) -> str | None:
+    seen_input = aborted = completed = resumed = False
+    anchor_size = task.anchor.get("size")
+    for record, proof in rows:
+        payload = obj(record.get("payload"))
+        if (
+            record.get("type") == "response_item" and native_input
+            and payload.get("id") == native_input
+        ):
+            seen_input = True
+        if record.get("type") != "event_msg":
+            continue
+        turn, event = payload.get("turn_id"), payload.get("type")
+        if root and turn == root:
+            if event == "task_complete":
+                completed = True
+            elif event == "turn_aborted" and seen_input:
+                aborted = True
+        elif event == "task_started" and isinstance(turn, str) and turn:
+            start = proof.get("start")
+            if (
+                type(start) is int and type(anchor_size) is int and start >= anchor_size
+                and (native_input is None or seen_input)
+                and unparented_resume(obj(payload.get("turn_attribution")), turn)
+            ):
+                resumed = True
+    if completed:
+        return None
+    if aborted:
+        return "native_round_aborted"
+    return POSSIBLE_INTERRUPTION if resumed else None
+
+
+def _claude_interruption(
+    task: RouteTask, rows: tuple[Record, ...], root: str, native_input: str
+) -> str | None:
+    branch: set[str] = set()
+    api_errors: set[str] = set()
+    versioned_errors: set[str] = set()
+    retried: set[str] = set()
+    ends: set[str] = set()
+    hooks: set[str] = set()
+    peer_root = seen_input = False
+    last_assistant: str | None = None
+    version = task.anchor.get(PERMIT_CLAUDE_CLI)
+    for record, _ in rows:
+        if record.get("sessionId") != task.receiver.native_id or record.get("isSidechain") is True:
+            continue
+        uid, parent = record.get("uuid"), record.get("parentUuid")
+        if not isinstance(uid, str) or not uid:
+            continue
+        if uid in branch:
+            return None
+        if uid == root and claude_prompt(record):
+            branch.add(root)
+            peer_root = obj(record.get("origin")).get("kind") == "peer"
+            seen_input = native_input == root
+            continue
+        if not isinstance(parent, str) or parent not in branch:
+            continue
+        if claude_prompt(record):
+            if (
+                parent in versioned_errors and record.get("isSidechain") is False
+                and not record.get("isMeta") and "turnCompanion" not in record
+                and not record.get("isCompactSummary")
+                and obj(record.get("origin")).get("kind") == "human"
+                and same_version(version, record.get("version"))
+            ):
+                retried.add(parent)
+            continue  # A successor prompt begins a different branch for reply observation.
+        branch.add(uid)
+        seen_input = seen_input or uid == native_input
+        message = obj(record.get("message"))
+        if record.get("type") == "assistant" and message.get("role") == "assistant":
+            last_assistant = uid
+            if message.get("stop_reason") == "end_turn":
+                ends.add(uid)
+            error = record.get("error")
+            if (
+                seen_input and record.get("isSidechain") is False
+                and record.get("isApiErrorMessage") is True
+                and message.get("model") == "<synthetic>"
+                and isinstance(error, str) and error.strip()
+            ):
+                api_errors.add(uid)
+                if same_version(version, record.get("version")):
+                    versioned_errors.add(uid)
+        elif (
+            record.get("type") == "system" and record.get("subtype") == "stop_hook_summary"
+            and record.get("preventedContinuation") is False
+        ):
+            hooks.add(parent)
+    if not ends.isdisjoint(hooks):
+        return None
+    if peer_root and last_assistant in retried:
+        return "native_round_api_error"
+    return POSSIBLE_INTERRUPTION if api_errors else None
+
+
+def _interruption_reason(
+    task: RouteTask, rows: tuple[Record, ...], root: str | None, native_input: str | None,
+    mode: str | None,
+) -> str | None:
+    if not task.tracks_interruption or task.state != "awaiting_reply" or not task.permit_id:
+        return None
+    if task.receiver.endpoint == "codex":
+        reason = _codex_interruption(task, rows, root, native_input)
+    elif root and native_input:
+        reason = _claude_interruption(task, rows, root, native_input)
+    else:
+        return None
+    if reason in INTERRUPTED_REASONS and not task.may_close_round(root, native_input, mode):
+        return None
+    return reason
+
+
 def observe_rounds(
     tasks: tuple[RouteTask, ...], rows: tuple[Record, ...], now: float
 ) -> tuple[RouteObservation, ...]:
@@ -398,9 +520,17 @@ def observe_rounds(
             continue
         found = matches.get(task.request_id)
         if found is None:
-            result.append(
-                RouteObservation(task.request_id, task.state, task.reason or "native_input_pending")
-            )
+            hint = _interruption_reason(task, rows, None, None, None)
+            pending_reason = hint or task.reason or "native_input_pending"
+            if pending_reason == POSSIBLE_INTERRUPTION:
+                result.append(
+                    RouteObservation(
+                        task.request_id, task.state, pending_reason, task.native_round,
+                        task.native_input, task.actual_mode,
+                    )
+                )
+            else:
+                result.append(RouteObservation(task.request_id, task.state, pending_reason))
             continue
         root, native_input, mode = found
         members = tuple(
@@ -449,11 +579,12 @@ def observe_rounds(
             )
             continue
         if final is None:
+            reason = _interruption_reason(task, rows, root, native_input, mode)
             result.append(
                 RouteObservation(
                     task.request_id,
-                    "awaiting_reply",
-                    "native_end_pending",
+                    "abandoned" if reason in INTERRUPTED_REASONS else "awaiting_reply",
+                    reason or "native_end_pending",
                     root,
                     native_input,
                     mode,

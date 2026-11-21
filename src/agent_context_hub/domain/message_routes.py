@@ -13,6 +13,10 @@ MAX_MESSAGE_BYTES = 16_384
 MAX_PAGE_BYTES = 16384
 CHAIN_BATCH = 12
 RECEIVER_CLAIM_SECONDS = 2.0
+ROUND_CLOSURE_POLICY = "_ach_round_closure_policy"
+PERMIT_CLAUDE_CLI = "_ach_permit_claude_cli_version"
+POSSIBLE_INTERRUPTION = "native_interruption_possible"
+INTERRUPTED_REASONS = frozenset({"native_round_aborted", "native_round_api_error"})
 
 
 class RouteError(Exception):
@@ -188,7 +192,41 @@ class RouteTask:
     member_anchors: tuple[dict[str, object], ...] = ()
     receiver_result: tuple[str, str | None] | None = None
 
+    @property
+    def tracks_interruption(self) -> bool:
+        policy = self.anchor.get(ROUND_CLOSURE_POLICY)
+        return type(policy) is int and policy == 1
+
+    def has_window(self, evidence: tuple[dict[str, object], ...]) -> bool:
+        for item in evidence:
+            ref = item.get("window_object")
+            start, end = item.get("start"), item.get("end")
+            if (
+                item.get("session_id") == self.receiver.session_id
+                and item.get("native_generation") == self.receiver.generation
+                and type(start) is int and type(end) is int and 0 <= start < end
+                and isinstance(ref, dict) and type(ref.get("size")) is int
+                and ref.get("size") == end - start
+                and isinstance(ref.get("sha256"), str) and len(ref["sha256"]) == 64
+                and all(c in "0123456789abcdef" for c in ref["sha256"])
+            ):
+                return True
+        return False
+
+    def may_close_round(self, root: str | None, item: str | None, mode: str | None) -> bool:
+        return (
+            self.tracks_interruption and self.state == "awaiting_reply"
+            and self.permit_id is not None and self.reply_group_id is None
+            and bool(root and item) and mode in ("queue", "insert")
+            and (root, item, mode) == (self.native_round, self.native_input, self.actual_mode)
+            and self.has_window(self.source_evidence)
+        )
+
     def public(self) -> dict[str, object]:
+        hint = self.state == "awaiting_reply" and self.reason == POSSIBLE_INTERRUPTION
+        reason = self.reason
+        if hint:
+            reason = "native_end_pending" if self.native_input else "native_input_pending"
         return {
             "receipt_version": 2,
             "request_id": self.request_id,
@@ -202,7 +240,8 @@ class RouteTask:
             "effective_mode": self.actual_mode,
             "enqueue_sequence": self.sequence,
             "state": self.state,
-            "reason": self.reason,
+            "reason": reason,
+            **({"interruption_hint": "possible"} if hint else {}),
             "origin_candidates": list(self.origin_candidates),
             "native_turn_id": self.native_round,
             "native_root_id": self.native_input,
@@ -254,6 +293,12 @@ class RouteObservation:
     actual_mode: str | None = None
     final: ReplyGroup | None = None
     evidence: tuple[dict[str, object], ...] = ()
+
+    @property
+    def closes_interrupted_round(self) -> bool:
+        return (
+            self.state == "abandoned" and self.reason in INTERRUPTED_REASONS and self.final is None
+        )
 
 
 @dataclass(frozen=True)

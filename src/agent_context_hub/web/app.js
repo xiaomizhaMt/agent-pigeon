@@ -1228,7 +1228,16 @@ const TASK_REASON = {
   user_abandoned: "你放弃了这条任务；Hub 不再等它的回复",
   sender_abandoned: "发送方已放弃；不撤回、不退回次数，Hub 不再等它的回复",
   sender_abandon_requires_unknown: "发送方只能放弃自己结果不明的任务",
+  native_round_aborted: "对方这次处理已中止，Hub 结束等待；不重发、不退回次数，原回执保留",
+  native_round_api_error: "对方这次处理因接口报错中断，Hub 结束等待；不重发、不退回次数，原回执保留",
 };
+
+// Ended by the receiver's own interruption evidence, not by anyone's 放弃.
+const TASK_INTERRUPTED = {
+  native_round_aborted: ["对方处理已中止", "plain"],
+  native_round_api_error: ["对方处理报错中断", "plain"],
+};
+const possiblyInterrupted = (task) => task.state === "awaiting_reply" && task.interruption_hint === "possible";
 
 const NOTICE_STATE = {
   not_needed: ["不需要通知", "plain"],
@@ -1635,6 +1644,10 @@ function messagingIssues(view) {
       issues.push({ label: "没有发出", tone: "warn", target: `task-${task.request_id}`,
         title: `${name(task.sender)}发给${name(task.receiver)}的一条任务没有发出`,
         text: `${reasonText(task.reason)}。需要的话，发送方可以换一个新的任务键再发。` });
+    } else if (possiblyInterrupted(task)) {
+      issues.push({ label: "可能中断", tone: "warn", target: `task-${task.request_id}`,
+        title: `${name(task.sender)}发给${name(task.receiver)}的一条任务，对方处理可能被打断了`,
+        text: "Hub 仍在等它的回复，只凭这个迹象不会结束等待；它结束前，后面用排队方式发给这个对话的任务会等它。可以先打开对方对话看看，再决定是否放弃。" });
     }
     if (task.reply_group_id && (task.reply_notice_state === "unknown" || task.reply_notice_state === "not_sent")) {
       issues.push({ label: "通知没送到", tone: "warn", target: `reply-${task.reply_group_id}`,
@@ -1837,8 +1850,9 @@ function queueCard(view, group) {
 }
 
 function taskRow(view, task) {
-  const [label, tone] = task.reason === "sender_abandoned" && task.state === "abandoned"
-    ? ["发送方已放弃", "plain"] : TASK_STATE[task.state] || [task.state, "plain"];
+  const [label, tone] = task.state === "abandoned" && task.reason === "sender_abandoned" ? ["发送方已放弃", "plain"]
+    : task.state === "abandoned" && TASK_INTERRUPTED[task.reason] ? TASK_INTERRUPTED[task.reason]
+    : TASK_STATE[task.state] || [task.state, "plain"];
   const sender = view.peers.get(task.sender.session_id) || task.sender;
   const sub = [
     task.ordering_barrier && !TASK_ENDED.has(task.state)
@@ -1864,6 +1878,13 @@ function taskRow(view, task) {
     const [notice, noticeTone] = NOTICE_STATE[task.reply_notice_state] || [task.reply_notice_state, "plain"];
     main.append(h("div", { class: "row-sub" }, jumpLink(`reply-${task.reply_group_id}`, task.reply_state === "available_shared" ? "查看共用回复" : "查看回复"),
       " · 结果通知：", badge(notice, noticeTone)));
+  }
+  if (possiblyInterrupted(task)) {
+    main.append(callout("warn", "对方这次处理可能被打断了",
+      "Hub 仍在等它的回复，只凭这个迹象不会结束等待。可以先打开对方对话看看：如果那一轮确实没有接着做完，再决定是否放弃。放弃不撤回可能已送出的消息，也不退回次数。"));
+  }
+  if (task.state === "abandoned" && TASK_INTERRUPTED[task.reason]) {
+    main.append(h("div", { class: "row-sub", text: "Hub 按对方这次处理本身的中断记录结束了等待，不跟到续跑或重试后的新处理里去取回复。需要的话，请看对方对话里后来的结果。" }));
   }
   if (task.state === "not_sent") {
     main.append(h("div", { class: "row-sub", text: "这条确实没有写出。需要再次提交时可用新键；Hub 不会自动重试，原记录保留。" }));

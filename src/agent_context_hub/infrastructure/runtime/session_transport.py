@@ -7,7 +7,13 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import cast
 
-from agent_context_hub.adapters.message_rounds import claude_input, codex_input, observe_rounds
+from agent_context_hub.adapters.message_rounds import (
+    Record,
+    claude_input,
+    codex_input,
+    observe_rounds,
+)
+from agent_context_hub.domain.errors import HubError
 from agent_context_hub.domain.message_routes import (
     NativeRoute,
     ReplyNotice,
@@ -250,6 +256,21 @@ class NativeSessionTransport:
             return RouteAttempt("unknown", "native_result_unrecognized")
         return RouteAttempt(state, reason if isinstance(reason, str) else None)
 
+    async def _observation_window(
+        self, receiver: RouteSession, data: tuple[Record, ...]
+    ) -> dict[str, object]:
+        if self.objects is None:
+            raise RouteError("native_evidence_unavailable")
+        raw = await asyncio.to_thread(evidence_window, receiver, data)
+        stored = await self.objects.put(raw)
+        return {
+            "window_object": asdict(stored),
+            "start": data[0][1]["start"],
+            "end": data[-1][1]["end"],
+            "session_id": receiver.session_id,
+            "native_generation": receiver.generation,
+        }
+
     async def observe(self, tasks: tuple[RouteTask, ...]) -> tuple[RouteObservation, ...]:
         by_source: dict[tuple[str, str, str, int | None], list[RouteTask]] = {}
         for task in tasks:
@@ -274,37 +295,58 @@ class NativeSessionTransport:
                 earliest = min(group, key=lambda t: cast(int, t.anchor.get("size", 0)))
                 data = await asyncio.to_thread(records, earliest.receiver, earliest.anchor)
                 observed = observe_rounds(tuple(group), data, time.time())
-                newly_proven = any(
-                    item.final is not None
+                originals = {t.request_id: t for t in group}
+                first_inputs_or_replies = {
+                    item.request_id
+                    for item in observed
+                    if item.final is not None
                     or (
                         item.native_input is not None
-                        and next(t for t in group if t.request_id == item.request_id).native_input
-                        is None
+                        and originals[item.request_id].native_input is None
                     )
-                    for item in observed
-                )
+                }
+                closing = any(item.closes_interrupted_round for item in observed)
                 window: dict[str, object] | None = None
-                if newly_proven:
-                    if self.objects is None:
-                        raise RouteError("native_evidence_unavailable")
-                    raw = await asyncio.to_thread(evidence_window, earliest.receiver, data)
-                    stored = await self.objects.put(raw)
-                    window = {
-                        "window_object": asdict(stored),
-                        "start": data[0][1]["start"],
-                        "end": data[-1][1]["end"],
-                        "session_id": earliest.receiver.session_id,
-                        "native_generation": earliest.receiver.generation,
-                    }
+                window_error: str | None = None
+                if first_inputs_or_replies or closing:
+                    try:
+                        window = await self._observation_window(earliest.receiver, data)
+                    except (HubError, OSError, ValueError, RouteError) as error:
+                        if not closing:
+                            raise
+                        window_error = (
+                            error.code
+                            if isinstance(error, RouteError)
+                            else "native_evidence_unavailable"
+                        )
                 for item in observed:
-                    original = next(t for t in group if t.request_id == item.request_id)
+                    original = originals[item.request_id]
+                    if window_error is not None:
+                        if item.closes_interrupted_round:
+                            # Preserve delivery proof until the closing window can be stored.
+                            results.append(
+                                RouteObservation(
+                                    original.request_id, original.state, original.reason,
+                                    original.native_round, original.native_input,
+                                    original.actual_mode,
+                                )
+                            )
+                            continue
+                        if item.request_id in first_inputs_or_replies:
+                            results.append(
+                                RouteObservation(item.request_id, "unknown", window_error)
+                            )
+                            continue
                     if (
                         item.state == "delivering"
                         and original.permit_at is not None
                         and time.time() > original.permit_at + 5
                     ):
                         item = replace(item, state="unknown", reason="receiver_result_missing")
-                    if window is not None and item.native_input is not None:
+                    if (
+                        window is not None and item.native_input is not None
+                        and (first_inputs_or_replies or item.closes_interrupted_round)
+                    ):
                         item = replace(item, evidence=(window,))
                         if item.final is not None:
                             item = replace(

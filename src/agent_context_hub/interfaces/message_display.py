@@ -75,6 +75,11 @@ def task_view(
     if state == "abandoned" and reason == "sender_abandoned":
         view["status"] = "发送方已放弃"
         view["note"] = "这条任务不再阻挡后续消息；不撤回、不退还次数，也不重发原消息。"
+    if state == "abandoned" and reason in ("native_round_aborted", "native_round_api_error"):
+        view["status"] = (
+            "对方处理已中止" if reason == "native_round_aborted" else "对方处理报错中断"
+        )
+        view["note"] = "Hub 已结束等待。原许可和已用次数保留，任务可能已经执行。"
     if reason not in (None, "native_end_pending", "native_mode_changed"):
         view["reason"] = reason
     barrier = task.get("ordering_barrier")

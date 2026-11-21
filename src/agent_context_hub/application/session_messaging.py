@@ -9,6 +9,7 @@ from typing import cast
 
 from agent_context_hub.domain.message_routes import (
     RECEIVER_CLAIM_SECONDS,
+    ROUND_CLOSURE_POLICY,
     CallerOrigin,
     ChainOrigin,
     ReplyGroup,
@@ -200,7 +201,7 @@ class SessionMessaging:
             envelope,
             self.clock.now(),
             origin_candidates=candidates,
-            anchor=anchor,
+            anchor={**anchor, ROUND_CLOSURE_POLICY: 1},
             member_anchors=await self.human_observer.anchors((caller.session, receiver))
             if self.human_observer is not None and chain is not None
             else (),
@@ -501,14 +502,22 @@ class SessionMessaging:
             task = await self.ledger.get(result.request_id)
             if task.state in TERMINAL:
                 continue
+            before = pending.get(task.request_id)
             if result.state == "unknown" and result.reason == "receiver_result_missing":
-                before = pending.get(task.request_id)
                 if (
                     before is None or before.revision != task.revision
                     or task.state != "delivering" or task.permit_id != before.permit_id
                     or task.receiver_result is not None
                 ):
                     continue
+            if result.closes_interrupted_round and (
+                before is None or before.revision != task.revision
+                or not task.may_close_round(
+                    result.native_round, result.native_input, result.actual_mode
+                )
+                or not task.has_window(result.evidence)
+            ):
+                continue
             if result.final is not None:
                 groups[result.final.reply_group_id] = result.final
                 await self.ledger.update(

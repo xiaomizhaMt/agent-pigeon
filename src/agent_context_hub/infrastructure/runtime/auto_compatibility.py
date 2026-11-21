@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import Any, cast
 
 from agent_context_hub.adapters.qualification_ticket import signed_ticket
+from agent_context_hub.adapters.version_numbers import same_version
 from agent_context_hub.domain.errors import HubError
 from agent_context_hub.domain.message_routes import (
+    PERMIT_CLAUDE_CLI,
     NativeRoute,
     ReceiverLeaseV2,
     ReplyNotice,
@@ -597,6 +599,10 @@ class AutoQualificationGuard:
                 raise RouteError("receiver_identity_waiting")
             proof = entry["proof"]
             self._proof_live(proof)
+            if isinstance(item, RouteTask) and item.tracks_interruption and action == "send":
+                cli_version = proof["cli"].get("version")
+                if same_version(cli_version, entry.get("registry_version")):
+                    anchor = {**anchor, PERMIT_CLAUDE_CLI: cli_version}
         ticket = {
             "generation": self.active.identifier,
             "session_id": session.session_id,
