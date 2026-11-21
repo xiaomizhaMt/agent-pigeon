@@ -40,7 +40,7 @@ scripts/run_hub.py mcp --messaging-endpoint claude
 | 全部来源（只读，分页） | `GET /v1/sources?limit=&cursor=` |
 | 快照概况、浏览、检索 | `GET /v1/archive/snapshots/{id}`、`POST /v1/archive/browse`、`POST /v1/search` |
 | 原文指针字节页 | `GET /v1/archive/snapshots/{id}/records/{序号}?sha256=…&offset=…`；dependencies、gaps、branches 分页和 verify 同理 |
-| 传话排查 | `/v2/messaging/status`、`sessions`、`tasks`、`chains`、`replies/{reply_group_id}`，以及未发取消、放弃、重置链额度 |
+| 传话排查 | `/v2/messaging/status`、`sessions`、`tasks`、`chains`、`replies/{reply_group_id}`，以及未发取消和放弃。旧的链续行接口返回 `410 retired_api`，见 [兼容与旧内容](legacy.md#任务链不再限制次数) |
 
 面板分为传话、原文、来源、服务四页，都只调用上表的接口。来源页和服务页没有写操作。页面可见时每 5 秒刷新服务状态，传话页另外刷新传话状态。每项决定都提交页面所显示的版本，版本过期时提示并重新读取。
 

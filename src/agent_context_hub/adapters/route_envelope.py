@@ -123,7 +123,7 @@ class MessageRouteCodec:
 
     def human_chain(self, caller: CallerOrigin) -> str:
         # Keep existing human chain IDs. Namespace new automatic roots separately;
-        # repeat calls in one native root share its 12-dispatch budget.
+        # repeat calls from one native root belong to the same chain.
         if caller.kind == "automatic":
             return digest(canonical([
                 "automatic", caller.session.session_id, caller.session.generation, caller.root_id,
@@ -151,7 +151,7 @@ class MessageRouteCodec:
             check_submission_size(target, result, value.delivery_mode)
             if value.delivery_mode == "insert":
                 # The idle-target path uses the larger start-turn request. Validate
-                # it before reserving quota, not after the once-only permit is issued.
+                # the request before admission and one-time permit issuance.
                 check_submission_size(target, result, "queue")
         return result
 

@@ -16,7 +16,48 @@
 
 `inventory` 这个命令名还在，但现在只读列出传话目录里的对话及接收端状态，不再调用旧的清单接口。
 
-移除这些功能时没有删除它们留下的数据。读法见下一节；数据库升级对旧记录做过的处理见 [数据库升级对旧记录做了什么](#数据库升级对旧记录做了什么)。
+移除这些功能时没有删除它们留下的数据。读法见 [旧数据的只读导出](#旧数据的只读导出)；数据库升级对旧记录做过的处理见 [数据库升级对旧记录做了什么](#数据库升级对旧记录做了什么)。
+
+## 任务链不再限制次数
+
+以前每条任务链有次数上限：每期 12 次，链上有人亲自发消息就重新算成 12 次，面板上也能手动重置或续行。现在不再限制次数，这些规则一并停用。
+
+- **续行接口**：`POST /v2/messaging/chains/{id}/continue` 照旧先过面板认证（同源、cookie、CSRF），然后返回 `410 {"code":"retired_api","replacement":null}`，不写任何记录。
+- **人工输入**。派发时仍会核验调用方的来源。后台另行记录人工输入供排查，记录失败时收发照常。
+- **接口字段**保留了原键名。读取这些字段的客户端应识别以下取值。
+  - 任务链的 `budget_mode` 为 `unlimited`，`limit`、`remaining`、`available_to_reserve` 为 `null`；
+  - `reserved`、`used`、`used_total` 是实际计数，`used` 是这条链已经签发的许可数；
+  - `budget_epoch`、`epoch_used_base`、`used_in_epoch`、`last_reset` 只是历史记录；
+  - `/v2/messaging/status` 的 `budget_policy` 为 `{"mode":"unlimited"}`。
+- **数据库**：没有新的数据库升级，旧列和 012 加的表都保留。新链的 `dispatch_limit` 照旧写 12，只是为了满足 011 的约束，入队和签发都不读它。
+- **旧版暂停的任务**：升级后第一次启动时，服务在恢复步骤里把因次数用完而暂停、还没有许可的任务，按原来的请求号和顺序放回队列，并记一条预留，不改正文、目标和链。之后照常经过来源、目标、前序和资格的核对。再启动不会重复处理，别的原因停住的任务也不动。核对不上的仍显示「旧版额度暂停」，不会自动发出，不需要可以在面板上取消。
+- **已经打开的对话**：服务说明里关于 12 次的句子，要等客户端重新加载 MCP 后才更新。在那之前看到旧说法可以忽略。
+
+### 回退到有次数上限的版本
+
+不用改数据库，但不能不加核对就换回旧代码。旧版会挡住超额的新任务，可它签发许可时只看任务有没有预留，不按上限重新计算。比如一条链已发 0 次、预留了 30 条，换回旧版以后，这 30 条仍会拿到许可。
+
+所以要先正常停止服务，再用只读方式打开数据目录（服务配置里的 `store`）下的 `state.sqlite`，逐条链核对：
+
+```sql
+WITH pending AS (
+    SELECT chain_id, COUNT(*) AS actual_reserved
+    FROM messaging_tasks_v2
+    WHERE permit_id IS NULL
+      AND state IN ('queued', 'waking', 'blocked')
+      AND json_extract(payload, '$.budget_reserved') = 1
+    GROUP BY chain_id
+)
+SELECT c.chain_id, c.reserved, COALESCE(p.actual_reserved, 0) AS actual_reserved,
+       c.used, c.dispatch_limit
+FROM messaging_chains AS c
+LEFT JOIN pending AS p ON p.chain_id = c.chain_id
+WHERE c.reserved > MAX(0, c.dispatch_limit - c.used)
+   OR c.reserved <> COALESCE(p.actual_reserved, 0);
+```
+
+- **有任何一行**：不能直接回退。要么保持新版本，等这些任务照常处理完；要么另写一份可审核的转换方案。不要清库，不要为此取消用户的任务、改旧许可，也不要用旧备份覆盖新的记录。
+- **查询成功且结果为空**。所有链都在旧上限以内，账面预留与实际待签任务数也相符，此时可以换回旧代码及对应资格。之后的新任务按旧版的规则，要靠链上有人亲自发消息，或者在面板上续行。
 
 ## 旧数据的只读导出
 

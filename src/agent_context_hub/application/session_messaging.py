@@ -53,7 +53,7 @@ async def claim_lock(lock: asyncio.Lock, deadline: float) -> AsyncIterator[bool]
 
 
 def never_permitted(task: RouteTask) -> bool:
-    """An unresolved admission with no chain, reserved budget or write permit."""
+    """An unresolved admission without a chain, reservation or write permit."""
     return (
         task.state == "blocked"
         and task.reason == "origin_chain_ambiguous"
@@ -110,7 +110,8 @@ class SessionMessaging:
         self.last_error: str | None = None
         self.human_observer, self.guard = human_observer, guard
         self._read_scope = read_scope
-        self.human_blocked: set[str] = set()
+        self._human_scan: asyncio.Task[None] | None = None
+        self._human_scan_failed = False
         self.wake_hooks = WakeWaiters() if wake_hooks else None
         self._wake_available = wake_available or (lambda: True)
 
@@ -202,9 +203,6 @@ class SessionMessaging:
             self.clock.now(),
             origin_candidates=candidates,
             anchor={**anchor, ROUND_CLOSURE_POLICY: 1},
-            member_anchors=await self.human_observer.anchors((caller.session, receiver))
-            if self.human_observer is not None and chain is not None
-            else (),
         )
         return await self.task_view(await self.ledger.admit(task, chain))
 
@@ -384,7 +382,7 @@ class SessionMessaging:
             )
         except Exception:
             result["read_tracking_unavailable"] = True
-        # An explicit read consumes this notification intent, not a new task budget.
+        # An explicit read consumes the existing notification intent.
         for notice in await self.ledger.notices():
             if (
                 notice.reply_group_id == group.reply_group_id
@@ -604,8 +602,6 @@ class SessionMessaging:
         if self._lock.locked():
             return
         async with self._lock:
-            if self.human_observer is not None:
-                self.human_blocked = await self.human_observer.scan()
             tasks = await self.ledger.tasks()
             await self._observe(tasks)
             if self.guard is not None and not await self.guard.check():
@@ -618,7 +614,6 @@ class SessionMessaging:
                     task.state not in ("queued", "blocked", "waking")
                     or task.permit_id is not None
                     or not task.budget_reserved
-                    or task.chain_id in self.human_blocked
                     or task.receiver.session_id in transmitted
                 ):
                     continue
@@ -848,8 +843,6 @@ class SessionMessaging:
             if await expired():
                 return None
             await self.current(receiver)
-            if self.human_observer is not None:
-                self.human_blocked = await self.human_observer.scan()
             if self.guard is not None and not await self.guard.check():
                 return None
             tasks = await self.ledger.tasks()
@@ -858,7 +851,6 @@ class SessionMessaging:
                     task.receiver.session_id != receiver.session_id
                     or task.permit_id is not None
                     or not task.budget_reserved
-                    or task.chain_id in self.human_blocked
                     or task.state not in ("queued", "blocked", "waking")
                 ):
                     continue
@@ -1158,11 +1150,31 @@ class SessionMessaging:
             receiver, owner, item_id, permit_id, state, reason, notification=notification
         )
 
-    async def start(self) -> None:
+    def human_scan_status(self) -> dict[str, object]:
+        if self.human_observer is None:
+            return {"state": "unconfigured", "last_scan_at": None, "issues": []}
+        status = self.human_observer.view()
+        if self._human_scan_failed:
+            return {**status, "state": "unavailable", "reason": "human_observer_unavailable"}
+        return status
+
+    async def _observe_human_inputs(self, observer: HumanMaintenance) -> None:
+        while True:
+            try:
+                await observer.scan()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._human_scan_failed = True
+            else:
+                self._human_scan_failed = False
+            await asyncio.sleep(self.poll_seconds)
+
+    async def start(self) -> int:
         start = getattr(self.guard, "start", None)
         if start:
             await start()
-        await self.ledger.recover()
+        released = await self.ledger.recover()
 
         async def run() -> None:
             while True:
@@ -1176,13 +1188,18 @@ class SessionMessaging:
                 await asyncio.sleep(self.poll_seconds)
 
         self._scan = asyncio.create_task(run())
+        if self.human_observer is not None:
+            self._human_scan = asyncio.create_task(self._observe_human_inputs(self.human_observer))
+        return released
 
     async def close(self) -> None:
-        if self._scan is not None:
-            self._scan.cancel()
+        tasks = [task for task in (self._scan, self._human_scan) if task is not None]
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
             with suppress(asyncio.CancelledError):
-                await self._scan
-            self._scan = None
+                await task
+        self._scan = self._human_scan = None
         close = getattr(self.guard, "close", None)
         if close:
             await close()

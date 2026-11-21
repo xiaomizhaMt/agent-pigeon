@@ -1129,8 +1129,8 @@ function commandSection() {
 /*
  * Installing Agent Pigeon for a project is the consent: its conversations message each other directly,
  * with no join, binding or confirmation step here. The panel shows the directory, the queues
- * and whole-round replies, and offers only the service's three decisions: cancel an unsent
- * task, abandon an issued one, continue a paused chain. A verified route, a configured
+ * and whole-round replies, and offers only the service's two decisions: cancel an unsent
+ * task, abandon an issued one. Chains are recorded but no longer limited. A verified route, a configured
  * qualification or a running status is never evidence that a message was delivered.
  */
 const TASK_PAGE_LIMIT = 50;
@@ -1157,7 +1157,8 @@ const RUNTIME_STATUS = {
 
 const TASK_STATE = {
   queued: ["已受理，等待送达", "info"],
-  budget_paused: ["额度用完，已暂停", "warn"],
+  // Only tasks paused by the retired per-chain cap; startup puts the verifiable ones back in queue.
+  budget_paused: ["旧版额度暂停", "warn"],
   waking: ["正在唤醒对方", "info"],
   delivering: ["正在发送", "info"],
   delivered: ["已发送", "info"],
@@ -1184,8 +1185,9 @@ const TASK_REASON = {
   runtime_status_unknown: "读不到对方现在是否在运行，先不发",
   native_route_unverified: "这个对话的原生通道还没核验，先不发",
   delivery_mode_unavailable: "对方不支持这种发送方式",
-  chain_budget_exhausted: "这条任务链本期 12 次额度已用完；在链上任一对话里亲自发一条消息就会恢复",
-  human_origin_unverified: "读不出这条消息是不是你亲自发的，这条链先不给额度",
+  chain_budget_exhausted: "旧版次数上限留下的暂停。新版启动时会把核对无误的放回原队列；还留在这里的不会自动发出，不需要可以取消",
+  human_origin_unverified: "读不出这条消息是不是你亲自发的",
+  human_observer_unavailable: "人工消息的扫描本身出错了",
   human_message_id_unverified: "这条人工消息缺少可用的消息 ID",
   origin_chain_ambiguous: "来源不能唯一归到一条任务链，不会发出",
   runtime_generation_changed: "对话已换代（例如清空过），任务停止",
@@ -1226,7 +1228,7 @@ const TASK_REASON = {
   native_evidence_unavailable: "读不到对方的日志证据，结果不明",
   user_cancelled: "你取消了这条任务",
   user_abandoned: "你放弃了这条任务；Hub 不再等它的回复",
-  sender_abandoned: "发送方已放弃；不撤回、不退回次数，Hub 不再等它的回复",
+  sender_abandoned: "发送方已放弃；不撤回，Hub 不再等它的回复",
   sender_abandon_requires_unknown: "发送方只能放弃自己结果不明的任务",
   native_round_aborted: "对方这次处理已中止，Hub 结束等待；不重发、不退回次数，原回执保留",
   native_round_api_error: "对方这次处理因接口报错中断，Hub 结束等待；不重发、不退回次数，原回执保留",
@@ -1271,12 +1273,12 @@ const SCAN_STATE = {
   ready: ["正常", "ok"],
   catching_up: ["正在补读", "info"],
   blocked: ["读取受阻", "warn"],
+  unavailable: ["扫描出错", "warn"],
 };
 
 const INSTALL_PART = { service: "后台服务", codex: "Codex 配置", claude: "Claude 配置" };
 
 const CHAIN_STATE = {
-  budget_paused: ["额度用完，已暂停", "warn"],
   waiting: ["进行中", "info"],
   complete: ["已结束", "plain"],
 };
@@ -1474,7 +1476,7 @@ function messagingView(model) {
  */
 function viewMessaging() {
   const page = h("div", { class: "page" },
-    pageHead("传话", "对话之间直接在 Codex 和 Claude 里互发任务，平时不用打开这一页。这里用来排查：哪条没发出、结果不明、唤醒失败、额度用完或升级后暂停；取消、放弃和重置额度也在这里。",
+    pageHead("传话", "对话之间直接在 Codex 和 Claude 里互发任务，平时不用打开这一页。这里用来排查：哪条没发出、结果不明、唤醒失败或升级后暂停；取消和放弃也在这里。",
       refreshButton(() => loadMessaging())));
   const banner = connectionBanner();
   if (banner) page.append(banner);
@@ -1508,7 +1510,7 @@ function viewMessaging() {
 
 // Waiting for these is normal operation, not something to troubleshoot.
 const NORMAL_WAIT = new Set([
-  "fifo_wait", "receiver_busy_queued", "waking", "ordering_barrier", "chain_budget_exhausted",
+  "fifo_wait", "receiver_busy_queued", "waking", "ordering_barrier",
   "receiver_writing", "permit_unavailable", "source_unstable",
 ]);
 const RECENT_SECONDS = 86400;
@@ -1572,7 +1574,7 @@ function upgradeBlock(upgrade) {
 
 function issueSection(view) {
   const section = h("section", { class: "section" },
-    sectionHead("需要留意的问题", "只列升级后暂停、没发出、结果不明、唤醒失败、额度用完和通知没送到这类情况；正常排队和等回复不算。"));
+    sectionHead("需要留意的问题", "只列升级后暂停、没发出、结果不明、唤醒失败和通知没送到这类情况；正常排队和等回复不算。"));
   const upgrade = upgradeBlock(view.status.upgrade);
   if (upgrade) section.append(upgrade);
   const issues = messagingIssues(view);
@@ -1608,24 +1610,26 @@ function messagingIssues(view) {
     issues.push({ label: "没装全", tone: "warn", title: "只装了一部分",
       text: `还缺：${missing.join("、") || "（未列出）"}。装全之前，缺的那一端收不到也发不出任务。` });
   }
+  // Diagnostics only: the human-message scan no longer holds back any permit.
   const scan = view.status.human_message_scan;
-  if (scan && (scan.state === "blocked" || (scan.issues || []).length)) {
+  if (scan && (scan.state === "blocked" || scan.state === "unavailable" || (scan.issues || []).length)) {
     const where = (scan.issues || []).map((item) => {
       const session = view.peers.get(item.session_id);
       return `${session ? sessionName(session) : item.session_id}：${reasonText(item.code)}`;
     });
-    issues.push({ label: "读取受阻", tone: "warn", title: "有对话里的人工消息没读成",
-      text: `${where.join("；") || "原因未列出"}。受影响的任务链先保留未发的任务；不用为此再发一遍相同的消息。` });
+    if (scan.state === "unavailable") where.unshift(reasonText(scan.reason || "human_observer_unavailable"));
+    issues.push({ label: "读取受阻", tone: "info", title: "有对话里的人工消息没读成",
+      text: [where.join("；") || "原因未列出", view.status.budget_policy?.mode === "unlimited"
+        ? "这只影响人工消息记录，收发照常。"
+        : "请在服务状态中查看当前的次数规则。"].join("。") });
   }
+  // Left over from the retired per-chain cap: tasks startup could not put back in queue.
   for (const chain of view.chains.items || []) {
-    if (chain.state !== "budget_paused") continue;
+    if (!chain.paused_intents) continue;
     const root = view.peers.get(chain.root_session);
-    const epoch = chain.budget_mode === "reset_to_12";
-    issues.push({ label: "额度用完", tone: "warn", target: `chain-${chain.chain_id}`,
-      title: `${root ? sessionName(root) : "一个对话"}发起的任务链${epoch ? "本期 12 次额度" : ` ${chain.limit} 次额度`}用完了，${chain.paused_intents} 条任务暂停`,
-      text: epoch
-        ? "在这条链经过的任何一个对话里亲自发一条消息，就会重新算成 12 次；也可以在任务链里点「重置为 12 次」。不需要的话，可以在队列里取消暂停的任务。"
-        : "要继续就在任务链里续行 12 次；不需要的话，可以在队列里取消暂停的任务。" });
+    issues.push({ label: "旧版暂停", tone: "warn", target: `chain-${chain.chain_id}`,
+      title: `${root ? sessionName(root) : "一个对话"}发起的任务链还有 ${chain.paused_intents} 条旧版按次数暂停的任务`,
+      text: "这些任务仍在等待发送许可。不限次数的服务启动时会把核对无误的任务放回原队列。你也可以在队列里取消。" });
   }
   // Tasks that will not go out on their own, grouped by receiver and reason.
   const stuck = new Map();
@@ -1703,9 +1707,9 @@ function statusSection(view) {
           ? (upgrade.state === "ready" ? badge("已核对", "ok")
             : upgrade.state === "paused" ? badge("升级后暂停", "danger") : badge("资格未配置", "plain"))
           : h("span", { class: "muted", text: "服务没有提供" })),
-        fact("额度规则", status.budget_policy
-          ? `每期 ${status.budget_policy.batch} 次；链上任何对话里你亲自发消息就重置`
-          : h("span", { class: "muted", text: "服务没有提供" })),
+        fact("次数规则", !status.budget_policy ? h("span", { class: "muted", text: "服务没有提供" })
+          : status.budget_policy.mode === "unlimited" ? "不限次数；每条请求只派发一次，不自动重试"
+            : status.budget_policy.mode === "reset_to_12" ? "旧版按次数限制" : codeText(status.budget_policy.mode || "unknown")),
         fact("人工消息读取", [stateFact(SCAN_STATE, scan && scan.state),
           scan && scan.last_scan_at ? h("span", { class: "hint", text: ` 上次 ${ago(scan.last_scan_at)}` }) : null]),
         fact("待发的结果通知", `${number(status.pending_notifications)} 条`)),
@@ -1713,14 +1717,16 @@ function statusSection(view) {
         h("li", { text: "“已配置”只说明配置文件里打开了这个端的通道，不代表对方在线，也不代表已经实测。能不能发给某个对话，看会话目录的“通道”一栏。" }),
         h("li", { text: "“已安装”只说明配置已经写好，不代表每个对话都已加载；对话要在重开后才会加载。" }),
         h("li", { text: "给没在运行的对话发任务时，Hub 会自动打开那个对话，可能把你正在用的窗口切过去。" }),
-        h("li", { text: "回复到了以后，Hub 会通知原发送方一次，这可能让它自动多处理一次。" }))));
+        h("li", { text: "回复到了以后，Hub 会通知原发送方一次，这可能让它自动多处理一次。" }),
+        status.budget_policy?.mode === "unlimited"
+          ? h("li", { text: "人工消息读取只用于排查，读取异常时收发照常。" }) : null)));
 }
 
 /* ----- Task chains ----- */
 
 function chainSection(view) {
   const section = h("section", { class: "section" },
-    sectionHead("任务链", "每条由人发起的任务链每期最多派发 12 次新任务，两端、所有目标共用；转派继承原来的链。用完后新任务暂停并保留；你在链上任何一个对话里亲自发一条消息，就重新算成 12 次，也可以在这里手动重置。"));
+    sectionHead("任务链", "任务链记录发起对话和后续转派。下方按已签发的发送许可计数，送达情况可在各条任务的回执中查看。"));
   if (view.chains.error) {
     section.append(callout("warn", "暂时读不到任务链", explain(view.chains.error)));
     return section;
@@ -1735,63 +1741,24 @@ function chainSection(view) {
   return section;
 }
 
-/* `limit` is a lifetime ceiling under reset_to_12; the period balance is `remaining` of 12. */
+/* Counts only: `used` is the number of permits issued on the chain; nothing limits it. */
 function chainBudgetText(chain) {
-  if (chain.budget_mode !== "reset_to_12") return `链额度 ${chain.used} / ${chain.limit}`;
-  return `本期余额 ${chain.remaining} / 12`;
+  return `链上已签发 ${chain.used} 次许可`;
 }
 
-function resetText(reset) {
-  if (!reset) return "还没有重置过";
-  const how = reset.kind === "human" ? "你亲自发的消息" : reset.kind === "panel" ? "在这里手动重置" : reset.kind;
-  return `最近一次重置：${how} · ${ago(reset.at)} · 第 ${reset.epoch} 期`;
-}
-
+/* The old epoch/reset fields stay in the API as history and are not shown. */
 function chainRow(view, chain) {
   const [label, tone] = CHAIN_STATE[chain.state] || [chain.state, "plain"];
   const root = view.peers.get(chain.root_session);
-  const epoch = chain.budget_mode === "reset_to_12";
-  const resetBy = epoch && chain.last_reset && chain.last_reset.source_session_id
-    ? view.peers.get(chain.last_reset.source_session_id) : null;
-  const row = h("li", { class: "row", id: `chain-${chain.chain_id}` },
+  return h("li", { class: "row", id: `chain-${chain.chain_id}` },
     h("div", { class: "row-main" },
       h("div", { class: "row-title" }, badge(label, tone),
         root ? endpointChip(root.endpoint) : null,
         h("strong", { text: root ? `${sessionName(root)}发起` : "发起的对话不在当前列表" })),
-      epoch
-        ? h("div", { class: "row-sub" },
-          `本期余额 ${chain.remaining} / 12（已预留 ${chain.reserved}，还能新排 ${chain.available_to_reserve}） · 本期已发 ${chain.used_in_epoch} 次 · 历史共发 ${chain.used_total} 次 · 暂停 ${chain.paused_intents} 条 · 未结束 ${chain.pending} 条 · 链 `,
-          idTag(chain.chain_id))
-        : h("div", { class: "row-sub" },
-          `已用 ${chain.used} / 上限 ${chain.limit} · 已预留 ${chain.reserved} · 暂停 ${chain.paused_intents} 条 · 未结束 ${chain.pending} 条 · 链 `,
-          idTag(chain.chain_id)),
-      epoch ? h("div", { class: "row-sub" }, resetText(chain.last_reset),
-        resetBy ? ` · 在${sessionName(resetBy)}` : "") : null));
-  const host = h("div", { class: "actions" });
-  if (epoch && chain.state !== "complete" && chain.remaining < 12) {
-    host.append(button("重置为 12 次", {
-      tone: chain.state === "budget_paused" ? "primary" : "ghost", size: "small",
-      onClick: () => confirmInline(host,
-        "把这条链此后的额度重新算成 12 次，不累加。暂停的任务按原来的顺序继续；结果不明或已经发出的任务不会重发。你在链上任何一个对话里亲自发一条消息，也会自动重置。",
-        "确认重置",
-        () => messagingAct(row, () => api(`/v2/messaging/chains/${enc(chain.chain_id)}/continue`, {
-          method: "POST", body: { revision: chain.revision },
-        }), "已重置为 12 次。")),
-    }));
-  } else if (!epoch && chain.state === "budget_paused") {
-    // An older service still adds a batch of 12 on top of the ceiling.
-    host.append(button("续行 12 次", {
-      tone: "primary", size: "small",
-      onClick: () => confirmInline(host,
-        `再允许这条链派发 12 次新任务（上限从 ${chain.limit} 变为 ${chain.limit + 12}）。已用的次数不清零；暂停的任务按原来的顺序继续发出。`,
-        "确认续行",
-        () => messagingAct(row, () => api(`/v2/messaging/chains/${enc(chain.chain_id)}/continue`, {
-          method: "POST", body: { revision: chain.revision },
-        }), "已续行 12 次。")),
-    }));
-  }
-  if (host.childNodes.length) row.append(host);
-  return row;
+      h("div", { class: "row-sub" },
+        `已签发 ${chain.used} 次许可 · 等待发出 ${chain.reserved} 条 · 未结束 ${chain.pending} 条`,
+        chain.paused_intents ? ` · 旧版暂停 ${chain.paused_intents} 条` : "",
+        " · 链 ", idTag(chain.chain_id))));
 }
 
 /* ----- Queues ----- */
@@ -1821,7 +1788,7 @@ function queueSection(view) {
     : [1, -group.done[group.done.length - 1].enqueue_sequence]);
   const ordered = [...groups.values()].sort((a, b) => rank(a)[0] - rank(b)[0] || rank(a)[1] - rank(b)[1]);
   section.append(h("div", { class: "stack" }, ordered.map((group) => queueCard(view, group))));
-  section.append(h("p", { class: "hint", text: "取消只用于还没发出的任务，预留的次数会退回。放弃用于已发出、还没拿到回复的任务：只解除 Hub 的阻塞，不撤回可能已经送出的消息，也不退回已用的次数；原回执保留，但不再等它的回复。" }));
+  section.append(h("p", { class: "hint", text: "取消只用于还没发出的任务。放弃用于已发出、还没拿到回复的任务：只解除 Hub 的阻塞，不撤回可能已经送出的消息；原回执保留，但不再等它的回复。" }));
   return section;
 }
 
@@ -1837,7 +1804,7 @@ function queueCard(view, group) {
     const held = group.open.filter((task) => task.ordering_barrier === barrier).length;
     card.append(callout("warn", `一条结果不明的任务挡住了后面 ${held} 条`,
       h("p", null, "请求 ", jumpLink(`task-${barrier}`, shortId(barrier)),
-        " 可能已经送出，也可能没有，Hub 不会重发。为免顺序错乱，后面发给这个对话的任务先不发。要让它们继续，可以放弃那一条：不会撤回消息，也不退回次数。")));
+        " 可能已经送出，也可能没有，Hub 不会重发。为免顺序错乱，后面发给这个对话的任务先不发。要让它们继续，可以放弃那一条：不会撤回消息。")));
   }
   if (group.open.length) card.append(h("ul", { class: "rows" }, group.open.map((task) => taskRow(view, task))));
   if (group.done.length) {
@@ -1917,7 +1884,7 @@ function taskActions(task, row) {
   if (task.reply_state === "none") {
     host.append(button("取消", {
       tone: "ghost", size: "small",
-      onClick: () => confirmInline(host, "取消后这条任务不再发出；它预留的一次额度退回这条链。", "确认取消",
+      onClick: () => confirmInline(host, "取消后这条任务不再发出。", "确认取消",
         () => messagingAct(row, () => api(`/v2/messaging/tasks/${enc(task.request_id)}/cancel`, {
           method: "POST", body: { revision: task.revision },
         }), "已取消。")),
@@ -1926,7 +1893,7 @@ function taskActions(task, row) {
     host.append(button("放弃", {
       tone: "ghost", size: "small",
       onClick: () => confirmInline(host,
-        "放弃后，Hub 不再等这条任务的回复，后面发给这个对话的任务可以继续。可能已经送出的消息不会撤回，已用的次数也不退回。",
+        "放弃后，Hub 不再等这条任务的回复，后面发给这个对话的任务可以继续。可能已经送出的消息不会撤回。",
         "确认放弃",
         () => messagingAct(row, () => api(`/v2/messaging/tasks/${enc(task.request_id)}/abandon`, {
           method: "POST", body: { revision: task.revision },

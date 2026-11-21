@@ -241,7 +241,8 @@ async def assembled(
         try:
             await service.start()
             if messaging is not None:
-                await messaging.start()
+                released = await messaging.start()
+                service._log("legacy_chain_quota_pauses_released", count=released)
             await finish_io(
                 lambda: atomic_write(
                     layout,

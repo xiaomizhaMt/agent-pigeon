@@ -49,10 +49,6 @@ class RevisionInput(Input):
     revision: Annotated[int, Field(ge=1)]
 
 
-class ContinueInput(RevisionInput):
-    additional_dispatches: Literal[12] = 12
-
-
 class PresenceInput(Input):
     boot_id: str
     desktop_id: str
@@ -254,14 +250,8 @@ def session_message_routes(
             ),
             "warnings": [engine.last_error] if engine.last_error else [],
             "wake_may_switch_window": True,
-            "budget_policy": {"mode": "reset_to_12", "batch": 12, "human_scope": "chain_members"},
-            "human_message_scan": engine.human_observer.view()
-            if engine.human_observer
-            else {
-                "state": "unconfigured",
-                "last_scan_at": None,
-                "issues": [],
-            },
+            "budget_policy": {"mode": "unlimited"},
+            "human_message_scan": engine.human_scan_status(),
             "installation": installation_view(receivers.state.layout)
             if receivers
             else {
@@ -366,11 +356,9 @@ def session_message_routes(
         return {"chains": list(await available().ledger.chains())}
 
     @app.post("/v2/messaging/chains/{chain_id}/continue")
-    async def continue_chain(
-        chain_id: str, data: ContinueInput, request: Request
-    ) -> dict[str, object]:
+    async def continue_chain(chain_id: str, request: Request) -> JSONResponse:
         panel_authorize(request)
-        return await available().ledger.continue_chain(chain_id, data.revision)
+        return JSONResponse({"code": "retired_api", "replacement": None}, status_code=410)
 
     @app.post("/v2/messaging/tasks/{request_id}/{action}")
     async def task_action(
@@ -424,14 +412,11 @@ def session_message_routes(
         def display_task(result: dict[str, object]) -> dict[str, object]:
             if detail:
                 return result
-            task = result.get("task")
-            chain = task.get("origin_chain_id") if isinstance(task, dict) else None
             upgrade = engine.guard.view() if engine.guard else {}
             return task_view(
                 result,
                 upgrade_paused=upgrade.get("sending_paused") is True,
                 upgrade_reason=upgrade.get("reason"),
-                human_blocked=isinstance(chain, str) and chain in engine.human_blocked,
             )
 
         if tool == "list_message_peers":

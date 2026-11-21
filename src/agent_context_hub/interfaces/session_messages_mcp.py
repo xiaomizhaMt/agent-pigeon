@@ -120,7 +120,7 @@ def register_message_tools(
     async def abandon_task(
         request_id: str, ctx: Context[None, Any], detail: bool = False
     ) -> object:
-        """Abandon only this sender's unknown task, without retracting or refunding it.
+        """Abandon only this sender's unknown task, without retracting or resending it.
 
         Idempotent. Unblocks later distinct tasks; never resends or authorizes replacement
         of the abandoned task. Delivered/pending replies and other senders are not eligible.

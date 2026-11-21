@@ -30,7 +30,7 @@ def reply_view(page: dict[str, object]) -> dict[str, object]:
 
 
 def task_view(
-    result: dict[str, object], *, upgrade_paused: bool = False, human_blocked: bool = False,
+    result: dict[str, object], *, upgrade_paused: bool = False,
     upgrade_reason: object = None,
 ) -> dict[str, object]:
     task = obj(result.get("task"))
@@ -39,7 +39,7 @@ def task_view(
     labels = {
         "queued": "已受理，等待送达",
         "waking": "正在唤醒对方",
-        "budget_paused": "额度用完，已暂停",
+        "budget_paused": "旧版次数限制下暂停，符合条件的任务会在升级后恢复",
         "blocked": "暂时受阻",
         "not_sent": "未发出",
         "unknown": "结果不明",
@@ -74,12 +74,12 @@ def task_view(
     reason = task.get("reason")
     if state == "abandoned" and reason == "sender_abandoned":
         view["status"] = "发送方已放弃"
-        view["note"] = "这条任务不再阻挡后续消息；不撤回、不退还次数，也不重发原消息。"
+        view["note"] = "后续消息可以继续发送。原消息不会撤回或重发。"
     if state == "abandoned" and reason in ("native_round_aborted", "native_round_api_error"):
         view["status"] = (
             "对方处理已中止" if reason == "native_round_aborted" else "对方处理报错中断"
         )
-        view["note"] = "Hub 已结束等待。原许可和已用次数保留，任务可能已经执行。"
+        view["note"] = "Hub 已结束等待。原发送许可保留，任务可能已经执行。"
     if reason not in (None, "native_end_pending", "native_mode_changed"):
         view["reason"] = reason
     barrier = task.get("ordering_barrier")
@@ -92,8 +92,6 @@ def task_view(
     if state in ("queued", "waking", "blocked", "budget_paused"):
         if upgrade_paused:
             view.update(paused="upgrade", status="升级暂停", reason=upgrade_reason)
-        elif human_blocked:
-            view.update(paused="human_scan", status="人工消息读取受阻")
         if task.get("queue_position") is not None:
             view["queue_position"] = task["queue_position"]
     if result.get("wait_reason") == "wait_timeout_task_retained":
@@ -109,7 +107,7 @@ def task_view(
         view.update(
             status="不会发出：来源跨多条任务链",
             note=(
-                "这条消息不会自动发出，也不占次数。需要发送时，请等当前处理结束，"
+                "这条消息不会自动发出。需要发送时，请等当前处理结束，"
                 "由用户在本对话发起一次新处理，在那次处理里用新键发送；"
                 "不要在当前处理里换键重发。"
             ),

@@ -1,4 +1,4 @@
-"""Transactional B2 queue, budgets, immutable round replies and at-most-once outbox."""
+"""Transactional task admission, accounting, immutable replies and at-most-once delivery."""
 
 import hashlib
 import json
@@ -13,7 +13,6 @@ from pydantic import TypeAdapter, ValidationError
 
 from agent_context_hub.domain.human_messages import HumanCursor, HumanEvent
 from agent_context_hub.domain.message_routes import (
-    CHAIN_BATCH,
     CallerOrigin,
     ChainOrigin,
     ReplyGroup,
@@ -216,26 +215,20 @@ class SqliteMessageRoutes:
                         reason="origin_chain_ambiguous",
                     )
                 else:
+                    # Schema 011 requires a historical limit value. Admission only reads the epoch.
                     db.execute(
                         "INSERT OR IGNORE INTO messaging_chains"
-                        "(chain_id,root_session,root_turn,dispatch_limit) VALUES(?,?,?,?)",
-                        (chain.chain_id, chain.root_session, chain.root_turn, CHAIN_BATCH),
+                        "(chain_id,root_session,root_turn,dispatch_limit) VALUES(?,?,?,12)",
+                        (chain.chain_id, chain.root_session, chain.root_turn),
                     )
-                    limit, reserved, used, epoch = db.execute(
-                        "SELECT dispatch_limit,reserved,used,budget_epoch FROM messaging_chains "
-                        "WHERE chain_id=?",
+                    (epoch,) = db.execute(
+                        "SELECT budget_epoch FROM messaging_chains WHERE chain_id=?",
                         (chain.chain_id,),
                     ).fetchone()
-                    reserve = reserved + used < limit
                     value = replace(
-                        task,
-                        budget_reserved=reserve,
-                        state="queued" if reserve else "budget_paused",
-                        reason=None if reserve else "chain_budget_exhausted",
-                        budget_epoch=epoch,
+                        task, budget_reserved=True, budget_epoch=epoch, state="queued", reason=None
                     )
-                    if reserve:
-                        self._budget(db, value, "reserve", 1)
+                    self._budget(db, value, "reserve", 1)
                 inserted = db.execute(
                     "INSERT INTO messaging_tasks_v2"
                     "(request_id,sender_id,request_key,receiver_id,chain_id,"
@@ -283,8 +276,6 @@ class SqliteMessageRoutes:
                 ).fetchone()
                 if epoch is None or epoch[0] != old.budget_epoch:
                     raise RouteError("revision_conflict")
-                if old.chain_id in human_budget.blocked_chains(db):
-                    raise RouteError("human_message_scan_pending")
                 if (
                     old.permit_id is not None
                     or not old.budget_reserved
@@ -326,15 +317,12 @@ class SqliteMessageRoutes:
                         raise RouteError("already_submitted")
                     if value.budget_reserved:
                         self._budget(db, value, "release", 1)
-                    cancelled = self._put(
+                    return self._put(
                         db,
                         replace(
                             value, state="cancelled", reason="user_cancelled", budget_reserved=False
                         ),
                     )
-                    if value.chain_id is not None:
-                        self._reserve_paused(db, value.chain_id)
-                    return cancelled
                 if (
                     action != "abandon"
                     or value.permit_id is None
@@ -359,7 +347,7 @@ class SqliteMessageRoutes:
                     or value.reply_group_id is not None
                 ):
                     raise RouteError("sender_abandon_requires_unknown")
-                # Keep the original permit, evidence, request key and consumed quota.
+                # Keep the original permit, evidence, request key and usage count.
                 return self._put(db, replace(value, state="abandoned", reason="sender_abandoned"))
 
         return await self.state._run(operation)
@@ -367,49 +355,37 @@ class SqliteMessageRoutes:
     @staticmethod
     def _chain(db: sqlite3.Connection, cid: str) -> dict[str, object]:
         row = db.execute(
-            "SELECT root_session,root_turn,dispatch_limit,reserved,used,revision,"
-            "budget_epoch,epoch_used_base,last_reset "
-            "FROM messaging_chains WHERE chain_id=?",
-            (cid,),
+            "SELECT root_session,root_turn,reserved,used,revision,budget_epoch,epoch_used_base,"
+            "last_reset FROM messaging_chains WHERE chain_id=?", (cid,)
         ).fetchone()
         if row is None:
             raise RouteError("not_found")
-        paused = db.execute(
-            "SELECT count(*) FROM messaging_tasks_v2 WHERE chain_id=? AND state='budget_paused'",
-            (cid,),
-        ).fetchone()[0]
-        pending = db.execute(
-            "SELECT count(*) FROM messaging_tasks_v2 WHERE chain_id=? AND "
-            "state NOT IN ('reply_received','cancelled','abandoned','not_sent')",
-            (cid,),
-        ).fetchone()[0]
-        return dict(
-            zip(
-                (
-                    "root_session",
-                    "root_turn",
-                    "limit",
-                    "reserved",
-                    "used",
-                    "revision",
-                    "budget_epoch",
-                    "epoch_used_base",
-                    "last_reset",
-                ),
-                row,
-                strict=True,
-            ),
-            chain_id=cid,
-            paused_intents=paused,
-            pending=pending,
-            state="budget_paused" if paused else "waiting" if pending else "complete",
-            budget_mode="reset_to_12",
-            used_total=row[4],
-            used_in_epoch=row[4] - row[7],
-            remaining=max(0, row[2] - row[4]),
-            available_to_reserve=max(0, row[2] - row[4] - row[3]),
-            **{"last_reset": human_budget.reset_view(row[8])},
-        )
+        root_session, root_turn, reserved, used, revision, epoch, base, last_reset = row
+        pending, paused = db.execute(
+            "SELECT count(*),count(CASE WHEN state='budget_paused' THEN 1 END) "
+            "FROM messaging_tasks_v2 WHERE chain_id=? AND "
+            "state NOT IN ('reply_received','cancelled','abandoned','not_sent')", (cid,)
+        ).fetchone()
+        return {
+            "chain_id": cid,
+            "root_session": root_session,
+            "root_turn": root_turn,
+            "state": "waiting" if pending else "complete",
+            "budget_mode": "unlimited",
+            "limit": None,
+            "remaining": None,
+            "available_to_reserve": None,
+            "reserved": reserved,
+            "used": used,
+            "used_total": used,
+            "pending": pending,
+            "paused_intents": paused,
+            "revision": revision,
+            "budget_epoch": epoch,
+            "epoch_used_base": base,
+            "used_in_epoch": used - base,
+            "last_reset": human_budget.reset_view(last_reset),
+        }
 
     async def chains(self) -> tuple[dict[str, object], ...]:
         return await self.state._run(
@@ -419,46 +395,51 @@ class SqliteMessageRoutes:
             )
         )
 
-    async def continue_chain(self, chain_id: str, revision: int) -> dict[str, object]:
-        def operation() -> dict[str, object]:
-            with transaction(self.state._db()) as db:
-                row = db.execute(
-                    "SELECT revision FROM messaging_chains WHERE chain_id=?", (chain_id,)
-                ).fetchone()
-                if row is None or row[0] != revision:
-                    raise RouteError("revision_conflict")
-                human_budget.reset_budget(
-                    db,
-                    chain_id,
-                    {
-                        "kind": "panel",
-                        "at": time.time(),
-                        "source_session_id": None,
-                        "native_message_id": None,
-                        "event_key": f"panel:{revision}",
-                    },
-                    task_value,
-                    self._put,
+    def _release_old_quota_pauses(self, db: sqlite3.Connection) -> int:
+        """Re-admit intact, never-issued v15 quota pauses, retaining their FIFO sequence."""
+        count = 0
+        last_sequence = 0
+        while True:
+            rows = db.execute(
+                "SELECT t.sequence,t.request_id,t.revision,t.chain_id,t.payload,c.budget_epoch "
+                "FROM messaging_tasks_v2 t JOIN messaging_chains c ON c.chain_id=t.chain_id "
+                "WHERE t.sequence>? AND t.state='budget_paused' AND t.permit_id IS NULL "
+                "AND json_extract(t.payload,'$.reason')='chain_budget_exhausted' "
+                "AND json_extract(t.payload,'$.sender.session_id')=t.sender_id "
+                "AND json_extract(t.payload,'$.receiver.session_id')=t.receiver_id "
+                "AND json_extract(t.payload,'$.request_key')=t.request_key "
+                "AND NOT EXISTS (SELECT 1 FROM messaging_budget_events_v2 e "
+                "WHERE e.chain_id=t.chain_id AND e.request_id=t.request_id "
+                "AND (e.kind='consume' OR e.epoch=c.budget_epoch)) "
+                "ORDER BY t.sequence LIMIT 256",
+                (last_sequence,),
+            ).fetchall()
+            if not rows:
+                return count
+            for sequence, request_id, revision, chain_id, raw, epoch in rows:
+                last_sequence = sequence
+                task = task_value(raw)
+                if (task.sequence, task.request_id, task.revision, task.chain_id) != (
+                    sequence, request_id, revision, chain_id
+                ):
+                    continue
+                if (
+                    task.state != "budget_paused" or task.reason != "chain_budget_exhausted"
+                    or task.budget_reserved or task.permit_id is not None
+                    or task.permit_at is not None or task.actual_mode is not None
+                    or task.native_input is not None or task.native_round is not None
+                    or task.receiver_result is not None or task.reply_group_id is not None
+                    or task.source_evidence or task.origin_candidates
+                    or task.execution_owner is not None
+                ):
+                    # Only intact, never-issued requests can resume on upgrade.
+                    continue
+                waiting = replace(
+                    task, budget_epoch=epoch, budget_reserved=True, state="queued", reason=None
                 )
-                return self._chain(db, chain_id)
-
-        return await self.state._run(operation)
-
-    def _reserve_paused(self, db: sqlite3.Connection, chain_id: str) -> None:
-        limit, reserved, used, epoch = db.execute(
-            "SELECT dispatch_limit,reserved,used,budget_epoch "
-            "FROM messaging_chains WHERE chain_id=?",
-            (chain_id,),
-        ).fetchone()
-        rows = db.execute(
-            "SELECT payload FROM messaging_tasks_v2 WHERE chain_id=? AND "
-            "state='budget_paused' ORDER BY sequence LIMIT ?",
-            (chain_id, max(0, limit - reserved - used)),
-        )
-        for row in list(rows):
-            task = replace(task_value(row[0]), budget_epoch=epoch)
-            self._budget(db, task, "reserve", 1)
-            self._put(db, replace(task, state="queued", reason=None, budget_reserved=True))
+                self._budget(db, waiting, "reserve", 1)
+                self._put(db, waiting)
+                count += 1
 
     async def human_cursors(self) -> tuple[tuple[RouteSession, HumanCursor], ...]:
         return await self.state._run(lambda: human_budget.cursor_rows(self.state._db()))
@@ -503,9 +484,7 @@ class SqliteMessageRoutes:
     ) -> None:
         def operation() -> None:
             with transaction(self.state._db()) as db:
-                human_budget.commit_events(
-                    db, session, before, after, events, task_value, self._put
-                )
+                human_budget.commit_events(db, session, before, after, events)
 
         await self.state._run(operation)
 
@@ -858,8 +837,8 @@ class SqliteMessageRoutes:
             )
         )
 
-    async def recover(self) -> None:
-        def operation() -> None:
+    async def recover(self) -> int:
+        def operation() -> int:
             with transaction(self.state._db()) as db:
                 for row in list(
                     db.execute("SELECT payload FROM messaging_tasks_v2 WHERE state='delivering'")
@@ -874,5 +853,6 @@ class SqliteMessageRoutes:
                         db, replace(notice, state="unknown", reason="restart_after_notice_permit")
                     )
                 db.execute("DELETE FROM messaging_receiver_runtime")
+                return self._release_old_quota_pauses(db)
 
-        await self.state._run(operation)
+        return await self.state._run(operation)

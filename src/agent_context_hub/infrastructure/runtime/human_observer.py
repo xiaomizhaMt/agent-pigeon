@@ -5,7 +5,6 @@ import copy
 import hashlib
 import json
 import time
-from dataclasses import asdict
 from typing import cast
 
 from agent_context_hub.adapters.human_messages import human_event
@@ -121,13 +120,6 @@ class HumanMessageObserver:
 
     def view(self) -> dict[str, object]:
         return dict(self._view)
-
-    async def anchors(self, sessions: tuple[RouteSession, ...]) -> tuple[dict[str, object], ...]:
-        values: list[dict[str, object]] = []
-        for session in {s.session_id: s for s in sessions}.values():
-            cursor = await asyncio.to_thread(initial_cursor, session)
-            values.append({"session_id": session.session_id, "cursor": asdict(cursor)})
-        return tuple(values)
 
     async def _current(self, session: RouteSession) -> RouteSession:
         current = (
