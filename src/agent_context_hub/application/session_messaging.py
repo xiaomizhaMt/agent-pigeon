@@ -490,15 +490,25 @@ class SessionMessaging:
         await self.ledger.publish(group, tuple(notices))
 
     async def _observe(self, tasks: tuple[RouteTask, ...]) -> None:
-        pending = tuple(t for t in tasks if t.state in OBSERVABLE and t.permit_id is not None)
+        pending = {
+            t.request_id: t for t in tasks if t.state in OBSERVABLE and t.permit_id is not None
+        }
         if not pending:
             return
-        results = await self.transport.observe(pending)
+        results = await self.transport.observe(tuple(pending.values()))
         groups: dict[str, ReplyGroup] = {}
         for result in results:
             task = await self.ledger.get(result.request_id)
             if task.state in TERMINAL:
                 continue
+            if result.state == "unknown" and result.reason == "receiver_result_missing":
+                before = pending.get(task.request_id)
+                if (
+                    before is None or before.revision != task.revision
+                    or task.state != "delivering" or task.permit_id != before.permit_id
+                    or task.receiver_result is not None
+                ):
+                    continue
             if result.final is not None:
                 groups[result.final.reply_group_id] = result.final
                 await self.ledger.update(

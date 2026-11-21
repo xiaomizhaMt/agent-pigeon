@@ -101,9 +101,36 @@ def claude_prompt(record: dict[str, object]) -> bool:
     )
 
 
+def _claude_attachment_root(
+    by_uuid: dict[str, list[Record]], attachment_id: str, session_id: str
+) -> str | None:
+    uid: object = attachment_id
+    seen: set[str] = set()
+    while isinstance(uid, str) and uid and uid not in seen:
+        candidates = by_uuid.get(uid)
+        if not candidates:
+            return None
+        record, proof = candidates[0]
+        if len(candidates) > 1:
+            # Comparison uses the hash of the original line, independent of its byte offset.
+            sha = proof.get("sha256")
+            if (
+                not isinstance(sha, str) or len(sha) != 64
+                or any(other != record or p.get("sha256") != sha for other, p in candidates[1:])
+            ):
+                raise RouteError("native_input_ambiguous")
+        if record.get("sessionId") != session_id or record.get("isSidechain") is True:
+            return None
+        if claude_prompt(record):
+            return uid
+        seen.add(uid)
+        uid = record.get("parentUuid")
+    return None
+
+
 def claude_input(task: RouteTask, rows: tuple[Record, ...]) -> tuple[str, str, str] | None:
     matches: list[tuple[str, str, str]] = []
-    index = {str(r["uuid"]): r for r, _ in rows if isinstance(r.get("uuid"), str)}
+    by_uuid: dict[str, list[Record]] | None = None
     for record, _ in rows:
         if record.get("sessionId") != task.receiver.native_id or record.get("isSidechain") is True:
             continue
@@ -133,21 +160,26 @@ def claude_input(task: RouteTask, rows: tuple[Record, ...]) -> tuple[str, str, s
             or source.get("kind") != "peer"
         ):
             continue
-        ids = [v for v in (attachment.get("source_uuid"), source.get("msg_id")) if v is not None]
-        if not ids or not all(v == task.envelope.message_id for v in ids):
+        message_id = source.get("msg_id")
+        if message_id is None:
+            message_id = attachment.get("source_uuid")
+        if message_id != task.envelope.message_id:
             continue
         if ("body" in source and source["body"] != task.envelope.body) or not contains_once(
             attachment.get("prompt"), task.envelope.body
         ):
             raise RouteError("native_body_mismatch")
-        parent = index.get(str(record.get("parentUuid")))
-        seen: set[str] = set()
-        while parent and str(parent.get("uuid")) not in seen:
-            seen.add(str(parent.get("uuid")))
-            if claude_prompt(parent):
-                matches.append((str(parent["uuid"]), str(record["uuid"]), "insert"))
-                break
-            parent = index.get(str(parent.get("parentUuid")))
+        if not isinstance(uid, str) or not uid:
+            continue
+        if by_uuid is None:
+            by_uuid = {}
+            for row in rows:
+                row_id = row[0].get("uuid")
+                if isinstance(row_id, str) and row_id:
+                    by_uuid.setdefault(row_id, []).append(row)
+        root = _claude_attachment_root(by_uuid, uid, task.receiver.native_id)
+        if root is not None:
+            matches.append((root, uid, "insert"))
     if len(matches) > 1:
         raise RouteError("native_input_ambiguous")
     return matches[0] if matches else None
@@ -403,7 +435,10 @@ def observe_rounds(
                 mode = "insert"
             input_count = max(len(members), len(native_inputs))
         else:
-            input_count = max(len(members), claude_input_count(rows, root))
+            # An observed attachment stays a separate input even if its local source ID is reused.
+            matched_inputs = {matches[rid][1] for rid in members}
+            matched_inputs.add(root)
+            input_count = max(len(members), len(matched_inputs), claude_input_count(rows, root))
         try:
             final = (claude_final if task.receiver.endpoint == "claude" else codex_final)(
                 rows, root
