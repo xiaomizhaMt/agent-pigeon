@@ -501,16 +501,18 @@ class SessionMessaging:
             if task.state in TERMINAL:
                 continue
             before = pending.get(task.request_id)
-            if result.state == "unknown" and result.reason == "receiver_result_missing":
-                if (
-                    before is None or before.revision != task.revision
-                    or task.state != "delivering" or task.permit_id != before.permit_id
-                    or task.receiver_result is not None
-                ):
-                    continue
+            if before is None or task.permit_id != before.permit_id:
+                continue
+            if result.final is None and (
+                before.revision != task.revision
+                or (
+                    result.state == "unknown" and result.reason == "receiver_result_missing"
+                    and (task.state != "delivering" or task.receiver_result is not None)
+                )
+            ):
+                continue
             if result.closes_interrupted_round and (
-                before is None or before.revision != task.revision
-                or not task.may_close_round(
+                not task.may_close_round(
                     result.native_round, result.native_input, result.actual_mode
                 )
                 or not task.has_window(result.evidence)

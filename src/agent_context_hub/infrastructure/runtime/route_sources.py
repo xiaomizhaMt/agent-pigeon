@@ -5,7 +5,8 @@ import hashlib
 import json
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, cast
 
@@ -13,15 +14,23 @@ from agent_context_hub.adapters.message_rounds import (
     Record,
     claude_prompt,
     codex_caller,
+    codex_input,
+    contains_once,
     obj,
 )
 from agent_context_hub.adapters.route_envelope import digest
-from agent_context_hub.domain.message_routes import CallerOrigin, RouteError, RouteSession
+from agent_context_hub.domain.message_routes import (
+    CallerOrigin,
+    RouteError,
+    RouteSession,
+    RouteTask,
+)
 from agent_context_hub.infrastructure.runtime.source_files import native_read_path
 
 CODEX_WINDOW = 64 * 1024 * 1024
 OTHER_WINDOW = 16 * 1024 * 1024
 MAX_RECORD = 2 * 1024 * 1024
+MAX_WINDOW_ROWS = 4096
 
 
 def window_limit(session: RouteSession) -> int:
@@ -110,7 +119,7 @@ def _codex_window(
     signature = hashlib.sha256()
     result: list[Record] = []
     while stream.tell() < end:
-        if len(result) >= 4096:
+        if len(result) >= MAX_WINDOW_ROWS:
             raise RouteError("observation_limit")
         offset = stream.tell()
         raw = stream.readline(min(MAX_RECORD + 1, end - offset))
@@ -172,6 +181,80 @@ def _codex_records(
         width = min(width * 2, CODEX_WINDOW)
 
 
+def _anchor_start(
+    session: RouteSession, stream: BinaryIO, stat: os.stat_result, value: dict[str, object],
+    *, end: int | None = None,
+) -> int:
+    end = stat.st_size if end is None else end
+    size = value.get("size")
+    if (
+        type(size) is not int or value.get("inode") != stat.st_ino
+        or value.get("session_id") != session.session_id
+        or value.get("generation") != session.generation or not 0 <= size <= end <= stat.st_size
+    ):
+        raise RouteError("source_generation_changed")
+    if end - size > window_limit(session):
+        raise RouteError("observation_limit")
+    stream.seek(max(0, size - 2048))
+    if digest(stream.read(min(size, 2048))) != value.get("tail_sha256"):
+        raise RouteError("source_generation_changed")
+    start = value.get("read_from", size)
+    if type(start) is not int or not 0 <= start <= size:
+        raise RouteError("source_generation_changed")
+    if end - start > window_limit(session):
+        raise RouteError("observation_limit")
+    if value.get("window_sha256") is not None:
+        _verify_span(stream, start, size, str(value["window_sha256"]))
+    return start
+
+
+def _rows_between(
+    session: RouteSession, stream: BinaryIO, start: int, end: int,
+    *, keep: Callable[[dict[str, object]], bool] | None = None,
+) -> tuple[Record, ...]:
+    stream.seek(start)
+    offset = start
+    result: list[Record] = []
+    scanned = 0
+    while offset < end:
+        if keep is None and len(result) >= MAX_WINDOW_ROWS:
+            raise RouteError("observation_limit")
+        scanned += 1
+        if keep is not None and scanned > 8 * MAX_WINDOW_ROWS:
+            raise RouteError("observation_limit")
+        line = stream.readline(min(MAX_RECORD + 1, end - offset))
+        if not line:
+            raise RouteError("source_generation_changed")
+        if len(line) > MAX_RECORD:
+            if session.endpoint != "codex":
+                raise RouteError("native_record_limit")
+            from .human_source import skip_snapshot
+
+            try:
+                skipped = skip_snapshot(stream, line, end - offset)
+            except RouteError:
+                raise RouteError("native_record_limit") from None
+            if skipped is None:
+                break
+            offset += skipped
+            continue
+        if not line.endswith(b"\n"):
+            break
+        try:
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("record")
+        except ValueError, TypeError, RecursionError:
+            raise RouteError("schema_mismatch") from None
+        if keep is None or keep(row):
+            if len(result) >= MAX_WINDOW_ROWS:
+                raise RouteError("observation_limit")
+            proof = {"start": offset, "end": offset + len(line), "sha256": digest(line)}
+            result.append((row, proof))
+        offset += len(line)
+    return tuple(result)
+
+
 def records(
     session: RouteSession, value: dict[str, object] | None = None, *, need_turn: str | None = None
 ) -> tuple[Record, ...]:
@@ -180,80 +263,149 @@ def records(
     ):
         raise RouteError("source_unverified")
     path = source_path(session)
-    offset = 0
-    result: list[Record] = []
     with path.open("rb") as stream:
         stat = os.fstat(stream.fileno())
-        if value is None:
-            if session.endpoint == "codex":
-                return _codex_records(path, stream, stat, need_turn)
-            offset = max(0, stat.st_size - MAX_RECORD)
-            stream.seek(offset)
-            if offset:
-                stream.readline(MAX_RECORD)
-                offset = stream.tell()
+        if value is not None:
+            start = _anchor_start(session, stream, stat, value)
+        elif session.endpoint == "codex":
+            return _codex_records(path, stream, stat, need_turn)
         else:
-            size = value.get("size")
-            if (
-                type(size) is not int
-                or value.get("inode") != stat.st_ino
-                or value.get("session_id") != session.session_id
-                or value.get("generation") != session.generation
-                or not 0 <= size <= stat.st_size
-            ):
-                raise RouteError("source_generation_changed")
-            assert isinstance(size, int)
-            if stat.st_size - size > window_limit(session):
-                raise RouteError("observation_limit")
-            stream.seek(max(0, size - 2048))
-            if digest(stream.read(min(size, 2048))) != value.get("tail_sha256"):
-                raise RouteError("source_generation_changed")
-            read_from = value.get("read_from", size)
-            if type(read_from) is not int or not 0 <= read_from <= size:
-                raise RouteError("source_generation_changed")
-            if stat.st_size - read_from > window_limit(session):
-                raise RouteError("observation_limit")
-            stream.seek(read_from)
-            prefix = stream.read(size - read_from)
-            if value.get("window_sha256") is not None and digest(prefix) != value["window_sha256"]:
-                raise RouteError("source_generation_changed")
-            stream.seek(read_from)
-            offset = read_from
-        if stat.st_size - offset > window_limit(session):
-            raise RouteError("observation_limit")
-        while offset < stat.st_size:
-            if len(result) >= 4096:
-                raise RouteError("observation_limit")
-            line = stream.readline(min(MAX_RECORD + 1, stat.st_size - offset))
-            if len(line) > MAX_RECORD:
-                if session.endpoint != "codex":
-                    raise RouteError("native_record_limit")
-                # Never skip an ordinary message, only recognized top-level native state.
-                from .human_source import skip_snapshot
-
-                try:
-                    skipped = skip_snapshot(stream, line, stat.st_size - offset)
-                except RouteError:
-                    raise RouteError("native_record_limit") from None
-                if skipped is None:
-                    break
-                offset += skipped
-                continue
-            if not line.endswith(b"\n"):
-                break
-            try:
-                value_json = json.loads(line)
-                if not isinstance(value_json, dict):
-                    raise ValueError("record")
-                row: dict[str, object] = {str(k): v for k, v in value_json.items()}
-            except ValueError, TypeError, RecursionError:
-                raise RouteError("schema_mismatch") from None
-            proof = {"start": offset, "end": offset + len(line), "sha256": digest(line)}
-            result.append((row, proof))
-            offset += len(line)
+            start = max(0, stat.st_size - MAX_RECORD)
+            if start:
+                stream.seek(start)
+                stream.readline(MAX_RECORD)
+                start = stream.tell()
+        result = _rows_between(session, stream, start, stat.st_size)
         if path.stat().st_ino != stat.st_ino or os.fstat(stream.fileno()).st_size < stat.st_size:
             raise RouteError("source_generation_changed")
-    return tuple(result)
+    return result
+
+
+def observation_records(
+    session: RouteSession, anchors: dict[str, dict[str, object]]
+) -> tuple[tuple[Record, ...], dict[str, str], int]:
+    """Read overlapping permit windows once. Only a window containing a bad span fails."""
+    path = source_path(session)
+    errors: dict[str, str] = {}
+    starts: dict[int, list[str]] = {}
+    segments: list[tuple[Record, ...]] = []
+    count = 0
+    with path.open("rb") as stream:
+        stat = os.fstat(stream.fileno())
+        for rid, value in anchors.items():
+            try:
+                start = _anchor_start(session, stream, stat, value)
+                # A partial-line anchor must not cut another receipt's native record in two.
+                if 0 < start < stat.st_size:
+                    stream.seek(start - 1)
+                    if stream.read(1) != b"\n":
+                        raise RouteError("source_generation_changed")
+                starts.setdefault(start, []).append(rid)
+            except RouteError as error:
+                errors[rid] = error.code
+        end = stat.st_size
+        last_record_end = end
+        for start in sorted(starts, reverse=True):
+            try:
+                segment = _rows_between(session, stream, start, end)
+                if segment and not count:
+                    last_record_end = cast(int, segment[-1][1]["end"])
+                count += len(segment)
+                if count > MAX_WINDOW_ROWS or (
+                    count == MAX_WINDOW_ROWS and last_record_end < stat.st_size
+                ):
+                    raise RouteError("observation_limit")
+            except RouteError as error:
+                # Every earlier start contains this span. Later suffixes are already complete.
+                for position, ids in starts.items():
+                    if position <= start:
+                        errors.update(dict.fromkeys(ids, error.code))
+                break
+            segments.append(segment)
+            end = start
+        if path.stat().st_ino != stat.st_ino or os.fstat(stream.fileno()).st_size < stat.st_size:
+            raise RouteError("source_generation_changed")
+    return tuple(row for segment in reversed(segments) for row in segment), errors, stat.st_size
+
+
+def confirmed_codex_records(task: RouteTask, end: int) -> tuple[Record, ...]:
+    """Recheck a previously witnessed input against a complete byte-bounded snapshot."""
+    session = task.receiver
+    if session.endpoint != "codex" or not task.permit_id:
+        raise RouteError("native_input_unqualified")
+    path = source_path(session)
+    with path.open("rb") as stream:
+        stat = os.fstat(stream.fileno())
+        start = _anchor_start(session, stream, stat, task.anchor, end=end)
+        permit_size = cast(int, task.anchor["size"])
+        match = None
+        for witness in task.source_evidence:
+            if not task.has_window((witness,)):
+                continue
+            a, b = cast(int, witness["start"]), cast(int, witness["end"])
+            if b <= permit_size or b > end or b - a > window_limit(session):
+                continue
+            _verify_span(stream, a, b, str(obj(witness["window_object"])["sha256"]))
+            previous = _rows_between(session, stream, max(start, a), b)
+            match = codex_input(task, previous)
+            if match and any(
+                obj(row.get("payload")).get("id") == match[1]
+                and cast(int, proof["start"]) >= permit_size
+                for row, proof in previous
+            ):
+                break
+            match = None
+        if match is None:
+            raise RouteError("observation_limit")
+        root, input_id, _ = match
+
+        def relevant(row: dict[str, object]) -> bool:
+            payload = obj(row.get("payload"))
+            kind = payload.get("type")
+            if row.get("type") == "event_msg":
+                if kind == "item_completed":
+                    return obj(payload.get("item")).get("id") == input_id
+                if kind == "task_started" and task.tracks_interruption:
+                    return True
+                return payload.get("turn_id") == root and kind in (
+                    "task_started", "turn_aborted", "task_complete"
+                )
+            if row.get("type") != "response_item":
+                return False
+            turn = obj(payload.get("internal_chat_message_metadata_passthrough")).get("turn_id")
+            if kind == "function_call_output":
+                if contains_once(payload.get("output"), task.envelope.body):
+                    if (turn, payload.get("id")) != (root, input_id):
+                        raise RouteError("native_input_ambiguous")
+                    return True
+                if payload.get("id") == input_id:
+                    raise RouteError("native_input_conflict")
+                return turn == root and payload.get("name") in (
+                    "peer_message", "send_message_to_thread"
+                )
+            return turn == root and kind == "message" and (
+                payload.get("role") == "user" or (
+                    payload.get("role") == "assistant"
+                    and payload.get("phase") in ("final", "final_answer")
+                )
+            )
+
+        stream.seek(start)
+        raw = stream.read(end - start)
+        if len(raw) != end - start:
+            raise RouteError("source_generation_changed")
+        with BytesIO(raw) as snapshot:
+            rows = _rows_between(session, snapshot, 0, len(raw), keep=relevant)
+        if not rows or codex_input(task, rows) != match:
+            raise RouteError("native_input_conflict")
+        _verify_span(stream, start, end, digest(raw))
+        if path.stat().st_ino != stat.st_ino or os.fstat(stream.fileno()).st_size < end:
+            raise RouteError("source_generation_changed")
+    return tuple(
+        (row, {**proof, "start": start + cast(int, proof["start"]),
+               "end": start + cast(int, proof["end"])})
+        for row, proof in rows
+    )
 
 
 async def resolve_caller(

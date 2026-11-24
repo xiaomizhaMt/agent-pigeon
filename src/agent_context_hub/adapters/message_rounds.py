@@ -3,6 +3,7 @@
 import hashlib
 import json
 import xml.etree.ElementTree as ET
+from bisect import bisect_left
 from typing import cast
 
 from agent_context_hub.domain.message_routes import (
@@ -502,12 +503,23 @@ def observe_rounds(
 ) -> tuple[RouteObservation, ...]:
     if not tasks:
         return ()
+    # Shared decoding may start before a newer permit's own observation window.
+    offsets = (
+        [cast(int, proof["start"]) for _, proof in rows]
+        if len(tasks) > 1 and any(type(t.anchor.get("read_from")) is int for t in tasks)
+        else []
+    )
+
+    def window_for(task: RouteTask) -> tuple[Record, ...]:
+        start = task.anchor.get("read_from")
+        return rows[bisect_left(offsets, start):] if offsets and type(start) is int else rows
+
     matches: dict[str, tuple[str, str, str]] = {}
     failures: dict[str, str] = {}
     for task in tasks:
         try:
             found = (claude_input if task.receiver.endpoint == "claude" else codex_input)(
-                task, rows
+                task, window_for(task)
             )
             if found:
                 matches[task.request_id] = found
@@ -519,8 +531,9 @@ def observe_rounds(
             result.append(RouteObservation(task.request_id, "unknown", failures[task.request_id]))
             continue
         found = matches.get(task.request_id)
+        window = window_for(task)
         if found is None:
-            hint = _interruption_reason(task, rows, None, None, None)
+            hint = _interruption_reason(task, window, None, None, None)
             pending_reason = hint or task.reason or "native_input_pending"
             if pending_reason == POSSIBLE_INTERRUPTION:
                 result.append(
@@ -568,10 +581,10 @@ def observe_rounds(
             # An observed attachment stays a separate input even if its local source ID is reused.
             matched_inputs = {matches[rid][1] for rid in members}
             matched_inputs.add(root)
-            input_count = max(len(members), len(matched_inputs), claude_input_count(rows, root))
+            input_count = max(len(members), len(matched_inputs), claude_input_count(window, root))
         try:
             final = (claude_final if task.receiver.endpoint == "claude" else codex_final)(
-                rows, root
+                window, root
             )
         except RouteError as exc:
             result.append(
@@ -579,7 +592,7 @@ def observe_rounds(
             )
             continue
         if final is None:
-            reason = _interruption_reason(task, rows, root, native_input, mode)
+            reason = _interruption_reason(task, window, root, native_input, mode)
             result.append(
                 RouteObservation(
                     task.request_id,

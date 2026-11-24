@@ -32,8 +32,17 @@ from .codex_host import verify_profile
 from .qualification_generations import ANCHOR_KEY
 from .route_child import run_route_child
 from .route_profiles import RouteProfiles
-from .route_sources import anchor, evidence_window, records
+from .route_sources import (
+    anchor,
+    confirmed_codex_records,
+    evidence_window,
+    observation_records,
+    records,
+    source_path,
+)
 from .windows_process import file_version
+
+SourceKey = tuple[str, str, str, int | None]
 
 
 class NativeSessionTransport:
@@ -52,6 +61,7 @@ class NativeSessionTransport:
         self._statuses: dict[str, tuple[str, float]] = {}
         self._profile_signature: tuple[int, int, int] | None = None
         self._rejections: CodexRejectionDiagnostics | None = None
+        self._codex_rechecks: dict[str, float] = {}
 
     @property
     def profiles(self) -> RouteProfiles:
@@ -271,8 +281,64 @@ class NativeSessionTransport:
             "native_generation": receiver.generation,
         }
 
+    async def _read_source(
+        self, group: list[RouteTask]
+    ) -> tuple[tuple[Record, ...], list[RouteTask], list[RouteObservation]]:
+        first = group[0]
+        end: int | None = None
+        if all(task.anchor == first.anchor for task in group):
+            try:
+                return await asyncio.to_thread(records, first.receiver, first.anchor), group, []
+            except RouteError as error:
+                data: tuple[Record, ...] = ()
+                errors = {t.request_id: error.code for t in group}
+        else:
+            data, errors, end = await asyncio.to_thread(
+                observation_records, first.receiver, {t.request_id: t.anchor for t in group}
+            )
+        readable = [t for t in group if t.request_id not in errors]
+        candidates = [
+            t for t in group if first.receiver.endpoint == "codex"
+            and errors.get(t.request_id) == "observation_limit" and t.has_window(t.source_evidence)
+            and (
+                t.state in ("delivered", "awaiting_reply")
+                or (t.state, t.reason) == ("unknown", "observation_limit")
+            )
+        ]
+        if candidates:
+            # Old receipts share one longer replay slot per source per poll. A newer
+            # independently readable receipt never has to wait for those rechecks.
+            chosen = min(candidates, key=lambda t: self._codex_rechecks.get(t.request_id, 0.0))
+            for t in candidates:
+                del errors[t.request_id]
+            if time.monotonic() >= self._codex_rechecks.get(chosen.request_id, 0.0):
+                if end is None:
+                    end = await asyncio.to_thread(
+                        lambda: source_path(first.receiver).stat().st_size
+                    )
+                merged = {cast(int, proof["start"]): (row, proof) for row, proof in data}
+                try:
+                    found = await asyncio.to_thread(confirmed_codex_records, chosen, end)
+                    if any(
+                        p["start"] in merged and merged[p["start"]][1] != p for _, p in found
+                    ):
+                        raise RouteError("source_generation_changed")
+                except (OSError, ValueError, RouteError) as error:
+                    errors[chosen.request_id] = (
+                        error.code if isinstance(error, RouteError)
+                        else "native_evidence_unavailable"
+                    )
+                else:
+                    merged.update((cast(int, p["start"]), (row, p)) for row, p in found)
+                    readable.append(chosen)
+                    data = tuple(merged[k] for k in sorted(merged))
+                self._codex_rechecks[chosen.request_id] = time.monotonic() + 30
+        return data, readable, [
+            self._unread(t, errors[t.request_id]) for t in group if t.request_id in errors
+        ]
+
     async def observe(self, tasks: tuple[RouteTask, ...]) -> tuple[RouteObservation, ...]:
-        by_source: dict[tuple[str, str, str, int | None], list[RouteTask]] = {}
+        by_source: dict[SourceKey, list[RouteTask]] = {}
         for task in tasks:
             # A conversation can rotate logs without changing its ID. Byte offsets and
             # anchors from different physical sources must never be compared or shared.
@@ -284,6 +350,8 @@ class NativeSessionTransport:
                 inode if type(inode) is int else None,
             )
             by_source.setdefault(key, []).append(task)
+        active = {t.request_id for t in tasks}
+        self._codex_rechecks = {k: v for k, v in self._codex_rechecks.items() if k in active}
         results = []
         for group in by_source.values():
             try:
@@ -292,8 +360,10 @@ class NativeSessionTransport:
                     and (await self.capability(group[0].receiver)).qualification != "verified"
                 ):
                     raise RouteError("native_route_unverified")
-                earliest = min(group, key=lambda t: cast(int, t.anchor.get("size", 0)))
-                data = await asyncio.to_thread(records, earliest.receiver, earliest.anchor)
+                data, group, failed = await self._read_source(group)
+                results.extend(failed)
+                if not group:
+                    continue
                 observed = observe_rounds(tuple(group), data, time.time())
                 originals = {t.request_id: t for t in group}
                 first_inputs_or_replies = {
@@ -310,7 +380,7 @@ class NativeSessionTransport:
                 window_error: str | None = None
                 if first_inputs_or_replies or closing:
                     try:
-                        window = await self._observation_window(earliest.receiver, data)
+                        window = await self._observation_window(group[0].receiver, data)
                     except (HubError, OSError, ValueError, RouteError) as error:
                         if not closing:
                             raise
@@ -361,8 +431,18 @@ class NativeSessionTransport:
                 reason = (
                     error.code if isinstance(error, RouteError) else "native_evidence_unavailable"
                 )
-                results.extend(RouteObservation(t.request_id, "unknown", reason) for t in group)
+                results.extend(self._unread(t, reason) for t in group)
         return tuple(results)
+
+    @staticmethod
+    def _unread(task: RouteTask, reason: str) -> RouteObservation:
+        if reason == "observation_limit" and task.state == "unknown" and task.reason:
+            # An incomplete reread cannot supersede an actual conflict or rejection.
+            reason = task.reason
+        return RouteObservation(
+            task.request_id, "unknown", reason, task.native_round, task.native_input,
+            task.actual_mode,
+        )
 
     async def notice_delivered(self, notice: ReplyNotice) -> bool:
         # Delivery is the native input, not a model acknowledgement that might loop.
