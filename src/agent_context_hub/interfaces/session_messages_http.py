@@ -20,6 +20,7 @@ from agent_context_hub.domain.message_routes import (
     RouteError,
     RouteInput,
     RouteSession,
+    RouteTask,
 )
 from agent_context_hub.domain.messaging import native_uuid
 from agent_context_hub.infrastructure.runtime.b_state import source_command
@@ -71,12 +72,12 @@ class ResultInput(ReceiverInput):
     reason: Annotated[str, Field(pattern=r"^[a-z0-9_]{1,100}$")] | None = None
 
 
-def page_values(
-    values: list[dict[str, object]],
+def page_values[T](
+    values: list[T],
     signature: object,
     cursor: str | None,
     limit: int,
-) -> tuple[list[dict[str, object]], str | None]:
+) -> tuple[list[T], str | None]:
     stamp = digest(canonical(signature).encode())
     start = 0
     if cursor:
@@ -316,28 +317,20 @@ def session_message_routes(
     ) -> dict[str, object]:
         authorize(request)
         engine = available()
-        selected = []
-        for task in await engine.ledger.tasks():
-            if (
-                receiver_session_id not in (None, task.receiver.session_id)
-                or state not in (None, task.state)
-                or chain_id not in (None, task.chain_id)
-                or delivery_mode not in (None, task.mode)
-            ):
-                continue
-            selected.append(await engine.task_view(task))
-        page, next_cursor = page_values(
-            selected,
-            [
-                receiver_session_id,
-                state,
-                chain_id,
-                delivery_mode,
-                [(t["request_id"], t["revision"]) for t in selected],
-            ],
-            cursor,
-            limit,
-        )
+
+        def select(rows: tuple[RouteTask, ...]) -> tuple[list[RouteTask], str | None]:
+            matching = [
+                task for task in rows if receiver_session_id in (None, task.receiver.session_id)
+                and state in (None, task.state) and chain_id in (None, task.chain_id)
+                and delivery_mode in (None, task.mode)
+            ]
+            signature = [
+                receiver_session_id, state, chain_id, delivery_mode,
+                [(t.request_id, t.revision) for t in matching],
+            ]
+            return page_values(matching, signature, cursor, limit)
+
+        page, next_cursor = await engine.task_views(select)
         grouped: dict[str, list[dict[str, object]]] = {}
         for item in page:
             receiver = item["receiver"]

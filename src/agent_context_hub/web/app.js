@@ -35,6 +35,8 @@ const ui = {
   messagingFingerprint: "",
   // Bumped by every messaging read and every decision; only the newest read may apply.
   messagingSeq: 0,
+  // The one messaging read in flight: { seq, quiet, pages, abort, done } | null.
+  messagingRead: null,
   // Directory pages kept loaded, projects seen, open folds, and reply pages read so far.
   messagingSessionPages: 1,
   messagingProjects: new Map(),
@@ -98,7 +100,8 @@ class ApiError extends Error {
   }
 }
 
-async function api(path, { method = "GET", body } = {}) {
+/* Only reads pass a signal; a decision that was sent is never cancelled from here. */
+async function api(path, { method = "GET", body, signal } = {}) {
   const headers = {};
   if (method !== "GET" && ui.csrf) headers["X-ACH-CSRF"] = ui.csrf;
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -110,14 +113,17 @@ async function api(path, { method = "GET", body } = {}) {
       credentials: "same-origin",
       cache: "no-store",
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
     });
   } catch (_) {
-    throw new ApiError("network");
+    // A read this page dropped itself says nothing about the service being reachable.
+    throw new ApiError(signal && signal.aborted ? "aborted" : "network");
   }
   let data = null;
   try {
     data = await response.json();
   } catch (_) {
+    if (signal && signal.aborted) throw new ApiError("aborted");
     data = null;
   }
   if (!response.ok) {
@@ -1292,7 +1298,7 @@ function messagingFilters() {
 }
 
 /* Pages of one snapshot only: if the list changes between pages, start over once. */
-async function loadSessionPages(filters, pages) {
+async function loadSessionPages(filters, pages, signal) {
   for (let attempt = 0; ; attempt += 1) {
     const items = [];
     let cursor = null;
@@ -1302,7 +1308,7 @@ async function loadSessionPages(filters, pages) {
         const params = new URLSearchParams({ limit: "20" });
         for (const [key, value] of Object.entries(filters)) if (value.trim()) params.set(key, value.trim());
         if (cursor) params.set("cursor", cursor);
-        const data = await api(`/v2/messaging/sessions?${params}`);
+        const data = await api(`/v2/messaging/sessions?${params}`, { signal });
         items.push(...data.sessions);
         cursor = data.next_cursor;
         read += 1;
@@ -1315,17 +1321,19 @@ async function loadSessionPages(filters, pages) {
 }
 
 /* Tasks arrive oldest first in pages, so the whole list (up to a cap) is read before grouping. */
-async function loadTaskPages() {
+async function loadTaskPages(signal, onPage) {
   for (let attempt = 0; ; attempt += 1) {
     const items = [];
     let cursor = null;
     let read = 0;
+    onPage(read);
     try {
       do {
-        const data = await api(`/v2/messaging/tasks?limit=${TASK_PAGE_LIMIT}${cursor ? `&cursor=${enc(cursor)}` : ""}`);
+        const data = await api(`/v2/messaging/tasks?limit=${TASK_PAGE_LIMIT}${cursor ? `&cursor=${enc(cursor)}` : ""}`, { signal });
         for (const queue of data.receiver_queues) items.push(...queue.tasks);
         cursor = data.next_cursor;
         read += 1;
+        onPage(read);
       } while (cursor && read < TASK_PAGE_CAP);
       items.sort((a, b) => a.enqueue_sequence - b.enqueue_sequence);
       return { items, truncated: !!cursor };
@@ -1341,25 +1349,74 @@ function messagingFingerprint(model) {
   return JSON.stringify(model, (key, value) => (key === "last_activity" ? undefined : value));
 }
 
-async function loadMessaging({ quiet = false } = {}) {
-  const seq = ++ui.messagingSeq;
+/*
+ * At most one read runs at a time. A poll joins the read in flight, because restarting it every
+ * few seconds could keep a long list from ever finishing. Anything the user asks for replaces it.
+ */
+function loadMessaging({ quiet = false } = {}) {
+  if (quiet && ui.messagingRead) return ui.messagingRead.done;
+  cancelMessagingRead();
+  const read = { seq: ++ui.messagingSeq, quiet, pages: 0, abort: new AbortController(), done: null };
+  ui.messagingRead = read;
+  showMessagingRead();
+  read.done = readMessaging(read).finally(() => {
+    read.abort.abort(); // one list failing can end the read while the others are still being fetched
+    if (ui.messagingRead !== read) return;
+    ui.messagingRead = null;
+    showMessagingRead();
+  });
+  return read.done;
+}
+
+/* Stops waiting for a read. The service may still finish what it already received. */
+function cancelMessagingRead() {
+  const read = ui.messagingRead;
+  if (!read) return;
+  ui.messagingRead = null;
+  read.abort.abort();
+  showMessagingRead();
+}
+
+/* Polls stay silent; only a read the user is waiting for shows how far it got. */
+function messagingReadText() {
+  const read = ui.messagingRead;
+  if (!read || read.quiet) return "";
+  return read.pages ? `正在读取，任务列表已读 ${read.pages} 页…` : "正在读取…";
+}
+
+/* Pages update this one line; the page itself is drawn once, when the read ends. */
+function showMessagingRead() {
+  const note = byId("messaging-read");
+  if (!note) return;
+  const text = messagingReadText();
+  if (text) note.textContent = text;
+  note.hidden = !text;
+}
+
+async function readMessaging(read) {
+  const { seq, quiet, abort: { signal } } = read;
+  const stale = () => signal.aborted || seq !== ui.messagingSeq;
+  const onPage = (pages) => {
+    read.pages = pages;
+    if (ui.messagingRead === read) showMessagingRead();
+  };
   // Each list fails on its own; an unreadable list is shown as unreadable, never as empty.
   const part = (promise) => promise.catch((error) => {
-    if (error.code === "authentication" || error.code === "network") throw error;
+    if (["authentication", "network", "aborted"].includes(error.code)) throw error;
     return { error };
   });
   let next;
   try {
     const [status, sessions, tasks, chains] = await Promise.all([
-      api("/v2/messaging/status"),
-      part(loadSessionPages({ ...messagingFilters() }, ui.messagingSessionPages)),
-      part(loadTaskPages()),
-      part(api("/v2/messaging/chains").then((data) => ({ items: data.chains }))),
+      api("/v2/messaging/status", { signal }),
+      part(loadSessionPages({ ...messagingFilters() }, ui.messagingSessionPages, signal)),
+      part(loadTaskPages(signal, onPage)),
+      part(api("/v2/messaging/chains", { signal }).then((data) => ({ items: data.chains }))),
     ]);
     next = { status, sessions, tasks, chains };
   } catch (error) {
     // A slower, older read must not overwrite what a newer read or a decision already showed.
-    if (seq !== ui.messagingSeq) return;
+    if (stale()) return;
     if (error.code === "authentication" || error.code === "network") {
       state.messaging = { error };
       ui.messagingFingerprint = null;
@@ -1368,7 +1425,7 @@ async function loadMessaging({ quiet = false } = {}) {
     }
     next = { error };
   }
-  if (seq !== ui.messagingSeq) return;
+  if (stale()) return;
   for (const session of (next.sessions && next.sessions.items) || []) {
     ui.messagingProjects.set(session.project.key,
       session.project.kind === "projectless" ? "无项目" : session.project.directory || "项目未知");
@@ -1385,6 +1442,7 @@ async function loadMessaging({ quiet = false } = {}) {
 /* Run one panel decision, then show the service's current facts; never retry a decision. */
 async function messagingAct(scope, task, success) {
   ui.messagingSeq += 1; // reads started before this decision are now stale
+  cancelMessagingRead();
   const ok = await act(scope, task, { success });
   await loadMessaging();
   return ok;
@@ -1477,7 +1535,8 @@ function messagingView(model) {
 function viewMessaging() {
   const page = h("div", { class: "page" },
     pageHead("传话", "对话之间直接在 Codex 和 Claude 里互发任务，平时不用打开这一页。这里用来排查：哪条没发出、结果不明、唤醒失败或升级后暂停；取消和放弃也在这里。",
-      refreshButton(() => loadMessaging())));
+      // Quick clicks do not pile up, but after a moment a slow read can be replaced.
+      refreshButton(() => Promise.race([loadMessaging(), new Promise((resolve) => setTimeout(resolve, 3000))]))));
   const banner = connectionBanner();
   if (banner) page.append(banner);
   if (ui.connection !== "online") {
@@ -1485,10 +1544,9 @@ function viewMessaging() {
     return page;
   }
   const model = state.messaging;
-  if (!model) {
-    page.append(h("p", { class: "loading", text: "正在读取…" }));
-    return page;
-  }
+  const reading = messagingReadText();
+  page.append(h("p", { class: "loading", id: "messaging-read", hidden: !reading && !!model, text: reading || "正在读取…" }));
+  if (!model) return page;
   if (model.error) {
     page.append(emptyState("暂时读不到传话状态", explain(model.error)));
     return page;
@@ -2157,6 +2215,8 @@ async function start() {
     // A link inside the dialog leaves the page it was opened over.
     if (byId("dialog").open) byId("dialog").close();
     parseRoute();
+    // The service page shows part of the same facts, so it may use a read already in flight.
+    if (ui.route !== "messaging" && ui.route !== "service") cancelMessagingRead();
     onRoute();
   });
   renderChrome();

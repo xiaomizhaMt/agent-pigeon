@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
@@ -24,15 +25,16 @@ from agent_context_hub.domain.message_routes import (
 from .claude_wake import CONFIRM_SECONDS, EXIT_SECONDS, HOLD_SECONDS, WakeWaiters
 from .core_ports import Clock, Identifiers
 from .message_route_ports import (
+    TERMINAL,
     HumanMaintenance,
     RouteCodec,
     RouteDirectory,
     RouteGuard,
     RouteLedger,
     RouteTransport,
+    TaskPageSelector,
 )
 
-TERMINAL = frozenset({"reply_received", "cancelled", "abandoned", "not_sent"})
 OBSERVABLE = frozenset({"delivering", "delivered", "awaiting_reply", "unknown"})
 
 
@@ -221,65 +223,65 @@ class SessionMessaging:
         return await self.task_view(task)
 
     async def task_view(self, task: RouteTask) -> dict[str, object]:
-        view = task.public()
-        all_tasks = await self.ledger.tasks()
-        waiting = [
-            t
-            for t in all_tasks
-            if t.receiver.session_id == task.receiver.session_id
-            and t.mode == "queue"
-            and t.state not in TERMINAL
-            and t.permit_id is None
-        ]
-        view["queue_position"] = (
-            next((i + 1 for i, t in enumerate(waiting) if t.request_id == task.request_id), None)
-            if task.mode == "queue"
-            else None
-        )
-        previous = next(
-            (
-                t
-                for t in all_tasks
-                if t.receiver.session_id == task.receiver.session_id
-                and t.sequence < task.sequence
-                and t.state == "unknown"
-            ),
-            None,
-        )
-        view["ordering_barrier"] = previous.request_id if previous else None
-        view["ordering_barrier_reason"] = previous.reason if previous else None
-        view["origin_candidates"] = [
-            {"request_id": t.request_id, "sender": t.sender.public(), "chain_id": t.chain_id}
-            for t in all_tasks
-            if t.request_id in task.origin_candidates
-        ]
-        view.update(reply_state="pending" if task.permit_id else "none", shared_with=[])
-        if task.reply_group_id is not None:
-            group = await self.ledger.reply(task.reply_group_id)
-            view.update(
-                reply_state="available_shared" if group.shared else "available_single",
-                shared_with=list(group.members),
-                native_input_count=group.native_input_count,
-                other_native_input_count=max(0, group.native_input_count - len(group.members)),
+        page, _ = await self.task_views(lambda _: ([task], None))
+        return page[0]
+
+    async def task_views(
+        self, select: TaskPageSelector
+    ) -> tuple[list[dict[str, object]], str | None]:
+        snapshot = await self.ledger.task_view_snapshot(select)
+        if not snapshot.page:
+            return [], snapshot.next_cursor
+        by_id = {}
+        first_unknown: dict[str, RouteTask] = {}
+        counts: Counter[str] = Counter()
+        positions: dict[str, int] = {}
+        for item in snapshot.tasks:
+            sid = item.receiver.session_id
+            by_id[item.request_id] = item
+            if item.state == "unknown":
+                first_unknown.setdefault(sid, item)
+            if item.mode == "queue" and item.permit_id is None and item.state not in TERMINAL:
+                counts[sid] += 1
+                positions[item.request_id] = counts[sid]
+
+        views = []
+        for task in snapshot.page:
+            view = task.public()
+            view["queue_position"] = (
+                positions.get(task.request_id) if task.mode == "queue" else None
             )
-        notice = next(
-            (
-                n
-                for n in await self.ledger.notices()
-                if n.reply_group_id == task.reply_group_id
-                and n.recipient.session_id == task.sender.session_id
-            ),
-            None,
-        )
-        view.update(
-            notification_id=notice.notification_id if notice else None,
-            reply_notice_state=notice.state if notice else "not_needed",
-        )
-        chain = next(
-            (c for c in await self.ledger.chains() if c["chain_id"] == task.chain_id), None
-        )
-        view["budget"] = chain
-        return view
+            earlier = first_unknown.get(task.receiver.session_id)
+            barrier = earlier if earlier and earlier.sequence < task.sequence else None
+            view["ordering_barrier"] = barrier.request_id if barrier else None
+            view["ordering_barrier_reason"] = barrier.reason if barrier else None
+            candidates = sorted(
+                (by_id[rid] for rid in set(task.origin_candidates) if rid in by_id),
+                key=lambda row: row.sequence,
+            )
+            view["origin_candidates"] = [
+                {"request_id": t.request_id, "sender": t.sender.public(), "chain_id": t.chain_id}
+                for t in candidates
+            ]
+            view.update(reply_state="pending" if task.permit_id else "none", shared_with=[])
+            notification_id: str | None = None
+            notice_state = "not_needed"
+            if task.reply_group_id is not None:
+                group = snapshot.replies[task.reply_group_id]
+                view.update(
+                    reply_state="available_shared" if group.shared else "available_single",
+                    shared_with=list(group.members), native_input_count=group.native_input_count,
+                    other_native_input_count=max(0, group.native_input_count - len(group.members)),
+                )
+                notice = snapshot.notices.get((task.reply_group_id, task.sender.session_id))
+                if notice is not None:
+                    notification_id, notice_state = notice
+            view.update(notification_id=notification_id, reply_notice_state=notice_state)
+            view["budget"] = (
+                snapshot.chains.get(task.chain_id) if task.chain_id is not None else None
+            )
+            views.append(view)
+        return views, snapshot.next_cursor
 
     async def ready_replies(
         self,

@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, replace
@@ -11,6 +12,11 @@ from typing import Literal
 
 from pydantic import TypeAdapter, ValidationError
 
+from agent_context_hub.application.message_route_ports import (
+    TERMINAL,
+    TaskPageSelector,
+    TaskViewSnapshot,
+)
 from agent_context_hub.domain.human_messages import HumanCursor, HumanEvent
 from agent_context_hub.domain.message_routes import (
     CallerOrigin,
@@ -42,8 +48,10 @@ def task_value(raw: str) -> RouteTask:
 
 
 @contextmanager
-def transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    connection.execute("BEGIN IMMEDIATE")
+def transaction(
+    connection: sqlite3.Connection, *, write: bool = True
+) -> Iterator[sqlite3.Connection]:
+    connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
     try:
         yield connection
         connection.execute("COMMIT")
@@ -115,6 +123,51 @@ class SqliteMessageRoutes:
                 )
             )
         )
+
+    async def task_view_snapshot(self, select: TaskPageSelector) -> TaskViewSnapshot:
+        def read() -> TaskViewSnapshot:
+            with transaction(self.state._db(), write=False) as db:
+                ordered = []
+                pending: Counter[str] = Counter()
+                paused: Counter[str] = Counter()
+                for raw, cid, state in db.execute(
+                    "SELECT payload,chain_id,state FROM messaging_tasks_v2 ORDER BY sequence"
+                ):
+                    ordered.append(task_value(raw))
+                    # Match _chain's stored chain/state columns, including older rows.
+                    if cid is not None and state not in TERMINAL:
+                        pending[cid] += 1
+                        if state == "budget_paused":
+                            paused[cid] += 1
+                tasks = tuple(ordered)
+                page, cursor = select(tasks)
+                chain_ids = {t.chain_id for t in page if t.chain_id is not None}
+                group_ids = {t.reply_group_id for t in page if t.reply_group_id is not None}
+                chains = self._page_chains(db, chain_ids, pending, paused)
+                notices: dict[tuple[str, str], tuple[str, str]] = {}
+                replies: dict[str, ReplyGroup] = {}
+                if group_ids:
+                    marks = ",".join("?" for _ in group_ids)
+                    keys = tuple(group_ids)
+                    for gid, raw in db.execute(
+                        "SELECT reply_group_id,payload FROM messaging_reply_groups "
+                        f"WHERE reply_group_id IN ({marks})", keys,
+                    ):
+                        replies[gid] = GROUP.validate_json(raw, strict=True, extra="forbid")
+                    if len(group_ids) != len(replies):
+                        raise RouteError("not_found")
+                    for raw, in db.execute(
+                        "SELECT payload FROM messaging_notifications "
+                        f"WHERE reply_group_id IN ({marks}) ORDER BY rowid", keys,
+                    ):
+                        notice = NOTICE.validate_json(raw, strict=True, extra="forbid")
+                        notices.setdefault(
+                            (notice.reply_group_id, notice.recipient.session_id),
+                            (notice.notification_id, notice.state),
+                        )
+                return TaskViewSnapshot(tasks, page, cursor, notices, replies, chains)
+
+        return await self.state._run(read)
 
     async def chain_origin(self, caller: CallerOrigin, human_id: str) -> ChainOrigin:
         def operation() -> ChainOrigin:
@@ -352,20 +405,43 @@ class SqliteMessageRoutes:
 
         return await self.state._run(operation)
 
-    @staticmethod
-    def _chain(db: sqlite3.Connection, cid: str) -> dict[str, object]:
+    @classmethod
+    def _chain(cls, db: sqlite3.Connection, cid: str) -> dict[str, object]:
         row = db.execute(
             "SELECT root_session,root_turn,reserved,used,revision,budget_epoch,epoch_used_base,"
             "last_reset FROM messaging_chains WHERE chain_id=?", (cid,)
         ).fetchone()
         if row is None:
             raise RouteError("not_found")
-        root_session, root_turn, reserved, used, revision, epoch, base, last_reset = row
         pending, paused = db.execute(
             "SELECT count(*),count(CASE WHEN state='budget_paused' THEN 1 END) "
             "FROM messaging_tasks_v2 WHERE chain_id=? AND "
             "state NOT IN ('reply_received','cancelled','abandoned','not_sent')", (cid,)
         ).fetchone()
+        return cls._chain_view(cid, row, pending, paused)
+
+    @classmethod
+    def _page_chains(
+        cls, db: sqlite3.Connection, ids: set[str], pending: Counter[str], paused: Counter[str],
+    ) -> dict[str, dict[str, object]]:
+        if not ids:
+            return {}
+        marks = ",".join("?" for _ in ids)
+        return {
+            row[0]: cls._chain_view(row[0], row[1:], pending[row[0]], paused[row[0]])
+            for row in db.execute(
+                "SELECT chain_id,root_session,root_turn,reserved,used,revision,budget_epoch,"
+                f"epoch_used_base,last_reset FROM messaging_chains WHERE chain_id IN ({marks})",
+                tuple(ids),
+            )
+        }
+
+    @staticmethod
+    def _chain_view(
+        cid: str, row: tuple[str, str, int, int, int, int, int, str | None],
+        pending: int, paused: int,
+    ) -> dict[str, object]:
+        root_session, root_turn, reserved, used, revision, epoch, base, last_reset = row
         return {
             "chain_id": cid,
             "root_session": root_session,

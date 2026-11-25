@@ -1,5 +1,7 @@
 """Ports for B2. None starts a client as a side effect of reading state."""
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Protocol
 
 from agent_context_hub.domain.message_routes import (
@@ -15,6 +17,19 @@ from agent_context_hub.domain.message_routes import (
     RouteSession,
     RouteTask,
 )
+
+TERMINAL = frozenset({"reply_received", "cancelled", "abandoned", "not_sent"})
+type TaskPageSelector = Callable[[tuple[RouteTask, ...]], tuple[list[RouteTask], str | None]]
+
+
+@dataclass(frozen=True)
+class TaskViewSnapshot:
+    tasks: tuple[RouteTask, ...]
+    page: list[RouteTask]
+    next_cursor: str | None
+    notices: dict[tuple[str, str], tuple[str, str]]
+    replies: dict[str, ReplyGroup]
+    chains: dict[str, dict[str, object]]
 
 
 class RouteDirectory(Protocol):
@@ -69,6 +84,7 @@ class RouteTransport(Protocol):
 
 
 class RouteLedger(Protocol):
+    async def task_view_snapshot(self, select: TaskPageSelector) -> TaskViewSnapshot: ...
     async def wake_view(self, session: RouteSession) -> dict[str, object]: ...
     async def reserve_wake(self, session: RouteSession, now: float) -> tuple[bool, float, str]: ...
     async def wake_state(self, session: RouteSession, state: str) -> None: ...
