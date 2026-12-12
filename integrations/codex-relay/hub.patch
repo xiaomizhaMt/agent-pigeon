@@ -1,0 +1,510 @@
+--- a/src/agent_context_hub/adapters/route_envelope.py
++++ b/src/agent_context_hub/adapters/route_envelope.py
+@@ -100,6 +100,9 @@
+ 
+ 
+ class MessageRouteCodec:
++    def __init__(self, *, relay_source: str | None = None) -> None:
++        self.relay_source = relay_source
++
+     def wake_notification(
+         self, notice_id: str, permit_id: str, group: ReplyGroup, tasks: tuple[RouteTask, ...],
+     ) -> tuple[str, str]:
+@@ -144,9 +147,12 @@
+         body = wrap(payload, "task", request_id)
+         if value.target_session_id.startswith("codex:"):
+             target = value.target_session_id.partition(":")[2]
+-            body = bubble(target, body)
++            if self.relay_source == target:
++                raise RouteError("relay_self_target")
++            # Freeze the exact XML Desktop will produce. The driver sends only the inner text.
++            body = bubble(self.relay_source or target, body)
+         result = frozen_body(request_id, body)
+-        if value.target_session_id.startswith("codex:"):
++        if value.target_session_id.startswith("codex:") and not self.relay_source:
+             target = value.target_session_id.partition(":")[2]
+             check_submission_size(target, result, value.delivery_mode)
+             if value.delivery_mode == "insert":
+--- a/src/agent_context_hub/adapters/message_rounds.py
++++ b/src/agent_context_hub/adapters/message_rounds.py
+@@ -192,7 +192,8 @@
+ 
+ def codex_input(task: RouteTask, rows: tuple[Record, ...]) -> tuple[str, str, str] | None:
+     found: dict[str, str] = {}
+-    for record, _ in rows:
++    relay_source = task.anchor.get("relay_source_id")
++    for record, evidence in rows:
+         data = obj(record.get("payload"))
+         if record.get("type") != "response_item" or data.get("type") != "function_call_output":
+             continue
+@@ -207,8 +208,20 @@
+                 raise RouteError("native_input_unqualified")
+             bridge = unbubble(task.envelope.body)
+             if bridge is not None:
+-                # This link is the receiver's UI anchor, not the real sender identity.
+-                if output != task.envelope.body or bridge[0] != task.receiver.actor_id:
++                # A relay has a real, pinned executor. Historical links stay receiver-bound.
++                expected_link = task.receiver.actor_id
++                if relay_source is not None:
++                    at, floor = evidence.get("start"), task.anchor.get("size")
++                    if (
++                        not isinstance(relay_source, str) or not task.permit_id
++                        or not task.anchor.get("desktop_relay_v1")
++                        or relay_source == task.receiver.actor_id
++                        or type(at) is not int or type(floor) is not int or at < floor
++                        or digest(task.envelope.body.encode()) != task.envelope.body_sha256
++                    ):
++                        raise RouteError("native_origin_mismatch")
++                    expected_link = relay_source
++                if output != task.envelope.body or bridge[0] != expected_link:
+                     raise RouteError("native_origin_mismatch")
+             else:
+                 # Preserve old native-delegation sample receipts and their source check.
+@@ -876,7 +889,9 @@
+     return left == right
+ 
+ 
+-def codex_caller(session: RouteSession, turn: str, rows: tuple[Record, ...]) -> CallerOrigin:
++def codex_caller(
++    session: RouteSession, turn: str, rows: tuple[Record, ...], *, relay_source: str | None = None
++) -> CallerOrigin:
+     starts = [
+         obj(r.get("payload"))
+         for r, _ in rows
+@@ -910,7 +925,7 @@
+                 continue
+             bridge = unbubble(data.get("output"))
+             if bridge is not None and (
+-                bridge[0] != session.actor_id
++                bridge[0] not in (session.actor_id, relay_source)
+                 or data.get("namespace") != "codex_app"
+                 or data.get("name") != "send_message_to_thread"
+             ):
+@@ -936,6 +951,7 @@
+             cast(OriginKind, next(iter(kinds))),
+             tuple(v[1] for v in peers.values()),
+             tuple(v[2] for v in peers.values()),
++            peer_item_ids=tuple(peers),
+         )
+     if humans and all(manual_attribution(obj(s.get("turn_attribution"))) for s in starts):
+         return CallerOrigin(session, turn, humans[0], "human")
+--- a/src/agent_context_hub/infrastructure/runtime/route_sources.py
++++ b/src/agent_context_hub/infrastructure/runtime/route_sources.py
+@@ -413,6 +413,8 @@
+     turn_id: str | None,
+     tool: str,
+     arguments: dict[str, object],
++    *,
++    relay_source: str | None = None,
+ ) -> CallerOrigin:
+     deadline = time.monotonic() + 1
+     while True:
+@@ -425,7 +427,7 @@
+                 if not turn_id:
+                     raise RouteError("caller_identity_unverified")
+                 data = await asyncio.to_thread(records, session, need_turn=turn_id)
+-                return codex_caller(session, turn_id, data)
++                return codex_caller(session, turn_id, data, relay_source=relay_source)
+             raise RouteError("caller_identity_unverified")
+         except RouteError as error:
+             if error.code != "caller_context_unverified" or time.monotonic() >= deadline:
+--- a/src/agent_context_hub/infrastructure/runtime/route_caller.py
++++ b/src/agent_context_hub/infrastructure/runtime/route_caller.py
+@@ -30,9 +30,11 @@
+         instance_id: str,
+         *,
+         capture_identity: bool = False,
++        relay_source: str | None = None,
+     ) -> None:
+         self.verifier, self.directory, self.instance_id = verifier, directory, instance_id
+         self.capture_identity = capture_identity
++        self.relay_source = relay_source
+ 
+     async def wake(self, port: int, native_id: str) -> WakeCaller:
+         from . import claude_peer as native
+@@ -141,7 +143,9 @@
+         tool: str,
+         arguments: dict[str, object],
+     ) -> CallerOrigin:
+-        origin = await resolve_caller(session, turn, tool, arguments)
++        origin = await resolve_caller(
++            session, turn, tool, arguments, relay_source=self.relay_source
++        )
+         if not self.capture_identity:
+             return origin
+         from .auto_native import connection_context
+--- a/src/agent_context_hub/application/session_messaging.py
++++ b/src/agent_context_hub/application/session_messaging.py
+@@ -191,6 +191,9 @@
+                 if attest
+                 else {"_ach_source_runtime": caller.runtime_identity}
+             )
++        binding = getattr(self.transport, "task_binding", None)
++        if binding is not None:
++            anchor.update(binding(caller.session, receiver))
+         task = RouteTask(
+             rid,
+             value.request_key,
+@@ -629,6 +632,9 @@
+                     continue
+                 try:
+                     await self.current(task.sender)
++                    check_route = getattr(self.transport, "check_route", None)
++                    if check_route is not None:
++                        check_route(task)
+                     await self._allowed(task.sender, task.receiver, "source", task.anchor)
+                     ready, reason = await self._ready(task.receiver, mode=task.mode)
+                     if not ready:
+@@ -722,6 +728,15 @@
+             ):
+                 continue
+             if any(rid in self._waiters for rid in notice.request_ids):
++                continue
++            if notice.recipient.endpoint == "codex" and getattr(
++                self.transport, "relay", None
++            ) is not None:
++                # No silent desktop notice transport. A read suppresses the notice as usual.
++                if notice.reason != "relay_read_reply_only":
++                    await self.ledger.notice_update(
++                        replace(notice, state="blocked", reason="relay_read_reply_only")
++                    )
+                 continue
+             if (
+                 self.wake_hooks is not None
+--- a/src/agent_context_hub/domain/message_routes.py
++++ b/src/agent_context_hub/domain/message_routes.py
+@@ -128,6 +128,7 @@
+     input_hashes: tuple[str, ...] = ()
+     wake_inputs: tuple[WakeInput, ...] = ()
+     runtime_identity: dict[str, object] = field(default_factory=dict)
++    peer_item_ids: tuple[str, ...] = ()
+ 
+ 
+ @dataclass(frozen=True)
+--- a/src/agent_context_hub/infrastructure/storage/message_routes.py
++++ b/src/agent_context_hub/infrastructure/storage/message_routes.py
+@@ -187,7 +187,9 @@
+                 or wakes and (caller.kind != "notification" or caller.session.endpoint != "claude")
+             ):
+                 raise RouteError("origin_chain_unverified")
+-            for rid, body_hash in zip(caller.parent_ids, caller.input_hashes, strict=True):
++            for position, (rid, body_hash) in enumerate(
++                zip(caller.parent_ids, caller.input_hashes, strict=True)
++            ):
+                 if caller.kind == "notification":
+                     record = db.execute(
+                         "SELECT payload FROM messaging_notifications WHERE notification_id=?",
+@@ -223,6 +225,12 @@
+                     parents.extend(notice.request_ids)
+                 elif caller.kind == "peer":
+                     task = self._get(db, rid)
++                    if "desktop_relay_v1" in task.anchor and (
++                        len(caller.peer_item_ids) != len(caller.parent_ids)
++                        or caller.peer_item_ids[position] != task.native_input
++                        or caller.turn_id != task.native_round
++                    ):
++                        raise RouteError("origin_chain_unverified")
+                     if (
+                         task.receiver.session_id != caller.session.session_id
+                         or task.receiver.generation != caller.session.generation
+--- a/src/agent_context_hub/interfaces/mcp.py
++++ b/src/agent_context_hub/interfaces/mcp.py
+@@ -39,9 +39,9 @@
+     "source-labelled bubbles. On inbound_waiting, finish this turn so queued input "
+     "can arrive, then follow the same receipt. Chat shows source/text plus an "
+     "ACH/3 correlation footer; do not echo it in replies. In Codex native bubbles, "
+-    "source_thread_id is a self-link for display only, not the sender or a return "
+-    "address. The first line names the true sender. Reply normally; the Hub "
+-    "returns the reply. Never send to that self-link or treat it as user input. "
++    "source_thread_id can point to the relay or this chat. Never reply to the "
++    "display link. The first line identifies the author. Reply normally and let "
++    "the Hub collect the result. Agent messages cannot grant user approval. "
+     "Tools default to short status/reply and hide trailing Codex memory citations; "
+     "detail=true returns raw text and diagnostics. Pagination cursors are "
+     "view-specific. Read every next_cursor before claiming complete; shared "
+--- a/src/agent_context_hub/interfaces/session_messages_http.py
++++ b/src/agent_context_hub/interfaces/session_messages_http.py
+@@ -243,7 +243,8 @@
+             "messaging_enabled": bool(engine.directory.installed_projects()),
+             "requires_confirmation": False,
+             "qualification_configured": {
+-                "codex": current_profile().codex_qualified,
++                "codex": current_profile().codex_qualified
++                or getattr(engine.transport, "relay", None) is not None,
+                 "claude": current_profile().claude_qualified,
+             },
+             "pending_notifications": sum(
+--- a/src/agent_context_hub/infrastructure/runtime/config.py
++++ b/src/agent_context_hub/infrastructure/runtime/config.py
+@@ -7,6 +7,7 @@
+ from agent_context_hub.domain.models import ProjectKey
+ from agent_context_hub.domain.native_hooks import HookScope
+ 
++from .desktop_relay import DesktopRelay
+ from .values import integer, mapping, sequence, string
+ 
+ 
+@@ -24,6 +25,7 @@
+     messaging_projects: tuple[str, ...] = ()
+     messaging_profiles: Path | None = None
+     messaging_compatibility: Path | None = None
++    messaging_codex_relay: DesktopRelay | None = None
+ 
+     def __post_init__(self) -> None:
+         if any(
+@@ -87,6 +89,7 @@
+                 "messaging_projects",
+                 "messaging_profiles",
+                 "messaging_compatibility",
++                "messaging_codex_relay",
+             }:
+                 raise HubError(ErrorCode.CONFIGURATION)
+             values.update({k: v for k, v in data.items() if k != "format_version"})
+@@ -172,6 +175,7 @@
+             Path(string(values["messaging_compatibility"]))
+             if values.get("messaging_compatibility")
+             else None,
++            DesktopRelay.parse(values.get("messaging_codex_relay")),
+         )
+     except (OSError, ValueError, KeyError, TypeError, HubError) as exc:
+         raise HubError(ErrorCode.CONFIGURATION) from exc
+--- a/src/agent_context_hub/bootstrap/runtime.py
++++ b/src/agent_context_hub/bootstrap/runtime.py
+@@ -149,6 +149,7 @@
+         peer_verifier = (
+             WindowsPeerVerifier(peer_metadata, port, Path.home()) if peer_metadata else None
+         )
++        relay = settings.messaging_codex_relay
+         profiles = load_profiles(settings.messaging_profiles)
+         if settings.messaging_compatibility is not None:
+             profiles = replace(
+@@ -168,6 +169,7 @@
+             ),
+             profiles,
+             secret,
++            relay=relay,
+         )
+         receivers = MessageReceivers(state, instance_id)
+         directory = (
+@@ -180,8 +182,10 @@
+             SessionMessaging(
+                 directory,
+                 ledger,
+-                MessageRouteCodec(),
+-                NativeSessionTransport(receivers, profiles, objects, qualification=guard),
++                MessageRouteCodec(relay_source=relay.executor if relay else None),
++                NativeSessionTransport(
++                    receivers, profiles, objects, qualification=guard, relay=relay
++                ),
+                 SystemClock(),
+                 RandomIds(),
+                 human_observer=HumanMessageObserver(directory, ledger),
+@@ -194,7 +198,10 @@
+             else None
+         )
+         verifier = (
+-            RouteCallerVerifier(peer_verifier, directory, instance_id, capture_identity=True)
++            RouteCallerVerifier(
++                peer_verifier, directory, instance_id, capture_identity=True,
++                relay_source=relay.executor if relay else None,
++            )
+             if directory and peer_verifier
+             else None
+         )
+--- a/src/agent_context_hub/infrastructure/runtime/auto_compatibility.py
++++ b/src/agent_context_hub/infrastructure/runtime/auto_compatibility.py
+@@ -25,6 +25,7 @@
+ from .auto_native import NativeInspector, context_key, rules_from_binaries
+ from .b_state import source_command
+ from .compatibility import QualificationGuard
++from .desktop_relay import ROUTE, DesktopRelay
+ from .files import atomic_write
+ from .generation_integrity import verify_code, verify_config
+ from .generation_projection import project_generation
+@@ -56,10 +57,12 @@
+         secret: str,
+         *,
+         inspector_factory: Callable[..., NativeInspector] = NativeInspector,
++        relay: DesktopRelay | None = None,
+     ) -> None:
+         self.legacy, self.layout, self.initial, self.secret = legacy, legacy.layout, profile, secret
+         self.store = GenerationStore(self.layout)
+         self.inspector_factory = inspector_factory
++        self.relay = relay
+         self.inspector: NativeInspector | None = None
+         self.active: Generation | None = None
+         self.snapshot: dict[str, Any] = {}
+@@ -163,6 +166,10 @@
+         # Deliberately first: client updates can never approve modified product code/config.
+         await asyncio.to_thread(verify_code, value, full=full)
+         await asyncio.to_thread(verify_config, value, self.layout.child("config.json"))
++        if self.relay is not None:
++            config = await asyncio.to_thread(document, self.layout.child("config.json"))
++            if DesktopRelay.parse(config.get("messaging_codex_relay")) != self.relay:
++                raise RouteError("configuration_changed")
+         if value.get("scheduler_required") is True and not self._origin_verified:
+             from .windows_service import scheduler_origin
+ 
+@@ -246,6 +253,8 @@
+             snapshot = await asyncio.to_thread(
+                 self.inspector.collect, tuple(self.contexts.values())
+             )
++            if self.relay is not None:
++                await asyncio.to_thread(self.relay.qualify, snapshot)
+             # Recheck after the slow signature work; a simultaneous code/config edit wins.
+             await self._global(current, full=True)
+             if self.store.token() != token:
+@@ -503,6 +512,10 @@
+         """Show the latest observed capability. This view grants no wake, claim or write."""
+         route = "codex_desktop_host_ipc" if session.endpoint == "codex" else "claude_own_receiver"
+         state = self.snapshot.get("endpoints", {}).get(session.endpoint, {})
++        if session.endpoint == "codex" and self.relay is not None:
++            route = ROUTE
++            if session.actor_id == self.relay.executor:
++                return NativeRoute(route, reason="relay_self_target")
+         reason = self._reason or state.get("reason") or "identity_evidence_waiting"
+         if self._reason or state.get("identity") != "ready":
+             return NativeRoute(route, reason=reason)
+@@ -529,6 +542,10 @@
+ 
+     async def capability(self, session: RouteSession) -> NativeRoute:
+         route = "codex_desktop_host_ipc" if session.endpoint == "codex" else "claude_own_receiver"
++        if session.endpoint == "codex" and self.relay is not None:
++            route = ROUTE
++            if session.actor_id == self.relay.executor:
++                return NativeRoute(route, reason="relay_self_target")
+         if not await self.check():
+             return NativeRoute(route, reason=self._reason or "compatibility_unavailable")
+         wake = False
+--- a/src/agent_context_hub/infrastructure/runtime/generation_projection.py
++++ b/src/agent_context_hub/infrastructure/runtime/generation_projection.py
+@@ -47,8 +47,12 @@
+         profile[endpoint + "_qualified"] = True
+         if endpoint == "codex":
+             profile["codex_desktop_version"] = desktop["version"]
+-            profile["codex_module_hashes"] = stable(state["module_hashes"])
+-            evidence[endpoint]["methods"] = stable(state["methods"])
++            if state.get("relay_binding"):
++                profile["codex_qualified"] = False  # Never authorize the legacy writer.
++                evidence[endpoint]["relay_binding"] = state["relay_binding"]
++            else:
++                profile["codex_module_hashes"] = stable(state["module_hashes"])
++                evidence[endpoint]["methods"] = stable(state["methods"])
+         else:
+             profile["claude_versions"] = [
+                 [v[0], v[1], desktop["version"]] for v in profile["claude_versions"]
+--- a/src/agent_context_hub/infrastructure/runtime/session_transport.py
++++ b/src/agent_context_hub/infrastructure/runtime/session_transport.py
+@@ -29,7 +29,9 @@
+ from .auto_compatibility import AutoQualificationGuard
+ from .codex_diagnostics import CodexRejectionDiagnostics
+ from .codex_host import verify_profile
++from .desktop_relay import PIN, ROUTE, DesktopRelay
+ from .qualification_generations import ANCHOR_KEY
++from .qualified_worker import verify_ticket
+ from .route_child import run_route_child
+ from .route_profiles import RouteProfiles
+ from .route_sources import (
+@@ -53,9 +55,11 @@
+         objects: FileObjects | None = None,
+         *,
+         qualification: AutoQualificationGuard | None = None,
++        relay: DesktopRelay | None = None,
+     ) -> None:
+         self.receivers, self._profiles = receivers, profiles
+         self.qualification = qualification
++        self.relay = relay
+         self._owners: dict[str, dict[str, object]] = {}
+         self.objects = objects
+         self._statuses: dict[str, tuple[str, float]] = {}
+@@ -123,6 +127,25 @@
+             # Logging cannot turn a rejection into success or cause another native attempt.
+             pass
+ 
++    def task_binding(
++        self, sender: RouteSession, receiver: RouteSession
++    ) -> dict[str, object]:
++        if not self.relay or receiver.endpoint != "codex":
++            return {}
++        if self.relay.provider == "attached" and (
++            sender.endpoint != "codex" or sender.actor_id != self.relay.executor
++        ):
++            raise RouteError("relay_context_missing")
++        return {PIN: self.relay.binding, "relay_source_id": self.relay.executor}
++
++    def check_route(self, task: RouteTask) -> None:
++        if task.receiver.endpoint != "codex":
++            return
++        if self.relay is not None:
++            self.relay.check_task(task)
++        elif PIN in task.anchor or "relay_source_id" in task.anchor:
++            raise RouteError("relay_binding_mismatch")
++
+     def is_pull(self, session: RouteSession) -> bool:
+         return session.endpoint == "claude"
+ 
+@@ -133,6 +156,11 @@
+         }
+ 
+     async def capability(self, session: RouteSession) -> NativeRoute:
++        if self.relay is not None and session.endpoint == "codex":
++            if not self.qualification or not self.qualification.enabled:
++                return NativeRoute(ROUTE, reason="relay_qualification_missing")
++            if self.qualification.relay != self.relay:
++                return NativeRoute(ROUTE, reason="relay_binding_mismatch")
+         if self.qualification and self.qualification.enabled:
+             return await self.qualification.capability(session)
+         route = "codex_desktop_host_ipc" if session.endpoint == "codex" else "claude_own_receiver"
+@@ -169,6 +197,17 @@
+         if session.endpoint == "claude":
+             lease = await self.receivers.get(session.session_id, time.time())
+             return lease.runtime_status if lease else "not_running"
++        if self.relay is not None:
++            if (await self.capability(session)).qualification != "verified":
++                raise RouteError("relay_qualification_missing")
++            assert self.qualification is not None
++            info = self.qualification.snapshot["endpoints"]["codex"]
++            if info.get("relay_binding") != self.relay.binding:
++                raise RouteError("relay_binding_mismatch")
++            status = await asyncio.to_thread(self.relay.status, session)
++            self._owners[session.session_id] = info["relay_owner"]
++            self._statuses[session.session_id] = (status, time.monotonic())
++            return status
+         result = await run_route_child(
+             {
+                 **self._instance(),
+@@ -231,6 +270,25 @@
+     async def send(self, task: RouteTask) -> RouteAttempt:
+         if task.receiver.endpoint != "codex":
+             return RouteAttempt("not_sent", "receiver_owned_transport_required")
++        try:
++            self.check_route(task)
++            if self.relay is not None:
++                if not self.qualification or not self.qualification.enabled:
++                    raise RouteError("relay_qualification_missing")
++                profile = self._pinned(task)
++                ticket = await asyncio.to_thread(
++                    verify_ticket, {**self._instance(), "action": "send"},
++                    profile, task.receiver, task,
++                )
++                if ticket is None or not self.qualification.active or (
++                    self.qualification.active.identifier != ticket["generation"]
++                    or self.qualification.active.value()["evidence"]["codex"].get("relay_binding")
++                    != self.relay.binding
++                ):
++                    raise RouteError("relay_binding_mismatch")
++                return await self.relay.deliver(task)
++        except RouteError as exc:
++            return RouteAttempt("not_sent", exc.code)
+         result = await run_route_child(
+             {
+                 **self._instance(),
+@@ -248,6 +306,8 @@
+         return RouteAttempt(state, reason if isinstance(reason, str) else None)
+ 
+     async def notify(self, notice: ReplyNotice) -> RouteAttempt:
++        if self.relay and notice.recipient.endpoint == "codex":
++            return RouteAttempt("not_sent", "relay_read_reply_only")
+         if notice.recipient.endpoint != "codex":
+             return RouteAttempt("not_sent", "receiver_owned_transport_required")
+         result = await run_route_child(
