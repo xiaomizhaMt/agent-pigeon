@@ -29,7 +29,9 @@ from agent_context_hub.infrastructure.storage.objects import FileObjects
 from .auto_compatibility import AutoQualificationGuard
 from .codex_diagnostics import CodexRejectionDiagnostics
 from .codex_host import verify_profile
+from .desktop_relay import PIN, ROUTE, DesktopRelay
 from .qualification_generations import ANCHOR_KEY
+from .qualified_worker import verify_ticket
 from .route_child import run_route_child
 from .route_profiles import RouteProfiles
 from .route_sources import (
@@ -53,9 +55,11 @@ class NativeSessionTransport:
         objects: FileObjects | None = None,
         *,
         qualification: AutoQualificationGuard | None = None,
+        relay: DesktopRelay | None = None,
     ) -> None:
         self.receivers, self._profiles = receivers, profiles
         self.qualification = qualification
+        self.relay = relay
         self._owners: dict[str, dict[str, object]] = {}
         self.objects = objects
         self._statuses: dict[str, tuple[str, float]] = {}
@@ -123,6 +127,25 @@ class NativeSessionTransport:
             # Logging cannot turn a rejection into success or cause another native attempt.
             pass
 
+    def task_binding(
+        self, sender: RouteSession, receiver: RouteSession
+    ) -> dict[str, object]:
+        if not self.relay or receiver.endpoint != "codex":
+            return {}
+        if self.relay.provider == "attached" and (
+            sender.endpoint != "codex" or sender.actor_id != self.relay.executor
+        ):
+            raise RouteError("relay_context_missing")
+        return {PIN: self.relay.binding, "relay_source_id": self.relay.executor}
+
+    def check_route(self, task: RouteTask) -> None:
+        if task.receiver.endpoint != "codex":
+            return
+        if self.relay is not None:
+            self.relay.check_task(task)
+        elif PIN in task.anchor or "relay_source_id" in task.anchor:
+            raise RouteError("relay_binding_mismatch")
+
     def is_pull(self, session: RouteSession) -> bool:
         return session.endpoint == "claude"
 
@@ -133,6 +156,11 @@ class NativeSessionTransport:
         }
 
     async def capability(self, session: RouteSession) -> NativeRoute:
+        if self.relay is not None and session.endpoint == "codex":
+            if not self.qualification or not self.qualification.enabled:
+                return NativeRoute(ROUTE, reason="relay_qualification_missing")
+            if self.qualification.relay != self.relay:
+                return NativeRoute(ROUTE, reason="relay_binding_mismatch")
         if self.qualification and self.qualification.enabled:
             return await self.qualification.capability(session)
         route = "codex_desktop_host_ipc" if session.endpoint == "codex" else "claude_own_receiver"
@@ -169,6 +197,17 @@ class NativeSessionTransport:
         if session.endpoint == "claude":
             lease = await self.receivers.get(session.session_id, time.time())
             return lease.runtime_status if lease else "not_running"
+        if self.relay is not None:
+            if (await self.capability(session)).qualification != "verified":
+                raise RouteError("relay_qualification_missing")
+            assert self.qualification is not None
+            info = self.qualification.snapshot["endpoints"]["codex"]
+            if info.get("relay_binding") != self.relay.binding:
+                raise RouteError("relay_binding_mismatch")
+            status = await asyncio.to_thread(self.relay.status, session)
+            self._owners[session.session_id] = info["relay_owner"]
+            self._statuses[session.session_id] = (status, time.monotonic())
+            return status
         result = await run_route_child(
             {
                 **self._instance(),
@@ -231,6 +270,25 @@ class NativeSessionTransport:
     async def send(self, task: RouteTask) -> RouteAttempt:
         if task.receiver.endpoint != "codex":
             return RouteAttempt("not_sent", "receiver_owned_transport_required")
+        try:
+            self.check_route(task)
+            if self.relay is not None:
+                if not self.qualification or not self.qualification.enabled:
+                    raise RouteError("relay_qualification_missing")
+                profile = self._pinned(task)
+                ticket = await asyncio.to_thread(
+                    verify_ticket, {**self._instance(), "action": "send"},
+                    profile, task.receiver, task,
+                )
+                if ticket is None or not self.qualification.active or (
+                    self.qualification.active.identifier != ticket["generation"]
+                    or self.qualification.active.value()["evidence"]["codex"].get("relay_binding")
+                    != self.relay.binding
+                ):
+                    raise RouteError("relay_binding_mismatch")
+                return await self.relay.deliver(task)
+        except RouteError as exc:
+            return RouteAttempt("not_sent", exc.code)
         result = await run_route_child(
             {
                 **self._instance(),
@@ -248,6 +306,8 @@ class NativeSessionTransport:
         return RouteAttempt(state, reason if isinstance(reason, str) else None)
 
     async def notify(self, notice: ReplyNotice) -> RouteAttempt:
+        if self.relay and notice.recipient.endpoint == "codex":
+            return RouteAttempt("not_sent", "relay_read_reply_only")
         if notice.recipient.endpoint != "codex":
             return RouteAttempt("not_sent", "receiver_owned_transport_required")
         result = await run_route_child(

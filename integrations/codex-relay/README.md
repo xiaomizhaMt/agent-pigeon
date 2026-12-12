@@ -1,6 +1,6 @@
 # Codex 桌面原生中继集成
 
-这个可选构建把中继接到 Agent Pigeon 现有的 `dispatch_task`、`await_reply`、`read_reply` 和任务账本。只处理发往本机 Codex 既有聊天的主动任务。发往 Claude 的通道及原文回看沿用原实现。
+运行包已将可选的 Windows 桌面中继接到 Agent Pigeon 现有的 `dispatch_task`、`await_reply`、`read_reply` 和任务账本。只处理发往本机 Codex 既有聊天的主动任务。发往 Claude 的通道及原文回看沿用原实现。
 
 ## 适用范围
 
@@ -15,11 +15,11 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| `desktop_relay.py` | 核对已批准的运行时、聊天身份、执行来源、许可时限和原生日志位置 |
-| `desktop_relay.js` | 调用固定版本的桌面中继客户端，限定为健康检查、目标状态和本次主动消息 |
-| `hub.patch` | 对现有 Hub 的组装、能力检查、信封、回执与任务链做增量集成 |
-| `build.py` | 在临时构建目录应用增量并核对 wheel 内容。保持当前运行目录不变 |
-| `prepare_client.py` | 检查固定版本压缩包的 SHA-512，只提取必要模块、元数据及许可证，不运行安装脚本 |
+| [desktop_relay.py](../../src/agent_context_hub/infrastructure/runtime/desktop_relay.py) | 核对已批准的运行时、聊天身份、执行来源、许可时限和原生日志位置 |
+| [desktop_relay.js](../../src/agent_context_hub/infrastructure/runtime/desktop_relay.js) | 调用固定版本的桌面中继客户端，限定为健康检查、目标状态和本次主动消息 |
+| `hub.patch` | 首版候选的历史补丁。本目录的旧版驱动一同保留供回溯，新版本直接使用 src 中的集成代码，请勿重复应用 |
+| `build.py` | 从当前主源码构建并核对 wheel 内容，保持当前运行目录不变 |
+| `prepare_client.py` | 验证固定发行包和依赖锁。--desktop 准备后台所需模块，不运行 npm 生命周期脚本 |
 
 在仓库根目录使用[项目 Python](../../docs/environment.md)。以下命令只构建软件包，不安装、不重启、不发送消息。输出目录同名 wheel 已存在时请使用新的输出目录。
 
@@ -27,7 +27,7 @@
 & $ProjectPython -B -X utf8 integrations/codex-relay/build.py --out dist/desktop-relay
 ```
 
-可选运行依赖为 Node.js 24 和 [codex-mcp-bridge 2.7.11](https://github.com/buidangminh23/codex-mcp-bridge/releases/tag/v2.7.11) 的客户端模块。第三方代码以 MIT 许可发布。运行时不下载依赖。准备独立客户端目录时，可用 `prepare_client.py <新目录> --archive <已下载的发行包>`，省略 `--archive` 时从 npm 下载固定版本。客户端目录与 Node 可执行文件纳入部署前核对，运行时只接受锁定内容。
+可选运行依赖为 Windows 版 Node.js 24 和 [codex-mcp-bridge 2.7.11](https://github.com/buidangminh23/codex-mcp-bridge/releases/tag/v2.7.11) 的客户端模块。第三方代码以 MIT 许可发布。运行时不下载依赖。准备独立客户端目录时，可用 `prepare_client.py <新目录> --desktop --archive <已下载的发行包>`，省略 `--archive` 时从 npm 下载固定版本。客户端目录与 Node 可执行文件纳入部署前核对，运行时只接受锁定内容。
 
 ## 运行配置与复查
 
@@ -35,11 +35,13 @@
 
 | 字段 | 约束 |
 | --- | --- |
-| `provider` | `attached` 或 `companion` |
+| `provider` | `desktop`、`attached` 或 `companion` |
 | `node`、`node_sha256` | 已核对的 node.exe 绝对路径和文件摘要 |
 | `client` | 已准备的固定版本客户端目录的绝对路径 |
 | `executor` | 桌面认可且得到用户授权的真实代转聊天 ID。不能是目标自己 |
-| `account` | 仅 companion 使用，已验证的 Codex 账户指纹。不要填令牌、密码或登录文件 |
+| `account` | desktop 和 companion 使用，已验证的 Codex 账户指纹。不要填令牌、密码或登录文件 |
+
+`desktop` 让服务使用官方桌面已经持有的聊天。只在用户指定真实代转来源后启用。来源可存放在归档中，无须保持打开。不要删除它、给它本身派发任务或同时用作其他工作聊天。切换账户或身份不符时停止，不猜测替代来源。请保持桌面运行。服务的受限子进程只接受状态核对及指定的 Agent 任务，使用固定版本的客户端核对登录账户和签名宿主。首次连接需要校验本机依赖，可能需要等待几秒钟。后台不新增监听服务。
 
 `attached` 用于当前已授权 Codex 聊天发起的投递。必须匹配该进程实际继承的桌面连接与聊天身份，只能代当前发起方提交。没有可用连接时停止，不探测其他窗口。不能用它证明后台独立收件。
 
@@ -49,4 +51,4 @@
 
 ## 回退
 
-构建和验证不会切换在线版本。若未来已启用，先停止新投递，保存原回执与证据，核对在途任务，按维护流程切回原包和配置，重新建立匹配的资格。旧程序不保证识别中继来源的在途输入，应保留支持此格式的观察器完成读回。不删除账本，不自动重发。
+构建不会自动切换在线版本。若已经启用，先停止新投递，保存原回执与证据，核对在途任务，按维护流程切回原包和配置，重新建立匹配的资格。旧程序不保证识别中继来源的在途输入，应保留支持此格式的观察器完成读回。不删除账本，不自动重发。

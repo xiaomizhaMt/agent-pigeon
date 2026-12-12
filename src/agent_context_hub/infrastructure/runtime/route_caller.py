@@ -30,9 +30,11 @@ class RouteCallerVerifier:
         instance_id: str,
         *,
         capture_identity: bool = False,
+        relay_source: str | None = None,
     ) -> None:
         self.verifier, self.directory, self.instance_id = verifier, directory, instance_id
         self.capture_identity = capture_identity
+        self.relay_source = relay_source
 
     async def wake(self, port: int, native_id: str) -> WakeCaller:
         from . import claude_peer as native
@@ -141,7 +143,9 @@ class RouteCallerVerifier:
         tool: str,
         arguments: dict[str, object],
     ) -> CallerOrigin:
-        origin = await resolve_caller(session, turn, tool, arguments)
+        origin = await resolve_caller(
+            session, turn, tool, arguments, relay_source=self.relay_source
+        )
         if not self.capture_identity:
             return origin
         from .auto_native import connection_context

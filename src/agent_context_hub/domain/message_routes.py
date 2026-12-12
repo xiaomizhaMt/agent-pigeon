@@ -128,6 +128,7 @@ class CallerOrigin:
     input_hashes: tuple[str, ...] = ()
     wake_inputs: tuple[WakeInput, ...] = ()
     runtime_identity: dict[str, object] = field(default_factory=dict)
+    peer_item_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -7,6 +7,7 @@ from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.models import ProjectKey
 from agent_context_hub.domain.native_hooks import HookScope
 
+from .desktop_relay import DesktopRelay
 from .values import integer, mapping, sequence, string
 
 
@@ -24,6 +25,7 @@ class Settings:
     messaging_projects: tuple[str, ...] = ()
     messaging_profiles: Path | None = None
     messaging_compatibility: Path | None = None
+    messaging_codex_relay: DesktopRelay | None = None
 
     def __post_init__(self) -> None:
         if any(
@@ -87,6 +89,7 @@ def load_settings(
                 "messaging_projects",
                 "messaging_profiles",
                 "messaging_compatibility",
+                "messaging_codex_relay",
             }:
                 raise HubError(ErrorCode.CONFIGURATION)
             values.update({k: v for k, v in data.items() if k != "format_version"})
@@ -172,6 +175,7 @@ def load_settings(
             Path(string(values["messaging_compatibility"]))
             if values.get("messaging_compatibility")
             else None,
+            DesktopRelay.parse(values.get("messaging_codex_relay")),
         )
     except (OSError, ValueError, KeyError, TypeError, HubError) as exc:
         raise HubError(ErrorCode.CONFIGURATION) from exc

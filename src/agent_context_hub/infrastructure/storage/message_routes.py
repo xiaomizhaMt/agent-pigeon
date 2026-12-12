@@ -187,7 +187,9 @@ class SqliteMessageRoutes:
                 or wakes and (caller.kind != "notification" or caller.session.endpoint != "claude")
             ):
                 raise RouteError("origin_chain_unverified")
-            for rid, body_hash in zip(caller.parent_ids, caller.input_hashes, strict=True):
+            for position, (rid, body_hash) in enumerate(
+                zip(caller.parent_ids, caller.input_hashes, strict=True)
+            ):
                 if caller.kind == "notification":
                     record = db.execute(
                         "SELECT payload FROM messaging_notifications WHERE notification_id=?",
@@ -223,6 +225,12 @@ class SqliteMessageRoutes:
                     parents.extend(notice.request_ids)
                 elif caller.kind == "peer":
                     task = self._get(db, rid)
+                    if "desktop_relay_v1" in task.anchor and (
+                        len(caller.peer_item_ids) != len(caller.parent_ids)
+                        or caller.peer_item_ids[position] != task.native_input
+                        or caller.turn_id != task.native_round
+                    ):
+                        raise RouteError("origin_chain_unverified")
                     if (
                         task.receiver.session_id != caller.session.session_id
                         or task.receiver.generation != caller.session.generation

@@ -413,6 +413,8 @@ async def resolve_caller(
     turn_id: str | None,
     tool: str,
     arguments: dict[str, object],
+    *,
+    relay_source: str | None = None,
 ) -> CallerOrigin:
     deadline = time.monotonic() + 1
     while True:
@@ -425,7 +427,7 @@ async def resolve_caller(
                 if not turn_id:
                     raise RouteError("caller_identity_unverified")
                 data = await asyncio.to_thread(records, session, need_turn=turn_id)
-                return codex_caller(session, turn_id, data)
+                return codex_caller(session, turn_id, data, relay_source=relay_source)
             raise RouteError("caller_identity_unverified")
         except RouteError as error:
             if error.code != "caller_context_unverified" or time.monotonic() >= deadline:

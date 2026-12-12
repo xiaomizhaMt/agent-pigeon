@@ -192,7 +192,8 @@ def claude_input(task: RouteTask, rows: tuple[Record, ...]) -> tuple[str, str, s
 
 def codex_input(task: RouteTask, rows: tuple[Record, ...]) -> tuple[str, str, str] | None:
     found: dict[str, str] = {}
-    for record, _ in rows:
+    relay_source = task.anchor.get("relay_source_id")
+    for record, evidence in rows:
         data = obj(record.get("payload"))
         if record.get("type") != "response_item" or data.get("type") != "function_call_output":
             continue
@@ -207,8 +208,20 @@ def codex_input(task: RouteTask, rows: tuple[Record, ...]) -> tuple[str, str, st
                 raise RouteError("native_input_unqualified")
             bridge = unbubble(task.envelope.body)
             if bridge is not None:
-                # This link is the receiver's UI anchor, not the real sender identity.
-                if output != task.envelope.body or bridge[0] != task.receiver.actor_id:
+                # A relay has a real, pinned executor. Historical links stay receiver-bound.
+                expected_link = task.receiver.actor_id
+                if relay_source is not None:
+                    at, floor = evidence.get("start"), task.anchor.get("size")
+                    if (
+                        not isinstance(relay_source, str) or not task.permit_id
+                        or not task.anchor.get("desktop_relay_v1")
+                        or relay_source == task.receiver.actor_id
+                        or type(at) is not int or type(floor) is not int or at < floor
+                        or digest(task.envelope.body.encode()) != task.envelope.body_sha256
+                    ):
+                        raise RouteError("native_origin_mismatch")
+                    expected_link = relay_source
+                if output != task.envelope.body or bridge[0] != expected_link:
                     raise RouteError("native_origin_mismatch")
             else:
                 # Preserve old native-delegation sample receipts and their source check.
@@ -876,7 +889,9 @@ def arguments_match(tool: str, recorded: dict[str, object], actual: dict[str, ob
     return left == right
 
 
-def codex_caller(session: RouteSession, turn: str, rows: tuple[Record, ...]) -> CallerOrigin:
+def codex_caller(
+    session: RouteSession, turn: str, rows: tuple[Record, ...], *, relay_source: str | None = None
+) -> CallerOrigin:
     starts = [
         obj(r.get("payload"))
         for r, _ in rows
@@ -910,7 +925,7 @@ def codex_caller(session: RouteSession, turn: str, rows: tuple[Record, ...]) -> 
                 continue
             bridge = unbubble(data.get("output"))
             if bridge is not None and (
-                bridge[0] != session.actor_id
+                bridge[0] not in (session.actor_id, relay_source)
                 or data.get("namespace") != "codex_app"
                 or data.get("name") != "send_message_to_thread"
             ):
@@ -936,6 +951,7 @@ def codex_caller(session: RouteSession, turn: str, rows: tuple[Record, ...]) -> 
             cast(OriginKind, next(iter(kinds))),
             tuple(v[1] for v in peers.values()),
             tuple(v[2] for v in peers.values()),
+            peer_item_ids=tuple(peers),
         )
     if humans and all(manual_attribution(obj(s.get("turn_attribution"))) for s in starts):
         return CallerOrigin(session, turn, humans[0], "human")

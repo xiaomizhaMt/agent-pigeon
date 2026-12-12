@@ -149,6 +149,7 @@ async def assembled(
         peer_verifier = (
             WindowsPeerVerifier(peer_metadata, port, Path.home()) if peer_metadata else None
         )
+        relay = settings.messaging_codex_relay
         profiles = load_profiles(settings.messaging_profiles)
         if settings.messaging_compatibility is not None:
             profiles = replace(
@@ -168,6 +169,7 @@ async def assembled(
             ),
             profiles,
             secret,
+            relay=relay,
         )
         receivers = MessageReceivers(state, instance_id)
         directory = (
@@ -180,8 +182,10 @@ async def assembled(
             SessionMessaging(
                 directory,
                 ledger,
-                MessageRouteCodec(),
-                NativeSessionTransport(receivers, profiles, objects, qualification=guard),
+                MessageRouteCodec(relay_source=relay.executor if relay else None),
+                NativeSessionTransport(
+                    receivers, profiles, objects, qualification=guard, relay=relay
+                ),
                 SystemClock(),
                 RandomIds(),
                 human_observer=HumanMessageObserver(directory, ledger),
@@ -194,7 +198,10 @@ async def assembled(
             else None
         )
         verifier = (
-            RouteCallerVerifier(peer_verifier, directory, instance_id, capture_identity=True)
+            RouteCallerVerifier(
+                peer_verifier, directory, instance_id, capture_identity=True,
+                relay_source=relay.executor if relay else None,
+            )
             if directory and peer_verifier
             else None
         )

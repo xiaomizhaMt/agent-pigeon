@@ -47,8 +47,12 @@ def project_generation(old: dict[str, Any], snapshot: dict[str, Any]) -> dict[st
         profile[endpoint + "_qualified"] = True
         if endpoint == "codex":
             profile["codex_desktop_version"] = desktop["version"]
-            profile["codex_module_hashes"] = stable(state["module_hashes"])
-            evidence[endpoint]["methods"] = stable(state["methods"])
+            if state.get("relay_binding"):
+                profile["codex_qualified"] = False  # Never authorize the legacy writer.
+                evidence[endpoint]["relay_binding"] = state["relay_binding"]
+            else:
+                profile["codex_module_hashes"] = stable(state["module_hashes"])
+                evidence[endpoint]["methods"] = stable(state["methods"])
         else:
             profile["claude_versions"] = [
                 [v[0], v[1], desktop["version"]] for v in profile["claude_versions"]

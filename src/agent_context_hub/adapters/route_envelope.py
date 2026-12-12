@@ -100,6 +100,9 @@ def frozen_body(message_id: str, body: str, kind: str = "task") -> RouteEnvelope
 
 
 class MessageRouteCodec:
+    def __init__(self, *, relay_source: str | None = None) -> None:
+        self.relay_source = relay_source
+
     def wake_notification(
         self, notice_id: str, permit_id: str, group: ReplyGroup, tasks: tuple[RouteTask, ...],
     ) -> tuple[str, str]:
@@ -144,9 +147,12 @@ class MessageRouteCodec:
         body = wrap(payload, "task", request_id)
         if value.target_session_id.startswith("codex:"):
             target = value.target_session_id.partition(":")[2]
-            body = bubble(target, body)
+            if self.relay_source == target:
+                raise RouteError("relay_self_target")
+            # Freeze the exact XML Desktop will produce. The driver sends only the inner text.
+            body = bubble(self.relay_source or target, body)
         result = frozen_body(request_id, body)
-        if value.target_session_id.startswith("codex:"):
+        if value.target_session_id.startswith("codex:") and not self.relay_source:
             target = value.target_session_id.partition(":")[2]
             check_submission_size(target, result, value.delivery_mode)
             if value.delivery_mode == "insert":

@@ -25,6 +25,7 @@ from agent_context_hub.domain.message_routes import (
 from .auto_native import NativeInspector, context_key, rules_from_binaries
 from .b_state import source_command
 from .compatibility import QualificationGuard
+from .desktop_relay import ROUTE, DesktopRelay
 from .files import atomic_write
 from .generation_integrity import verify_code, verify_config
 from .generation_projection import project_generation
@@ -56,10 +57,12 @@ class AutoQualificationGuard:
         secret: str,
         *,
         inspector_factory: Callable[..., NativeInspector] = NativeInspector,
+        relay: DesktopRelay | None = None,
     ) -> None:
         self.legacy, self.layout, self.initial, self.secret = legacy, legacy.layout, profile, secret
         self.store = GenerationStore(self.layout)
         self.inspector_factory = inspector_factory
+        self.relay = relay
         self.inspector: NativeInspector | None = None
         self.active: Generation | None = None
         self.snapshot: dict[str, Any] = {}
@@ -127,6 +130,8 @@ class AutoQualificationGuard:
             with suppress(asyncio.CancelledError):
                 await self._background
             self._background = None
+        if self.relay is not None:
+            await asyncio.to_thread(self.relay.close)
 
     async def _loop(self) -> None:
         retry = 1.0
@@ -163,6 +168,10 @@ class AutoQualificationGuard:
         # Deliberately first: client updates can never approve modified product code/config.
         await asyncio.to_thread(verify_code, value, full=full)
         await asyncio.to_thread(verify_config, value, self.layout.child("config.json"))
+        if self.relay is not None:
+            config = await asyncio.to_thread(document, self.layout.child("config.json"))
+            if DesktopRelay.parse(config.get("messaging_codex_relay")) != self.relay:
+                raise RouteError("configuration_changed")
         if value.get("scheduler_required") is True and not self._origin_verified:
             from .windows_service import scheduler_origin
 
@@ -246,6 +255,8 @@ class AutoQualificationGuard:
             snapshot = await asyncio.to_thread(
                 self.inspector.collect, tuple(self.contexts.values())
             )
+            if self.relay is not None:
+                await asyncio.to_thread(self.relay.qualify, snapshot)
             # Recheck after the slow signature work; a simultaneous code/config edit wins.
             await self._global(current, full=True)
             if self.store.token() != token:
@@ -503,6 +514,10 @@ class AutoQualificationGuard:
         """Show the latest observed capability. This view grants no wake, claim or write."""
         route = "codex_desktop_host_ipc" if session.endpoint == "codex" else "claude_own_receiver"
         state = self.snapshot.get("endpoints", {}).get(session.endpoint, {})
+        if session.endpoint == "codex" and self.relay is not None:
+            route = ROUTE
+            if session.actor_id == self.relay.executor:
+                return NativeRoute(route, reason="relay_self_target")
         reason = self._reason or state.get("reason") or "identity_evidence_waiting"
         if self._reason or state.get("identity") != "ready":
             return NativeRoute(route, reason=reason)
@@ -529,6 +544,10 @@ class AutoQualificationGuard:
 
     async def capability(self, session: RouteSession) -> NativeRoute:
         route = "codex_desktop_host_ipc" if session.endpoint == "codex" else "claude_own_receiver"
+        if session.endpoint == "codex" and self.relay is not None:
+            route = ROUTE
+            if session.actor_id == self.relay.executor:
+                return NativeRoute(route, reason="relay_self_target")
         if not await self.check():
             return NativeRoute(route, reason=self._reason or "compatibility_unavailable")
         wake = False

@@ -243,7 +243,8 @@ def session_message_routes(
             "messaging_enabled": bool(engine.directory.installed_projects()),
             "requires_confirmation": False,
             "qualification_configured": {
-                "codex": current_profile().codex_qualified,
+                "codex": current_profile().codex_qualified
+                or getattr(engine.transport, "relay", None) is not None,
                 "claude": current_profile().claude_qualified,
             },
             "pending_notifications": sum(

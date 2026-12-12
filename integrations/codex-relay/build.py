@@ -31,31 +31,23 @@ def stage(root: Path) -> None:
         else:
             shutil.copyfile(src, dest)
     for name in ("desktop_relay.py", "desktop_relay.js"):
-        dest = root / RUNTIME / name
-        if dest.exists():
-            raise ValueError(f"Already included by this checkout: {name}")
-        shutil.copyfile(HERE / name, dest)
-    patch = (HERE / "hub.patch").read_text(encoding="utf-8").encode()
-    for options in (["--check"], []):
-        subprocess.run(["git", "apply", *options, "-"], cwd=root, input=patch, check=True)
+        if not (root / RUNTIME / name).is_file():
+            raise ValueError(f"Missing integrated runtime file: {name}")
     project = root / "pyproject.toml"
     text = project.read_text(encoding="utf-8")
-    key = "[tool.setuptools.package-data]\n"
-    if text.count(key) != 1:
-        raise ValueError("Check the package-data section")
-    runtime_files = '"agent_context_hub.infrastructure.runtime" = ["desktop_relay.js"]\n'
-    text = text.replace(key, key + runtime_files)
+    if '"desktop_relay.js"' not in text:
+        raise ValueError("Missing desktop relay package data")
     # Give this build a distinct version so it cannot collide with the standard wheel.
     base = 'version = "0.1.0.dev0"'
     if text.count(base) != 1:
         raise ValueError("Review the new base version before packaging")
     version_file = root / PACKAGE / "__init__.py"
     version_file.write_text(
-        version_file.read_text(encoding="utf-8").replace("0.1.0.dev0", "0.1.0.dev0+desktoprelay.1"),
+        version_file.read_text(encoding="utf-8").replace("0.1.0.dev0", "0.1.0.dev0+desktoprelay.2"),
         encoding="utf-8", newline="\n",
     )
     project.write_text(
-        text.replace(base, 'version = "0.1.0.dev0+desktoprelay.1"'),
+        text.replace(base, 'version = "0.1.0.dev0+desktoprelay.2"'),
         encoding="utf-8", newline="\n",
     )
 

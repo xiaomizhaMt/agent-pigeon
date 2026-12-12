@@ -191,6 +191,9 @@ class SessionMessaging:
                 if attest
                 else {"_ach_source_runtime": caller.runtime_identity}
             )
+        binding = getattr(self.transport, "task_binding", None)
+        if binding is not None:
+            anchor.update(binding(caller.session, receiver))
         task = RouteTask(
             rid,
             value.request_key,
@@ -621,6 +624,13 @@ class SessionMessaging:
                     or task.receiver.session_id in transmitted
                 ):
                     continue
+                # Do not migrate, issue or rewrite queued work from an older route.
+                if (
+                    task.receiver.endpoint == "codex"
+                    and getattr(self.transport, "relay", None) is not None
+                    and "desktop_relay_v1" not in task.anchor
+                ):
+                    continue
                 previous = predecessor(tasks, task)
                 if previous:
                     barrier = "ordering_barrier" if previous.state == "unknown" else "fifo_wait"
@@ -629,6 +639,9 @@ class SessionMessaging:
                     continue
                 try:
                     await self.current(task.sender)
+                    check_route = getattr(self.transport, "check_route", None)
+                    if check_route is not None:
+                        check_route(task)
                     await self._allowed(task.sender, task.receiver, "source", task.anchor)
                     ready, reason = await self._ready(task.receiver, mode=task.mode)
                     if not ready:
@@ -722,6 +735,15 @@ class SessionMessaging:
             ):
                 continue
             if any(rid in self._waiters for rid in notice.request_ids):
+                continue
+            if notice.recipient.endpoint == "codex" and getattr(
+                self.transport, "relay", None
+            ) is not None:
+                # No silent desktop notice transport. A read suppresses the notice as usual.
+                if notice.state == "pending":
+                    await self.ledger.notice_update(
+                        replace(notice, state="blocked", reason="relay_read_reply_only")
+                    )
                 continue
             if (
                 self.wake_hooks is not None

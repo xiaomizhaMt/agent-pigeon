@@ -55,6 +55,7 @@ where = ["src"]
 include = ["agent_context_hub*"]
 
 [tool.setuptools.package-data]
+"agent_context_hub.infrastructure.runtime" = ["desktop_relay.js"]
 "agent_context_hub.infrastructure.storage" = ["*.sql"]
 "agent_context_hub.web" = ["*.html", "*.css", "*.js"]
 
