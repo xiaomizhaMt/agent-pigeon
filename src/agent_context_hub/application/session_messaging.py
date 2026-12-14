@@ -173,6 +173,17 @@ class SessionMessaging:
         receiver = await self.directory.identify(value.target_session_id)
         if receiver.session_id == caller.session.session_id:
             raise RouteError("self_target")
+        if caller.kind == "peer" and caller.session.endpoint == "antigravity":
+            # The receiving model can forward before the next observation tick.
+            # Catch up on these specific originals. The ledger still verifies each
+            # permit, sender, item ID, execution and exact body digest.
+            async with self._lock:
+                for rid in set(caller.parent_ids):
+                    src = await self.ledger.get(rid)
+                    if src.receiver.session_id != caller.session.session_id:
+                        raise RouteError("origin_chain_unverified")
+                    if src.permit_id and not src.native_input:
+                        await self._observe((src,))
         chain: ChainOrigin | None
         candidates: tuple[str, ...] = ()
         try:
@@ -433,7 +444,6 @@ class SessionMessaging:
                 incoming = await self.ledger.tasks()
                 if any(
                     t.receiver.session_id == caller.session.session_id
-                    and t.mode == "queue"
                     and t.state == "blocked"
                     and t.reason == "receiver_busy_queued"
                     and t.permit_id is None
@@ -590,7 +600,7 @@ class SessionMessaging:
             return False, capability.reason or "native_route_unverified"
         if state == "unknown":
             return False, "runtime_status_unknown"
-        if state == "running_busy" and mode == "queue":
+        if state == "running_busy" and (mode == "queue" or not capability.insert):
             return False, "receiver_busy_queued"
         if state not in ("running_idle", "running_busy"):
             return False, "runtime_status_unknown"
@@ -736,9 +746,10 @@ class SessionMessaging:
                 continue
             if any(rid in self._waiters for rid in notice.request_ids):
                 continue
-            if notice.recipient.endpoint == "codex" and getattr(
-                self.transport, "relay", None
-            ) is not None:
+            if notice.recipient.endpoint not in ("codex", "claude") or (
+                notice.recipient.endpoint == "codex"
+                and getattr(self.transport, "relay", None) is not None
+            ):
                 # No silent desktop notice transport. A read suppresses the notice as usual.
                 if notice.state == "pending":
                     await self.ledger.notice_update(

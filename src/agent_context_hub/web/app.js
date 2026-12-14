@@ -20,6 +20,7 @@ const state = {
   archive: null,
   // Messaging: { status, sessions, tasks, chains } | { error } | null (not loaded yet).
   messaging: null,
+  serviceDetails: null,
 };
 
 const ui = {
@@ -37,6 +38,7 @@ const ui = {
   messagingSeq: 0,
   // The one messaging read in flight: { seq, quiet, pages, abort, done } | null.
   messagingRead: null,
+  serviceRead: null,
   // Directory pages kept loaded, projects seen, open folds, and reply pages read so far.
   messagingSessionPages: 1,
   messagingProjects: new Map(),
@@ -136,7 +138,7 @@ async function api(path, { method = "GET", body, signal } = {}) {
 
 /* ---------- Wording ---------- */
 
-const ENDPOINTS = { codex: "Codex", claude: "Claude" };
+const ENDPOINTS = { codex: "Codex", claude: "Claude", antigravity: "Antigravity" };
 
 const CODE_TEXT = {
   network: "无法连接本机服务。服务可能已关闭；重新启动后请从本机程序重新打开面板。",
@@ -1065,10 +1067,37 @@ const CAPABILITY_ROWS = [
 
 const RUN_COMMAND = "& $ProjectPython -B -X utf8 scripts/run_hub.py";
 
+function cancelServiceRead() {
+  if (!ui.serviceRead) return;
+  const read = ui.serviceRead;
+  ui.serviceRead = null;
+  read.abort.abort();
+}
+
+// Status has its own cache; changing tabs never turns a partial reply into a task list.
+function loadServiceStatus() {
+  if (ui.serviceRead) return ui.serviceRead.done;
+  const read = { abort: new AbortController(), done: null };
+  ui.serviceRead = read;
+  read.done = api("/v2/messaging/status", { signal: read.abort.signal }).then(
+    (status) => ({ status }), (error) => ({ error })
+  ).then((model) => {
+    if (ui.serviceRead !== read || ui.route !== "service") return;
+    const changed = !!model.error || JSON.stringify(model) !== JSON.stringify(state.serviceDetails);
+    state.serviceDetails = model;
+    if (model.error && ["authentication", "network"].includes(model.error.code)) noteFailure(model.error);
+    else if (changed) renderView();
+  }).finally(() => {
+    if (ui.serviceRead === read) ui.serviceRead = null;
+  });
+  return read.done;
+}
+
 function viewService() {
   const status = state.status;
   const page = h("div", { class: "page" },
-    pageHead("服务", "本机服务、数据目录、功能和常用命令。", refreshButton()));
+    pageHead("服务", "本机服务、数据目录、功能和常用命令。", refreshButton(() =>
+      Promise.all([refresh({ force: true }), loadServiceStatus()]))));
   const banner = connectionBanner();
   if (banner) page.append(banner);
   if (!status) return page;
@@ -1088,8 +1117,79 @@ function viewService() {
     h("ul", { class: "rows" }, CAPABILITY_ROWS.map(([key, title, detail]) => h("li", { class: "row" },
       h("div", { class: "row-main" }, h("div", { class: "row-title" }, h("strong", { text: title })), h("div", { class: "row-sub", text: detail })),
       capabilities[key] === true ? badge("可用", "ok") : capabilities[key] === false ? badge("不可用", "plain") : badge("服务没有提供", "warn"))))));
-  page.append(upgradeSection(), commandSection());
+  page.append(endpointSection(), upgradeSection(), commandSection());
   return page;
+}
+
+/* Registered endpoints come from /v2/messaging/status. A declared capability is not proof that
+ * the client can send or receive right now; the current state comes from upgrade.endpoints. */
+const SUPPORT_LEVEL = {
+  context_read_only: ["只读回看", "info"],
+  online_messaging: ["完整在线传话", "ok"],
+  messaging_with_wake: ["完整传话（含唤醒）", "ok"],
+};
+
+const ENDPOINT_CAPABILITY = {
+  context_read: "读原文",
+  originate_tasks: "发任务",
+  accept_tasks: "收任务",
+  observe_replies: "认出回复",
+  wake: "唤醒对话",
+  hidden_reply_notice: "隐藏的回复通知",
+  human_events: "识别本人输入",
+  managed_install: "自动安装",
+  compatibility: "版本核对",
+};
+
+const ENDPOINT_STATE = {
+  ready: ["正常", "ok"],
+  maintenance: ["维护中", "danger"],
+};
+
+function endpointSection() {
+  const section = h("section", { class: "section" },
+    sectionHead("已登记的端", "代码里登记了哪些端，各自声明了哪些能力。声明了不等于此刻可用：此刻能不能收发，看每一行的「当前状态」。"));
+  const model = state.serviceDetails;
+  if (!model) {
+    section.append(h("p", { class: "muted", text: "正在读取…" }));
+    return section;
+  }
+  if (model.error) {
+    section.append(callout("warn", "读取未完成", explain(model.error)));
+    return section;
+  }
+  const endpoints = model.status.endpoints;
+  if (!Array.isArray(endpoints)) {
+    section.append(h("p", { class: "muted", text: "服务没有提供端的清单。" }));
+    return section;
+  }
+  const current = (model.status.upgrade && model.status.upgrade.endpoints) || {};
+  section.append(h("ul", { class: "rows" }, endpoints.map((item) => endpointRow(item, current[item.name]))));
+  section.append(h("p", { class: "hint" }, "逐项检查一个端：", h("code", { text: `${RUN_COMMAND} endpoint check <名称>` })));
+  return section;
+}
+
+function endpointRow(item, current) {
+  const capabilities = Array.isArray(item.capabilities) ? item.capabilities : [];
+  const [level, tone] = SUPPORT_LEVEL[item.support_level] || ["部分能力", "plain"];
+  const messaging = capabilities.includes("accept_tasks") || capabilities.includes("originate_tasks");
+  const declared = capabilities.map((name) => ENDPOINT_CAPABILITY[name] || codeText(name)).join("、");
+  return h("li", { class: "row" },
+    h("div", { class: "row-main" },
+      h("div", { class: "row-title" }, badge(level, tone), h("strong", { text: item.display_name || item.name }),
+        h("code", { class: "field-name", text: item.name })),
+      h("div", { class: "row-sub", text: `声明的能力：${declared || "没有"}` }),
+      h("div", { class: "row-sub" }, "当前状态：", endpointNow(current, messaging))));
+}
+
+function endpointNow(current, messaging) {
+  if (!current) return h("span", { class: "muted", text: messaging ? "服务没有提供" : "只读，不收发" });
+  const part = (label, value) => {
+    const [text, tone] = ENDPOINT_STATE[value] || [value ? codeText(value) : "服务没有提供", value ? "plain" : "warn"];
+    return [label, badge(text, tone)];
+  };
+  return [part("身份 ", current.identity), " · ", part("接收 ", current.receive), " · ", part("唤醒 ", current.wake),
+    current.reason ? h("span", { class: "hint", text: ` · ${codeText(current.reason)}` }) : null];
 }
 
 /* The upgrade/installation facts come from /v2/messaging/status, read when this page opens. */
@@ -1097,7 +1197,7 @@ function upgradeSection() {
   const section = h("section", { class: "section" },
     sectionHead("升级与暂停", "客户端升级后的自动核对和暂停原因。安装情况和详细排查在「传话」页。",
       h("a", { class: "btn secondary small", href: "#/messaging" }, "到传话页")));
-  const model = state.messaging;
+  const model = state.serviceDetails;
   if (!model) {
     section.append(h("p", { class: "muted", text: "正在读取…" }));
     return section;
@@ -1236,8 +1336,8 @@ const TASK_REASON = {
   user_abandoned: "你放弃了这条任务；Hub 不再等它的回复",
   sender_abandoned: "发送方已放弃；不撤回，Hub 不再等它的回复",
   sender_abandon_requires_unknown: "发送方只能放弃自己结果不明的任务",
-  native_round_aborted: "对方这次处理已中止，Hub 结束等待；不重发、不退回次数，原回执保留",
-  native_round_api_error: "对方这次处理因接口报错中断，Hub 结束等待；不重发、不退回次数，原回执保留",
+  native_round_aborted: "对方这次处理已中止，Hub 结束等待；不重发，原回执保留",
+  native_round_api_error: "对方这次处理因接口报错中断，Hub 结束等待；不重发，原回执保留",
 };
 
 // Ended by the receiver's own interruption evidence, not by anyone's 放弃.
@@ -1444,7 +1544,11 @@ async function messagingAct(scope, task, success) {
   ui.messagingSeq += 1; // reads started before this decision are now stale
   cancelMessagingRead();
   const ok = await act(scope, task, { success });
-  await loadMessaging();
+  if (ui.route === "messaging") await loadMessaging();
+  if (ui.route === "service") {
+    cancelServiceRead();
+    await loadServiceStatus();
+  }
   return ok;
 }
 
@@ -1687,7 +1791,9 @@ function messagingIssues(view) {
     const root = view.peers.get(chain.root_session);
     issues.push({ label: "旧版暂停", tone: "warn", target: `chain-${chain.chain_id}`,
       title: `${root ? sessionName(root) : "一个对话"}发起的任务链还有 ${chain.paused_intents} 条旧版按次数暂停的任务`,
-      text: "这些任务仍在等待发送许可。不限次数的服务启动时会把核对无误的任务放回原队列。你也可以在队列里取消。" });
+      text: view.status.budget_policy?.mode === "unlimited"
+        ? "服务启动时没能核对上，所以没有放回队列，不会自动发出。不需要的话，可以在队列里取消。"
+        : "这些任务仍在等待发送许可。不限次数的服务启动时会把核对无误的任务放回原队列。你也可以在队列里取消。" });
   }
   // Tasks that will not go out on their own, grouped by receiver and reason.
   const stuck = new Map();
@@ -1759,7 +1865,7 @@ function statusSection(view) {
         fact("后台服务", status.service
           ? h("span", null, badge("运行中", "ok"), " ", idTag(status.service.instance_id))
           : h("span", { class: "muted", text: "服务没有提供" })),
-        fact("原生通道配置", ["codex", "claude"].map((endpoint, index) => [index ? " · " : "",
+        fact("原生通道配置", Object.keys(ENDPOINTS).map((endpoint, index) => [index ? " · " : "",
           `${endpointName(endpoint)}：${configured[endpoint] ? "已配置" : "未配置"}`])),
         fact("版本核对", upgrade
           ? (upgrade.state === "ready" ? badge("已核对", "ok")
@@ -1906,7 +2012,7 @@ function taskRow(view, task) {
   }
   if (possiblyInterrupted(task)) {
     main.append(callout("warn", "对方这次处理可能被打断了",
-      "Hub 仍在等它的回复，只凭这个迹象不会结束等待。可以先打开对方对话看看：如果那一轮确实没有接着做完，再决定是否放弃。放弃不撤回可能已送出的消息，也不退回次数。"));
+      "Hub 仍在等它的回复，只凭这个迹象不会结束等待。可以先打开对方对话看看：如果那次处理确实没有接着做完，再决定是否放弃。放弃不撤回可能已送出的消息。"));
   }
   if (task.state === "abandoned" && TASK_INTERRUPTED[task.reason]) {
     main.append(h("div", { class: "row-sub", text: "Hub 按对方这次处理本身的中断记录结束了等待，不跟到续跑或重试后的新处理里去取回复。需要的话，请看对方对话里后来的结果。" }));
@@ -2112,7 +2218,7 @@ function sessionFilters() {
   });
   const projects = [...ui.messagingProjects];
   return h("div", { class: "filters" },
-    select("endpoint", "按端筛选", [["", "全部端"], ["codex", "Codex"], ["claude", "Claude"]]),
+    select("endpoint", "按端筛选", [["", "全部端"], ...Object.entries(ENDPOINTS)]),
     select("runtime_status", "按运行状态筛选", [["", "全部状态"], ...Object.entries(RUNTIME_STATUS).map(([value, [text]]) => [value, text])]),
     projects.length > 1 ? select("project_key", "按项目筛选", [["", "全部项目"], ...projects]) : null,
     input,
@@ -2141,6 +2247,9 @@ function sessionTable(view, items) {
 
 function wakeCell(session) {
   const wake = session.wake || {};
+  if (wake.method === null && session.native_route?.route_id === "antigravity_agentapi") {
+    return session.native_route.queue ? "在线可收件，忙时等待" : "等待接收组件连接";
+  }
   if (wake.capability !== "verified") return h("span", { class: "muted", text: "不能自动唤醒" });
   if (wake.state === "waking") {
     return [badge("正在唤醒", "info"), wake.started_at ? h("div", { class: "hint", text: `开始于 ${ago(wake.started_at)}` }) : null];
@@ -2194,10 +2303,7 @@ async function onRoute() {
   if (ui.connection !== "online") return;
   if ((ui.route === "sources" || ui.route === "archive") && state.sources === null) await loadSources();
   if (ui.route === "messaging") await loadMessaging();
-  if (ui.route === "service") {
-    await loadMessaging({ quiet: true });
-    if (ui.route === "service") renderView();
-  }
+  if (ui.route === "service") await loadServiceStatus();
   if (ui.route === "archive" && ui.param) await openSnapshot(ui.param);
 }
 
@@ -2215,8 +2321,8 @@ async function start() {
     // A link inside the dialog leaves the page it was opened over.
     if (byId("dialog").open) byId("dialog").close();
     parseRoute();
-    // The service page shows part of the same facts, so it may use a read already in flight.
-    if (ui.route !== "messaging" && ui.route !== "service") cancelMessagingRead();
+    if (ui.route !== "messaging") cancelMessagingRead();
+    if (ui.route !== "service") cancelServiceRead();
     onRoute();
   });
   renderChrome();
@@ -2239,6 +2345,7 @@ async function start() {
     if (document.hidden || ui.busy || ui.connection === "expired") return;
     refresh();
     if (ui.route === "messaging") loadMessaging({ quiet: true });
+    if (ui.route === "service") loadServiceStatus();
   }, POLL_MS);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && !ui.busy && ui.connection !== "expired") refresh();

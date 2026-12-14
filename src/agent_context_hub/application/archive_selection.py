@@ -2,7 +2,23 @@
 
 from dataclasses import dataclass
 
+from agent_context_hub.domain.archive import ArchiveGap, ReadEvidence
 from agent_context_hub.domain.errors import ErrorCode, HubError
+
+
+def file_coverage(
+    evidence: ReadEvidence, gaps: tuple[ArchiveGap, ...],
+) -> tuple[dict[str, object], list[str]]:
+    """Report coverage of complete records; the archived bytes can include a partial tail."""
+    blocked = [g for g in gaps if g.blocking]
+    tail = evidence.observation.size - evidence.complete_end
+    limits = list(dict.fromkeys(g.code for g in blocked))
+    if tail and "incomplete_tail" not in limits:
+        limits.append("incomplete_tail")
+    return {
+        "complete": not blocked and tail == 0, "blocking_gaps": len(blocked),
+        "uncaptured_tail_bytes": tail, "first_position": None, "last_position": None,
+    }, limits
 
 
 @dataclass(frozen=True)

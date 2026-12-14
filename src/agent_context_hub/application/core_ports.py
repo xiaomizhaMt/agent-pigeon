@@ -16,7 +16,12 @@ from agent_context_hub.domain.archive import (
 from agent_context_hub.domain.endpoints import ContextSourceIdentity
 from agent_context_hub.domain.models import ByteRange, ObjectRef, SourceSession
 from agent_context_hub.domain.record_snapshots import PreparedSnapshot, RecordManifest, RecordView
-from agent_context_hub.domain.record_sources import CapturedRecord, CaptureScope, RecordSource
+from agent_context_hub.domain.record_sources import (
+    CapturedRecord,
+    CaptureScope,
+    ListedRecordSource,
+    RecordSource,
+)
 from agent_context_hub.domain.source_catalog import ArchiveSourceInfo
 
 
@@ -44,6 +49,10 @@ type SourceReader = FileSourceReader | RecordSourceReader
 
 
 class RecordProvider(Protocol):
+    async def list_sources(self, limit: int) -> tuple[ListedRecordSource, ...]:
+        """Return complete metadata within the bound, or report a bounded discovery error."""
+        ...
+
     def accepts_id(self, native_id: str) -> bool: ...
 
     def open(self, native_id: str) -> AbstractAsyncContextManager[RecordSourceReader]: ...

@@ -6,7 +6,7 @@ from typing import Literal, cast
 from .errors import ErrorCode, HubError
 from .messaging import identifier, native_uuid
 
-Endpoint = Literal["codex", "claude"]
+Endpoint = Literal["codex", "claude", "antigravity"]
 DeliveryMode = Literal["queue", "insert"]
 OriginKind = Literal["human", "automatic", "peer", "notification", "unknown"]
 MAX_MESSAGE_BYTES = 16_384
@@ -26,14 +26,24 @@ class RouteError(Exception):
         *,
         diagnostic: Literal["inventory_timeout", "inventory_incomplete", "inventory_duplicate"]
         | None = None,
+        minimum_bytes: int | None = None,
     ) -> None:
+        self.minimum_bytes = minimum_bytes
         self.code, self.candidates = code, candidates
         self.inventory_diagnostic = diagnostic
         super().__init__(code)
 
+    def public_details(self) -> dict[str, object]:
+        if self.code == "page_too_small" and self.minimum_bytes in (2, 3, 4):
+            return {"minimum_bytes": self.minimum_bytes,
+                    "hint": f"增大 max_bytes，至少需要 {self.minimum_bytes} 字节。"}
+        if self.code == "turn_boundaries_unavailable":
+            return {"hint": "省略 last_turns 可按该来源的原生单位读取。"}
+        return {"diagnostic": self.inventory_diagnostic} if self.inventory_diagnostic else {}
+
 
 def session_key(endpoint: str, actor_id: str) -> str:
-    if endpoint not in ("codex", "claude") or not native_uuid(
+    if endpoint not in ("codex", "claude", "antigravity") or not native_uuid(
         actor_id, desktop=endpoint == "claude"
     ):
         raise HubError(ErrorCode.INVALID_INPUT)

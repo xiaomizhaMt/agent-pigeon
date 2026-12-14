@@ -20,9 +20,11 @@ from agent_context_hub.application.project_ports import ClientProjects
 from agent_context_hub.application.service import HubService
 from agent_context_hub.application.session_messaging import SessionMessaging
 from agent_context_hub.domain.errors import ErrorCode, HubError
-from agent_context_hub.endpoints.registry import builtins
+from agent_context_hub.endpoints.antigravity.reader import AntigravityRecords
+from agent_context_hub.endpoints.registry import EndpointRegistry, builtins
 from agent_context_hub.infrastructure.client_projects import LocalClientProjects, metadata_scope
 from agent_context_hub.infrastructure.native_clients import LocalCurrentClients
+from agent_context_hub.infrastructure.runtime.antigravity_bridge import AntigravityBridge
 from agent_context_hub.infrastructure.runtime.auto_compatibility import AutoQualificationGuard
 from agent_context_hub.infrastructure.runtime.claude_peer import (
     LocalPeerMetadata,
@@ -76,6 +78,7 @@ class Runtime:
     route_receivers: MessageReceivers | None = None
     route_contexts: MessageContexts | None = None
     route_profiles: RouteProfiles = RouteProfiles()
+    endpoint_registry: EndpointRegistry | None = None
 
 
 def application_root() -> Path:
@@ -120,8 +123,10 @@ async def assembled(
         state = SqliteState(layout, store_id)
         service = HubService(state, SystemClock(), RandomIds(), FileDiagnostics(layout))
         objects = FileObjects(layout)
+        ag_records = AntigravityRecords(settings.antigravity_sessions)
+        extension = AntigravityBridge(ag_records, port) if settings.antigravity_sessions else None
         local_sources = LocalSources(
-            settings.source_roots, forbidden=layout.root, registry=builtins()
+            settings.source_roots, forbidden=layout.root, registry=builtins(antigravity=ag_records)
         )
         archives = ArchiveService(
             local_sources,
@@ -170,10 +175,13 @@ async def assembled(
             profiles,
             secret,
             relay=relay,
+            extension=extension,
         )
         receivers = MessageReceivers(state, instance_id)
         directory = (
-            InstalledRouteDirectory(current_clients, settings.messaging_projects)
+            InstalledRouteDirectory(
+                current_clients, settings.messaging_projects, extension=extension,
+            )
             if native_enabled and isinstance(current_clients, LocalCurrentClients)
             else None
         )
@@ -184,7 +192,8 @@ async def assembled(
                 ledger,
                 MessageRouteCodec(relay_source=relay.executor if relay else None),
                 NativeSessionTransport(
-                    receivers, profiles, objects, qualification=guard, relay=relay
+                    receivers, profiles, objects, qualification=guard,
+                    relay=relay, extension=extension,
                 ),
                 SystemClock(),
                 RandomIds(),
@@ -199,13 +208,17 @@ async def assembled(
         )
         verifier = (
             RouteCallerVerifier(
-                peer_verifier, directory, instance_id, capture_identity=True,
+                peer_verifier, directory, instance_id,
+                capture_identity=True, extension=extension,
                 relay_source=relay.executor if relay else None,
             )
             if directory and peer_verifier
             else None
         )
-        contexts = MessageContexts(directory, state, archives) if directory else None
+        contexts = (
+            MessageContexts(directory, state, archives, registry=local_sources.registry)
+            if directory else None
+        )
 
         async def generation_references() -> set[str]:
             anchors = [
@@ -243,6 +256,7 @@ async def assembled(
             receivers,
             contexts,
             profiles,
+            local_sources.registry,
         )
         descriptor = layout.child("runtime.json")
         try:
@@ -315,6 +329,7 @@ async def serve(settings: Settings) -> None:
                         route_receivers=runtime.route_receivers,
                         route_contexts=runtime.route_contexts,
                         route_profiles=runtime.route_profiles,
+                        endpoint_registry=runtime.endpoint_registry,
                         on_shutdown=stopping.set,
                     ),
                     host="127.0.0.1",

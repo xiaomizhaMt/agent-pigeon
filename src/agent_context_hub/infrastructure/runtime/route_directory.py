@@ -25,6 +25,7 @@ from agent_context_hub.domain.native_hooks import CurrentClient
 from agent_context_hub.infrastructure.client_inventory import LocalInventory
 from agent_context_hub.infrastructure.client_projects import LocalClientProjects, metadata_scope
 from agent_context_hub.infrastructure.native_clients import LocalCurrentClients
+from agent_context_hub.infrastructure.runtime.antigravity_bridge import AntigravityBridge
 from agent_context_hub.infrastructure.runtime.claude_peer import last_permission
 from agent_context_hub.infrastructure.runtime.native_paths import transcript_locator
 from agent_context_hub.infrastructure.runtime.route_sources import records, source_path
@@ -37,8 +38,10 @@ class InstalledRouteDirectory:
         projects: tuple[str, ...],
         *,
         home: Path | None = None,
+        extension: AntigravityBridge | None = None,
     ) -> None:
         self.clients = clients
+        self.extension = extension
         self.metadata: LocalClientProjects = clients.projects
         self.projects = tuple(sorted(set(projects)))
         self.home = home or Path.home()
@@ -70,6 +73,10 @@ class InstalledRouteDirectory:
         endpoint, actor = split_session(key)
         if not self.projects:
             raise RouteError("messaging_not_enabled")
+        if endpoint not in ("codex", "claude"):
+            if self.extension and self.extension.name == endpoint:
+                return await self.extension.identify(actor)
+            raise RouteError("endpoint_capability_missing")
         try:
             if _metadata is None:
                 current = await self.clients.identify(endpoint, actor)
@@ -248,6 +255,8 @@ class InstalledRouteDirectory:
                 )
             except RouteError:
                 continue
+        if self.extension:
+            output.extend(await self.extension.sessions())
         return tuple(output)
 
 

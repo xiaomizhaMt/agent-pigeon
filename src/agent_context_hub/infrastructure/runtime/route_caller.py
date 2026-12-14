@@ -18,6 +18,7 @@ from agent_context_hub.domain.message_routes import (
 )
 from agent_context_hub.domain.messaging_peers import ReceiverRuntime
 
+from .antigravity_bridge import AntigravityBridge
 from .claude_peer import WindowsPeerVerifier
 from .route_sources import resolve_caller
 
@@ -30,9 +31,11 @@ class RouteCallerVerifier:
         instance_id: str,
         *,
         capture_identity: bool = False,
+        extension: AntigravityBridge | None = None,
         relay_source: str | None = None,
     ) -> None:
         self.verifier, self.directory, self.instance_id = verifier, directory, instance_id
+        self.extension = extension
         self.capture_identity = capture_identity
         self.relay_source = relay_source
 
@@ -116,6 +119,8 @@ class RouteCallerVerifier:
     ) -> CallerOrigin:
         endpoint = metadata.get("endpoint")
         turn: str | None = None
+        if self.extension and endpoint == self.extension.name:
+            return await self.extension.caller(port, metadata, require_origin)
         if endpoint == "codex":
             await self.verifier.codex(port)
             actor, turn_value = metadata.get("thread_id"), metadata.get("turn_id")

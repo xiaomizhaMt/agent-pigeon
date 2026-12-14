@@ -7,6 +7,7 @@ from agent_context_hub.domain.endpoints import ContextSourceIdentity, EndpointDe
 from agent_context_hub.domain.endpoints import EndpointCapability as Cap
 from agent_context_hub.domain.errors import ErrorCode, HubError
 
+from .antigravity.reader import AntigravityRecords
 from .claude import ClaudeFiles
 from .codex import CodexFiles
 from .shared.jsonl import JsonlFormat
@@ -36,6 +37,18 @@ class EndpointRegistry:
             if entry.file_format is not None
         }
 
+    def find(self, name: str) -> Registration | None:
+        return self._names.get(name)
+
+    def names(self, capability: Cap | None = None) -> tuple[str, ...]:
+        return tuple(
+            entry.description.name for entry in self.entries
+            if capability is None or entry.description.supports(capability)
+        )
+
+    def catalog(self) -> list[dict[str, object]]:
+        return [entry.description.document() for entry in self.entries]
+
     def file(self, name: str) -> JsonlFormat:
         try:
             return self.files[name]
@@ -51,7 +64,7 @@ class EndpointRegistry:
         return entry.record_provider
 
 
-def builtins() -> EndpointRegistry:
+def builtins(*, antigravity: AntigravityRecords | None = None) -> EndpointRegistry:
     # New capability names require an explicit implementation decision for each client.
     features = frozenset(
         (
@@ -70,5 +83,12 @@ def builtins() -> EndpointRegistry:
         Registration(
             EndpointDescription("claude", "Claude", features | {Cap.HIDDEN_REPLY_NOTICE}),
             file_format=ClaudeFiles(),
+        ),
+        Registration(
+            EndpointDescription("antigravity", "Antigravity", frozenset({
+                Cap.CONTEXT_READ, Cap.ORIGINATE_TASKS, Cap.ACCEPT_TASKS,
+                Cap.OBSERVE_REPLIES, Cap.COMPATIBILITY,
+            })),
+            record_provider=antigravity or AntigravityRecords(()),
         ),
     )

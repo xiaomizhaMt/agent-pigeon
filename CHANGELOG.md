@@ -2,6 +2,7 @@
 
 ## 未发布：Agent Pigeon
 
+- 新增可选的 Antigravity 会话登记、Agent 消息收发和文字索引回看。新增端能力查询和合成样例自检。详见 [接入说明](docs/antigravity.md)。
 - 产品改名为 Agent Pigeon，不再区分模式。本机对话之间传话、读对方上下文就是产品本身的功能。
 - 移除早期版本的配对、同步、上下文包、确认送达、门控钩子、恢复和旧绑定功能。相关接口返回 `410 retired_api`；`hook`、`native-hook` 只留立刻放行的空壳。
 - 旧数据原样保留，新增 `history tables` / `history export` 只读导出。旧回执、旧消息和 `ACH/3` / `ach://` 标识照旧可读。

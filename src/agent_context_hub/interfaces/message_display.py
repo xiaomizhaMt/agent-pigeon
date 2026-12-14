@@ -120,6 +120,12 @@ def peers_view(result: dict[str, object]) -> dict[str, object]:
     peers = []
     for item in items(result.get("sessions")):
         session = obj(item)
+        if session.get("kind") == "read_only_source":
+            peers.append({k: session.get(k) for k in (
+                "session_id", "endpoint", "title", "project", "last_activity",
+                "kind", "readable", "sendable", "runtime_status",
+            )})
+            continue
         project, route = obj(session.get("project")), obj(session.get("native_route"))
         kind = project.get("kind")
         label = {"projectless": "无项目", "unknown": "项目未知"}.get(str(kind))
@@ -134,5 +140,10 @@ def peers_view(result: dict[str, object]) -> dict[str, object]:
         }
         if route.get("reason") is not None:
             peer["reason"] = route["reason"]
+        if session.get("kind") == "message_session":
+            extra = ("kind", "readable", "sendable", "last_activity")
+            peer.update({k: session.get(k) for k in extra})
         peers.append(peer)
-    return {"sessions": peers, "next_cursor": result.get("next_cursor")}
+    return {"sessions": peers, "next_cursor": result.get("next_cursor"),
+            **({"unavailable_endpoints": result["unavailable_endpoints"]}
+               if "unavailable_endpoints" in result else {})}

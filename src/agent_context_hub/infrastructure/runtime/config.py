@@ -26,6 +26,7 @@ class Settings:
     messaging_profiles: Path | None = None
     messaging_compatibility: Path | None = None
     messaging_codex_relay: DesktopRelay | None = None
+    antigravity_sessions: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if any(
@@ -90,6 +91,7 @@ def load_settings(
                 "messaging_profiles",
                 "messaging_compatibility",
                 "messaging_codex_relay",
+                "antigravity_sessions",
             }:
                 raise HubError(ErrorCode.CONFIGURATION)
             values.update({k: v for k, v in data.items() if k != "format_version"})
@@ -176,6 +178,7 @@ def load_settings(
             if values.get("messaging_compatibility")
             else None,
             DesktopRelay.parse(values.get("messaging_codex_relay")),
+            tuple(string(x) for x in sequence(values.get("antigravity_sessions", []))),
         )
     except (OSError, ValueError, KeyError, TypeError, HubError) as exc:
         raise HubError(ErrorCode.CONFIGURATION) from exc

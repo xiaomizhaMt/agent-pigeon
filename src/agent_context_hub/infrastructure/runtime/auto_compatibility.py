@@ -22,6 +22,7 @@ from agent_context_hub.domain.message_routes import (
     RouteTask,
 )
 
+from .antigravity_bridge import AntigravityBridge, verify_live
 from .auto_native import NativeInspector, context_key, rules_from_binaries
 from .b_state import source_command
 from .compatibility import QualificationGuard
@@ -58,11 +59,13 @@ class AutoQualificationGuard:
         *,
         inspector_factory: Callable[..., NativeInspector] = NativeInspector,
         relay: DesktopRelay | None = None,
+        extension: AntigravityBridge | None = None,
     ) -> None:
         self.legacy, self.layout, self.initial, self.secret = legacy, legacy.layout, profile, secret
         self.store = GenerationStore(self.layout)
         self.inspector_factory = inspector_factory
         self.relay = relay
+        self.extension = extension
         self.inspector: NativeInspector | None = None
         self.active: Generation | None = None
         self.snapshot: dict[str, Any] = {}
@@ -369,6 +372,9 @@ class AutoQualificationGuard:
         """
         if not context:
             return {}
+        if self.extension and sender.endpoint == self.extension.name:
+            verify_live(context)
+            return {"_ach_source_runtime": context}
         key = context_key(context)
         evidence = self.snapshot.get("sources", {}).get(key, {})
         proof = evidence.get("proof", {})
@@ -478,8 +484,20 @@ class AutoQualificationGuard:
             raise RouteError(self._reason or "compatibility_unavailable")
         if not self.enabled:
             return True
-        if sender is not None:
+        if self.extension and sender and sender.endpoint == self.extension.name:
+            if not source_runtime or not self.extension.provider.accepts_id(sender.native_id):
+                raise RouteError("source_identity_unverified")
+            verify_live(source_runtime)
+        elif sender is not None:
             self._verify_sender(sender, source_runtime, source_admission, legacy_admitted)
+        if self.extension and receiver.endpoint == self.extension.name:
+            if not self.extension.provider.accepts_id(receiver.native_id):
+                raise RouteError("receiver_identity_unverified")
+            if action == "wake":
+                raise RouteError("wake_unavailable")
+            if action == "receive":
+                self.extension.receiver_proof()
+            return True
         self._check_target(receiver, action)
         return True
 
@@ -512,6 +530,10 @@ class AutoQualificationGuard:
 
     def directory_capability(self, session: RouteSession) -> NativeRoute:
         """Show the latest observed capability. This view grants no wake, claim or write."""
+        if self.extension and session.endpoint == self.extension.name:
+            if self._reason:
+                return NativeRoute("antigravity_agentapi", reason=self._reason)
+            return self.extension.capability(session)
         route = "codex_desktop_host_ipc" if session.endpoint == "codex" else "claude_own_receiver"
         state = self.snapshot.get("endpoints", {}).get(session.endpoint, {})
         if session.endpoint == "codex" and self.relay is not None:
@@ -543,6 +565,10 @@ class AutoQualificationGuard:
         )
 
     async def capability(self, session: RouteSession) -> NativeRoute:
+        if self.extension and session.endpoint == self.extension.name:
+            if not self.enabled or not await self.check():
+                return NativeRoute("antigravity_agentapi", reason="compatibility_unavailable")
+            return self.directory_capability(session)
         route = "codex_desktop_host_ipc" if session.endpoint == "codex" else "claude_own_receiver"
         if session.endpoint == "codex" and self.relay is not None:
             route = ROUTE
@@ -610,8 +636,13 @@ class AutoQualificationGuard:
             return anchor
         if profile.compatibility_sha256 != self.active.identifier:
             raise RouteError("receiver_profile_stale")
-        state = self._endpoint(session.endpoint, "wake" if action == "wake" else "receive")
-        proof = target or {"desktop": state["desktop"]}
+        if self.extension and session.endpoint == self.extension.name:
+            if action != "send" or not isinstance(item, RouteTask):
+                raise RouteError("native_method_not_allowed")
+            proof = self.extension.receiver_proof()
+        else:
+            state = self._endpoint(session.endpoint, "wake" if action == "wake" else "receive")
+            proof = target or {"desktop": state["desktop"]}
         if session.endpoint == "claude" and action != "wake":
             entry = self.snapshot.get("sessions", {}).get(session.session_id, {})
             if entry.get("native_id") != session.native_id or entry.get("receive") != "ready":
@@ -642,7 +673,9 @@ class AutoQualificationGuard:
     def view(self) -> dict[str, object]:
         if self.active is None:
             return self.legacy.view()
-        endpoints = {}
+        endpoints: dict[str, Any] = {}
+        if self.extension:
+            endpoints[self.extension.name] = self.extension.status()
         for endpoint in ("codex", "claude"):
             state = self.snapshot.get("endpoints", {}).get(endpoint, {})
             endpoints[endpoint] = {

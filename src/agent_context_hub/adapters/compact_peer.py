@@ -48,7 +48,9 @@ def display_reply_text(text: str, source_session_id: str) -> str:
 def source_label(session: RouteSession) -> str:
     title = " ".join((session.title or "未命名对话").split())[:80]
     scope = {"projectless": "（无项目）", "unknown": "（项目未知）"}.get(session.project_kind, "")
-    endpoint = "Codex" if session.endpoint == "codex" else "Claude"
+    endpoint = {
+        "codex": "Codex", "claude": "Claude", "antigravity": "Antigravity",
+    }[session.endpoint]
     return f"来自 {endpoint}「{title}」{scope}"
 
 

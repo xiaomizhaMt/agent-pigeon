@@ -15,6 +15,7 @@ from agent_context_hub.application.browsing import BrowseService
 from agent_context_hub.application.service import HubService
 from agent_context_hub.application.session_messaging import SessionMessaging
 from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.endpoints.registry import EndpointRegistry
 from agent_context_hub.infrastructure.client_projects import metadata_scope
 from agent_context_hub.infrastructure.runtime.message_contexts import MessageContexts
 from agent_context_hub.infrastructure.runtime.route_caller import RouteCallerVerifier
@@ -56,6 +57,7 @@ def create_app(
     route_receivers: MessageReceivers | None = None,
     route_contexts: MessageContexts | None = None,
     route_profiles: RouteProfiles | None = None,
+    endpoint_registry: EndpointRegistry | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     cookie = f"ach_{instance_id.replace('-', '')}"
@@ -285,6 +287,8 @@ def create_app(
         mcp_authorize,
         instance_id=instance_id,
         store_directory=store_directory,
+        archives=archives,
+        endpoint_registry=endpoint_registry,
     )
     from .claude_wake_http import routes as claude_wake_routes
 

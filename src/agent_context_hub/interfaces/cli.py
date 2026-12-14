@@ -27,11 +27,14 @@ def main() -> int:
 def _main(arguments: list[str]) -> int:
     import argparse
     from pathlib import Path
+    from typing import get_args
     from urllib.parse import urlencode
 
     from agent_context_hub import __version__
+    from agent_context_hub.domain.endpoints import EndpointCapability as Cap
     from agent_context_hub.domain.errors import ErrorCode, HubError
-    from agent_context_hub.domain.message_routes import RouteError
+    from agent_context_hub.domain.message_routes import Endpoint, RouteError
+    from agent_context_hub.endpoints.registry import builtins
     from agent_context_hub.infrastructure.runtime.config import load_settings
     from agent_context_hub.infrastructure.runtime.files import json_bytes
     from agent_context_hub.infrastructure.runtime.paths import StoreLayout
@@ -44,20 +47,27 @@ def _main(arguments: list[str]) -> int:
     from .b_cli import add_commands
 
     add_commands(commands)
+    from .endpoint_cli import add_commands as add_endpoint
+
+    registry = builtins()
+    add_endpoint(commands, registry)
     from .history_cli import add_parser as add_history
 
     add_history(commands)
 
+    commands.add_parser("antigravity-sidecar", help="由 Antigravity 桌面启动的接收进程")
     server = commands.add_parser("serve", help="启动本机服务")
     server.add_argument("--port", type=int)
     commands.add_parser("open", help="打开本机排查面板")
     commands.add_parser("stop", help="正常关闭本机服务")
     doctor = commands.add_parser("doctor", help="只读检查运行中服务")
     doctor.add_argument("--json", action="store_true")
-    mcp = commands.add_parser("mcp", help="两端对话使用的标准输入输出 MCP")
-    mcp.add_argument("--messaging-endpoint", choices=("codex", "claude"))
+    mcp = commands.add_parser("mcp", help="各客户端使用的标准输入输出 MCP")
+    hosts = [n for n in registry.names(Cap.ORIGINATE_TASKS) if n in get_args(Endpoint)]
+    mcp.add_argument("--messaging-endpoint", choices=hosts)
     inventory = commands.add_parser("inventory", help="只读列出本机传话目录")
-    inventory.add_argument("--endpoint", choices=("codex", "claude"))
+    inventory.add_argument("--endpoint", choices=registry.names())
+    inventory.add_argument("--purpose", choices=("send", "read"))
     inventory.add_argument("--query")
     inventory.add_argument("--cursor")
     inventory.add_argument("--limit", type=int, default=20)
@@ -106,6 +116,20 @@ def _main(arguments: list[str]) -> int:
 
             args.b_action = args.command
             return lifecycle_dispatch(args)
+        if args.command == "endpoint":
+            from agent_context_hub.bootstrap.runtime import application_root
+            from agent_context_hub.infrastructure.runtime.client import Connection, connection
+
+            from .endpoint_cli import dispatch as endpoint_dispatch
+
+            def endpoint_connection() -> Connection:
+                settings = load_settings(store=args.store, config=args.config)
+                layout = StoreLayout.resolve(settings.store, application_root=application_root())
+                return connection(layout)
+
+            result_view = endpoint_dispatch(args, registry, endpoint_connection)
+            sys.stdout.buffer.write(json_bytes(result_view))
+            return 0
         settings = load_settings(store=args.store, config=args.config)
         from agent_context_hub.bootstrap.runtime import application_root
 
@@ -124,6 +148,10 @@ def _main(arguments: list[str]) -> int:
                 settings = load_settings(store=args.store, config=args.config, port=args.port)
             asyncio.run(serve(settings))
             return 0
+        elif args.command == "antigravity-sidecar":
+            from .antigravity_sidecar import run as run_sidecar
+
+            return run_sidecar(layout, settings.antigravity_sessions)
         elif args.command == "mcp":
             if args.messaging_endpoint is None:
                 raise RouteError("retired_mcp_endpoint_use_messaging_endpoint")
@@ -146,7 +174,7 @@ def _main(arguments: list[str]) -> int:
                     raise HubError(ErrorCode.INVALID_INPUT)
                 query = {
                     k: getattr(args, k)
-                    for k in ("endpoint", "query", "cursor", "limit")
+                    for k in ("endpoint", "purpose", "query", "cursor", "limit")
                     if getattr(args, k) is not None
                 }
                 result = call(target, "/v2/messaging/sessions?" + urlencode(query), timeout=60)

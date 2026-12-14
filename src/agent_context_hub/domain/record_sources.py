@@ -49,6 +49,23 @@ def codes(values: tuple[str, ...]) -> None:
 
 
 @dataclass(frozen=True)
+class ListedRecordSource:
+    """A discovery entry. Display labels are independent of the registered provider identity."""
+
+    native_id: str
+    title: str | None = None
+    project: str | None = None
+    last_activity: float | None = None
+
+    def __post_init__(self) -> None:
+        token(self.native_id, 512)
+        optional(self.title, 1024)
+        optional(self.project, 4096)
+        if self.last_activity is not None:
+            require(type(self.last_activity) in (int, float) and 0 <= self.last_activity < 1e12)
+
+
+@dataclass(frozen=True)
 class RecordSource:
     provider: str
     native_id: str

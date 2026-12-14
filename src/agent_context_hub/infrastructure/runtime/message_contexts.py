@@ -1,41 +1,32 @@
 """Offline original context over the existing archive, never over an arbitrary caller path."""
 
-import base64
-import json
 from dataclasses import asdict
 
 from agent_context_hub.adapters.search import NativeTextFields
-from agent_context_hub.application.archive_selection import select_recent
+from agent_context_hub.application.archive_selection import file_coverage, select_recent
 from agent_context_hub.application.archives import ArchiveService
 from agent_context_hub.application.message_route_ports import RouteDirectory
 from agent_context_hub.domain.browsing import ORDINARY_KINDS
+from agent_context_hub.domain.endpoints import ContextSourceIdentity, EndpointCapability
 from agent_context_hub.domain.message_routes import CallerOrigin, RouteError
 from agent_context_hub.domain.models import RecordKind
 from agent_context_hub.domain.record_snapshots import RecordManifest
+from agent_context_hub.endpoints.registry import EndpointRegistry, builtins
 from agent_context_hub.infrastructure.storage.sqlite import SqliteState
 
-
-def cursor_encode(value: dict[str, object]) -> str:
-    return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).decode()
-
-
-def cursor_decode(value: str) -> dict[str, object]:
-    if len(value) > 4096:
-        raise RouteError("invalid_cursor")
-    try:
-        data = json.loads(base64.urlsafe_b64decode(value.encode()))
-        if not isinstance(data, dict):
-            raise ValueError("cursor")
-        return {str(k): v for k, v in data.items()}
-    except ValueError, TypeError, UnicodeError:
-        raise RouteError("invalid_cursor") from None
+from .context_pages import cursor_decode as cursor_decode
+from .context_pages import cursor_encode as cursor_encode
+from .context_pages import utf8_piece
+from .record_contexts import read_record_context
 
 
 class MessageContexts:
     def __init__(
-        self, directory: RouteDirectory, state: SqliteState, archives: ArchiveService
+        self, directory: RouteDirectory, state: SqliteState, archives: ArchiveService,
+        *, registry: EndpointRegistry | None = None,
     ) -> None:
         self.directory, self.state, self.archives = directory, state, archives
+        self.registry = registry if registry is not None else builtins()
         self.fields = NativeTextFields()
 
     async def read(
@@ -44,24 +35,48 @@ class MessageContexts:
         session_id: str,
         *,
         cursor: str | None = None,
-        last_turns: int = 10,
+        last_turns: int | None = None,
         max_bytes: int = 16384,
         query: str | None = None,
         limit: int = 20,
     ) -> dict[str, object]:
         if (
-            not 1 <= max_bytes <= 16384
-            or not 1 <= last_turns <= 100
-            or not 1 <= limit <= 50
-            or query is not None
-            and (not query or len(query) > 512)
+            type(max_bytes) is not int or not 1 <= max_bytes <= 16384
+            or (last_turns is not None
+                and (type(last_turns) is not int or not 1 <= last_turns <= 100))
+            or type(limit) is not int or not 1 <= limit <= 50
+            or query is not None and (not isinstance(query, str) or not query or len(query) > 512)
         ):
             raise RouteError("invalid_input")
-        target = await self.directory.identify(session_id)
+        if query is not None:
+            try:
+                query.encode("utf-8")
+            except UnicodeError as exc:
+                raise RouteError("invalid_input") from exc
         sender = await self.directory.identify(caller.session.session_id)
         if sender.generation != caller.session.generation:
             raise RouteError("runtime_generation_changed")
+        identity = ContextSourceIdentity.parse(session_id)
+        entry = self.registry.find(identity.endpoint)
         token = cursor_decode(cursor) if cursor is not None else None
+        if token is not None and "v" in token:
+            if entry is not None and entry.file_format is not None:
+                raise RouteError("invalid_cursor")
+            return await read_record_context(
+                self.archives, identity, token, last_turns=last_turns, query=query,
+                limit=limit, max_bytes=max_bytes,
+            )
+        if entry is None or not entry.description.supports(EndpointCapability.CONTEXT_READ):
+            code = "invalid_cursor" if token is not None else "endpoint_capability_missing"
+            raise RouteError(code)
+        if entry.record_provider is not None:
+            if token is not None:
+                raise RouteError("invalid_cursor")
+            return await read_record_context(
+                self.archives, identity, None, last_turns=last_turns, query=query,
+                limit=limit, max_bytes=max_bytes,
+            )
+        target = await self.directory.identify(session_id)
         if token is None:
             # Reuses immutable archive storage, not A's pair/sync or acknowledgement state.
             snapshot = await self.archives.archive_for_read(target.source_path)
@@ -158,18 +173,13 @@ class MessageContexts:
                     raise RouteError("invalid_cursor")
                 if query is not None and query not in value:
                     continue
-                size = min(len(encoded) - offset, max_bytes - consumed)
-                while size > 0:
-                    try:
-                        page = encoded[offset : offset + size].decode("utf-8")
-                        break
-                    except UnicodeDecodeError:
-                        size -= 1
-                else:
-                    if offset < len(encoded):
-                        next_cursor = position(index, field, offset, end_record)
-                        break
-                    page = ""
+                page = utf8_piece(
+                    encoded, offset, max_bytes - consumed, page_has_items=bool(records_out)
+                )
+                if page is None:
+                    next_cursor = position(index, field, offset, end_record)
+                    break
+                size = len(page.encode("utf-8"))
                 records_out.append(
                     {
                         "text": page,
@@ -201,7 +211,22 @@ class MessageContexts:
             if scanned >= 2 * 1024 * 1024 and index + 1 < end_record:
                 next_cursor = position(index + 1, 0, 0, end_record)
                 break
+        coverage, limits = file_coverage(snapshot.evidence, snapshot.gaps)
         return {
+            "view": "context/1", "representation": "native_bytes",
+            "selection": {
+                "unit": "record" if query is not None else "turn",
+                "applied": "cursor" if token is not None else "query" if query is not None
+                else "recent_turns",
+                "requested_last_turns": last_turns if query is None and token is None else None,
+                "start": start, "end": end_record, "total": len(visible),
+                "records_without_text": None,
+            },
+            "coverage": coverage,
+            "limits": limits,
+            "source": {"endpoint": target.endpoint, "title": None,
+                       "storage_format": snapshot.source.source_format, "storage_version": None,
+                       "reader_version": None, "captured_at": None},
             "snapshot_id": sid,
             "session_id": session_id,
             "records": records_out,

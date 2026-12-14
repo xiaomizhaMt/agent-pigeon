@@ -225,7 +225,7 @@ class SqliteMessageRoutes:
                     parents.extend(notice.request_ids)
                 elif caller.kind == "peer":
                     task = self._get(db, rid)
-                    if "desktop_relay_v1" in task.anchor and (
+                    if ("desktop_relay_v1" in task.anchor or "trajectory" in task.anchor) and (
                         len(caller.peer_item_ids) != len(caller.parent_ids)
                         or caller.peer_item_ids[position] != task.native_input
                         or caller.turn_id != task.native_round

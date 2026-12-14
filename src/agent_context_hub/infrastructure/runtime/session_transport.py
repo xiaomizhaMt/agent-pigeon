@@ -23,9 +23,11 @@ from agent_context_hub.domain.message_routes import (
     RouteSession,
     RouteTask,
 )
+from agent_context_hub.endpoints.antigravity import evidence as agent_evidence
 from agent_context_hub.infrastructure.storage.message_receivers import MessageReceivers
 from agent_context_hub.infrastructure.storage.objects import FileObjects
 
+from .antigravity_bridge import AntigravityBridge
 from .auto_compatibility import AutoQualificationGuard
 from .codex_diagnostics import CodexRejectionDiagnostics
 from .codex_host import verify_profile
@@ -56,10 +58,12 @@ class NativeSessionTransport:
         *,
         qualification: AutoQualificationGuard | None = None,
         relay: DesktopRelay | None = None,
+        extension: AntigravityBridge | None = None,
     ) -> None:
         self.receivers, self._profiles = receivers, profiles
         self.qualification = qualification
         self.relay = relay
+        self.extension = extension
         self._owners: dict[str, dict[str, object]] = {}
         self.objects = objects
         self._statuses: dict[str, tuple[str, float]] = {}
@@ -194,6 +198,9 @@ class NativeSessionTransport:
             return NativeRoute(route)
 
     async def status(self, session: RouteSession) -> str:
+        if self.extension and session.endpoint == self.extension.name:
+            current = await self.extension.identify(session.actor_id)
+            return current.runtime_status
         if session.endpoint == "claude":
             lease = await self.receivers.get(session.session_id, time.time())
             return lease.runtime_status if lease else "not_running"
@@ -228,6 +235,8 @@ class NativeSessionTransport:
 
     async def known_status(self, session: RouteSession) -> str:
         """Directory reads use cached observations, never one native call per listed chat."""
+        if self.extension and session.endpoint == self.extension.name:
+            return session.runtime_status if self.extension.ready() else "not_running"
         if session.endpoint == "claude":
             lease = await self.receivers.get(session.session_id, time.time())
             return lease.runtime_status if lease else "unknown"
@@ -265,9 +274,26 @@ class NativeSessionTransport:
         return "waking" if result.get("state") == "waking" else "wake_failed"
 
     async def capture(self, session: RouteSession) -> dict[str, object]:
+        if self.extension and session.endpoint == self.extension.name:
+            try:
+                nonce = await self.extension.prepare(session)
+                anchor_data = await asyncio.to_thread(agent_evidence.capture, session)
+                return {**anchor_data, "ag_prepare_nonce": nonce}
+            except (OSError, HubError, ValueError) as exc:
+                raise RouteError("antigravity_observation_waiting") from exc
         return await asyncio.to_thread(anchor, session)
 
     async def send(self, task: RouteTask) -> RouteAttempt:
+        if self.extension and task.receiver.endpoint == self.extension.name:
+            if not self.qualification or not self.qualification.enabled:
+                return RouteAttempt("not_sent", "qualification_changed")
+            ticket = await asyncio.to_thread(
+                verify_ticket, {**self._instance(), "action": "send"},
+                self._pinned(task), task.receiver, task,
+            )
+            if not ticket:
+                return RouteAttempt("not_sent", "qualification_changed")
+            return await self.extension.send(task, ticket["target"])
         if task.receiver.endpoint != "codex":
             return RouteAttempt("not_sent", "receiver_owned_transport_required")
         try:
@@ -398,6 +424,12 @@ class NativeSessionTransport:
         ]
 
     async def observe(self, tasks: tuple[RouteTask, ...]) -> tuple[RouteObservation, ...]:
+        imported: list[RouteObservation] = []
+        if self.extension:
+            for task in tasks:
+                if task.receiver.endpoint == self.extension.name:
+                    imported.append(await self.extension.observe(task))
+        tasks = tuple(t for t in tasks if t.receiver.endpoint in ("codex", "claude"))
         by_source: dict[SourceKey, list[RouteTask]] = {}
         for task in tasks:
             # A conversation can rotate logs without changing its ID. Byte offsets and
@@ -492,7 +524,7 @@ class NativeSessionTransport:
                     error.code if isinstance(error, RouteError) else "native_evidence_unavailable"
                 )
                 results.extend(self._unread(t, reason) for t in group)
-        return tuple(results)
+        return tuple([*results, *imported])
 
     @staticmethod
     def _unread(task: RouteTask, reason: str) -> RouteObservation:

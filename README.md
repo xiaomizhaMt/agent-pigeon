@@ -1,6 +1,6 @@
 # Agent Pigeon
 
-Agent Pigeon 让 Windows 本机的 Codex 和 Claude 桌面对话直接互相传话：一个对话给另一个对话发任务，对方处理完后，回复自动交回发送方。需要时，也可以读取对方对话的原文。不同项目的对话、没有项目的对话都能互发，不需要事先配对或加入。
+Agent Pigeon 让同一台 Windows 电脑上的 Codex、Claude 和已登记的 Antigravity 对话互相发任务、读取回复和回看上下文。可以跨项目，也可以没有项目。接收方保留自己的工作区和权限。
 
 ## 能做什么
 
@@ -15,6 +15,7 @@ Agent Pigeon 让 Windows 本机的 Codex 和 Claude 桌面对话直接互相传�
 
 ## 现状与边界
 
+- [Antigravity 接入](docs/antigravity.md)为实验功能。只处理明确登记的会话，由客户端加载 MCP 和 Sidecar。在线空闲时接收，忙时等待；来信使用原生折叠显示。
 - Windows 版已集成可选的[Codex 桌面原生中继](integrations/codex-relay/README.md)。可使用归档的专用来源，目标聊天保留原生审批和工作区。启用需要完成账户和桌面核验。
 
 - 两端 MCP、Codex 桌面宿主通道、重启后未打开对话的自动唤醒、双向任务和迟到回复通知，都做过真实客户端验收。精确资格默认关闭，安装前要核对本机版本。其他版本组合和长期运行不由这次验收保证。

@@ -110,6 +110,15 @@ class EndpointDescription:
         ):
             raise HubError(ErrorCode.INVALID_INPUT)
 
+    def document(self) -> dict[str, object]:
+        level = self.support_level
+        return {
+            "name": self.name,
+            "display_name": self.display_name,
+            "capabilities": sorted(cap.value for cap in self.capabilities),
+            "support_level": level.value if level is not None else None,
+        }
+
     def supports(self, capability: EndpointCapability) -> bool:
         return capability in self.capabilities
 

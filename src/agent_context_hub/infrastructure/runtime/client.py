@@ -102,7 +102,12 @@ def call(
                         if isinstance(candidates, list)
                         else ()
                     )
-                    error = RouteError(route_code, values)
+                    minimum = data.get("minimum_bytes")
+                    error = RouteError(
+                        route_code, values,
+                        minimum_bytes=minimum if type(minimum) is int and minimum in (2, 3, 4)
+                        and route_code == "page_too_small" else None,
+                    )
                     # Only fixed, public inventory categories survive the MCP proxy.
                     diagnostic = data.get("diagnostic")
                     if diagnostic == "inventory_timeout":

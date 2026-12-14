@@ -143,6 +143,8 @@ class HumanMessageObserver:
     async def _scan_snapshot(self) -> set[str]:
         pending_issues: list[dict[str, object]] = []
         for session in await self.ledger.uninitialized_members():
+            if session.endpoint not in ("claude", "codex"):
+                continue
             try:
                 await self._current(session)
                 cursor = await asyncio.to_thread(initial_cursor, session)
@@ -152,6 +154,8 @@ class HumanMessageObserver:
                     {"session_id": session.session_id, "code": "human_source_unverified"}
                 )
         for session, before in await self.ledger.human_cursors():
+            if session.endpoint not in ("claude", "codex"):
+                continue
             try:
                 current = await self._current(session)
                 after, events = await asyncio.to_thread(read_human_batch, session, before)

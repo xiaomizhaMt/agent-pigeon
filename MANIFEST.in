@@ -8,6 +8,7 @@ exclude DESIGN.md PLAN.md VALIDATION.md
 exclude scripts/check.py scripts/check_architecture.py
 prune tests
 prune experiments
+prune examples
 prune .github
 prune .git
 global-exclude *.pyc *.sqlite *.jsonl

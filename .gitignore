@@ -36,6 +36,7 @@ dist/
 # 原始会话、归档、数据库与实验日志应保存在项目目录之外
 .agent-context-hub/
 *.jsonl
+!/examples/endpoint-sample/conversation.jsonl
 *.log
 *.sqlite*
 *.db

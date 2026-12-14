@@ -196,3 +196,5 @@ class PreparedSnapshot:
 class RecordView:
     projection: Projection
     lines: tuple[bytes, ...]
+    # Zero-based positions with no displayable text, computed during verification.
+    empty_positions: frozenset[int]

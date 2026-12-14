@@ -1,0 +1,6 @@
+{"v":1,"id":"demo-1","role":"user","text":"（示例）明天会下雨吗？","at":"2026-01-01T09:00:00Z","type":"message"}
+{"v":1,"id":"demo-2","role":"agent","text":"（示例）这是编出来的回答：可能有小雨，出门带伞。","at":"2026-01-01T09:00:05Z","type":"message"}
+{"v":1,"id":"demo-3","role":"other","text":"","at":null,"type":"tool_note"}
+{"v":1,"id":"demo-4","role":"user","text":"（示例）帮我记下下午三点的会。","at":"2026-01-01T09:01:00Z","type":"message"}
+{"v":1,"id":"demo-5","role":"agent","text":"（示例）已记下：下午三点开会。这条回答也是编的。","at":"2026-01-01T09:01:04Z","type":"message"}
+{"v":1,"id":"demo-6","role":"unknown","text":"（示例）读取器不认识这一行的类型。","at":null,"type":"custom_event"}

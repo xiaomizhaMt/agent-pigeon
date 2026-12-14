@@ -1,5 +1,7 @@
 # 安装、服务与停用
 
+Antigravity 由客户端分别加载 MCP 和 Sidecar。配置与停用见 [Antigravity 接入](antigravity.md)。
+
 这些命令属于产品，不依赖实验目录或维护者的测试对话。目标为 Windows 的本地 Codex/Claude 桌面对话。先按 [环境说明](environment.md) 选择兼容的 Python 环境；命令不会安装或升级依赖。
 
 ## 预览与分端安装

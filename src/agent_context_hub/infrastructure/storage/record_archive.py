@@ -258,6 +258,7 @@ class RecordArchiveFormat:
         )
         rows: list[bytes] = []
         infos: list[RecordInfo] = []
+        empty_positions: set[int] = set()
         total_parts = 0
         for rec in records:
             raw = bytes(data[rec.position.start : rec.position.end])
@@ -266,6 +267,8 @@ class RecordArchiveFormat:
             total_parts += len(line.parts)
             bound(total_parts <= MAX_TOTAL_PARTS)
             _matches(line, rec, evidence)
+            if not any(part.text for part in line.parts):
+                empty_positions.add(len(infos))
             infos.append(_record_info(line, rec))
             rows.append(raw)
         branch = BranchView("archive_order", tuple(range(1, len(infos) + 1)), "archive_order")
@@ -278,7 +281,7 @@ class RecordArchiveFormat:
             parser_version=manifest.source.reader_version,
             format_version=3,
         )
-        return RecordView(projection, tuple(rows))
+        return RecordView(projection, tuple(rows), frozenset(empty_positions))
 
 
 async def _verified(store: ArchivePort, ref: ObjectRef, maximum: int) -> bytes:

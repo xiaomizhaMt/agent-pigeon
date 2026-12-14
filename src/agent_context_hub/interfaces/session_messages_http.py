@@ -11,7 +11,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from agent_context_hub.adapters.route_envelope import canonical, digest
+from agent_context_hub.application.archives import ArchiveService
 from agent_context_hub.application.session_messaging import SessionMessaging
+from agent_context_hub.domain.endpoints import EndpointCapability as Cap
 from agent_context_hub.domain.errors import HubError
 from agent_context_hub.domain.message_routes import (
     RECEIVER_CLAIM_SECONDS,
@@ -23,8 +25,10 @@ from agent_context_hub.domain.message_routes import (
     RouteTask,
 )
 from agent_context_hub.domain.messaging import native_uuid
+from agent_context_hub.endpoints.registry import EndpointRegistry, builtins
 from agent_context_hub.infrastructure.runtime.b_state import source_command
 from agent_context_hub.infrastructure.runtime.compatibility import installation_view
+from agent_context_hub.infrastructure.runtime.context_directory import record_source_rows
 from agent_context_hub.infrastructure.runtime.message_contexts import (
     MessageContexts,
     cursor_decode,
@@ -32,6 +36,10 @@ from agent_context_hub.infrastructure.runtime.message_contexts import (
 )
 from agent_context_hub.infrastructure.runtime.route_caller import RouteCallerVerifier
 from agent_context_hub.infrastructure.runtime.route_profiles import RouteProfiles
+from agent_context_hub.infrastructure.runtime.source_inspection import (
+    inspect_snapshot,
+    inspect_source,
+)
 from agent_context_hub.infrastructure.storage.message_receivers import MessageReceivers
 
 from .message_display import peers_view, reply_view, task_view
@@ -44,6 +52,11 @@ class Input(BaseModel):
 class CallInput(Input):
     caller: dict[str, object]
     arguments: dict[str, object]
+
+
+class Exchange(Input):
+    scope: str = ""
+    report: dict[str, object]
 
 
 class RevisionInput(Input):
@@ -105,7 +118,11 @@ def session_message_routes(
     mcp_authorize: Callable[[Request], None],
     instance_id: str = "",
     store_directory: str | None = None,
+    archives: ArchiveService | None = None,
+    endpoint_registry: EndpointRegistry | None = None,
 ) -> None:
+    registry = endpoint_registry or (contexts.registry if contexts is not None else builtins())
+
     def current_profile(session: RouteSession | None = None) -> RouteProfiles:
         holder = getattr(service.guard, "profile", None) if service else None
         return holder(session) if holder else profiles
@@ -129,7 +146,9 @@ def session_message_routes(
             "receiver_lease_unverified",
         ):
             status = 403
-        elif error.code in ("invalid_input", "invalid_cursor", "reply_cursor_invalid"):
+        elif error.code in (
+            "invalid_input", "invalid_cursor", "reply_cursor_invalid", "page_too_small",
+        ):
             status = 400
         elif error.code == "message_too_large":
             status = 413
@@ -138,29 +157,70 @@ def session_message_routes(
                 "code": error.code,
                 "message": error.code,
                 "candidate_request_ids": list(error.candidates),
-                **(
-                    {"diagnostic": error.inventory_diagnostic} if error.inventory_diagnostic else {}
-                ),
+                **error.public_details(),
             },
             status_code=status,
         )
 
     async def sessions_page(arguments: dict[str, object]) -> dict[str, object]:
-        engine = available()
-        values = []
-        tasks = await engine.ledger.tasks()
+        engine = service
+        purpose = arguments.get("purpose", "send")
+        endpoint = arguments.get("endpoint")
+        query = arguments.get("query")
+        if (
+            purpose not in ("send", "read")
+            or (endpoint is not None
+                and (not isinstance(endpoint, str) or registry.find(endpoint) is None))
+            or query is not None and not isinstance(query, str)
+        ):
+            raise RouteError("invalid_input")
+        reading = purpose == "read"
+        if engine is None and not reading:
+            raise RouteError("service_unavailable")
+        values: list[dict[str, object]] = []
         sessions_by_id: dict[str, RouteSession] = {}
-        directory_route = getattr(engine.guard, "directory_capability", None)
-        if directory_route is not None and engine.guard is not None:
-            await engine.guard.check()  # One global snapshot per directory request.
-        known = getattr(engine.transport, "known_status", None)
-        for session in await engine.directory.sessions():
-            if arguments.get("endpoint") not in (None, session.endpoint):
+        session_endpoints = [
+            entry.description.name for entry in registry.entries
+            if endpoint in (None, entry.description.name)
+            and (entry.description.supports(Cap.ACCEPT_TASKS)
+                 or (reading and entry.file_format is not None))
+        ]
+        unavailable: list[dict[str, str]] = []
+        directory_route = getattr(engine.guard, "directory_capability", None) if engine else None
+        if (
+            session_endpoints
+            and directory_route is not None
+            and engine
+            and engine.guard is not None
+        ):
+            await engine.guard.check()
+        known = getattr(engine.transport, "known_status", None) if engine else None
+        native_sessions: tuple[RouteSession, ...] = ()
+        if session_endpoints:
+            try:
+                if engine is None:
+                    raise RouteError("session_inventory_unavailable")
+                native_sessions = await engine.directory.sessions()
+            except RouteError as error:
+                if not reading or error.code != "session_inventory_unavailable":
+                    raise
+                unavailable.extend(
+                    # Record-backed providers have an independent read path below.
+                    {"endpoint": entry.description.name, "code": error.code}
+                    for entry in registry.entries
+                    if entry.description.name in session_endpoints and entry.file_format is not None
+                )
+        for session in native_sessions:
+            entry = registry.find(session.endpoint)
+            if entry is None or not entry.description.supports(
+                Cap.CONTEXT_READ if reading else Cap.ACCEPT_TASKS
+            ):
+                continue
+            if endpoint not in (None, session.endpoint):
                 continue
             if arguments.get("project_key") not in (None, session.project_key):
                 continue
-            query = arguments.get("query")
-            if query and str(query).casefold() not in (session.title or "").casefold():
+            if query and query.casefold() not in (session.title or "").casefold():
                 continue
             status = await known(session) if known is not None else session.runtime_status
             if arguments.get("runtime_status") not in (None, status):
@@ -168,11 +228,21 @@ def session_message_routes(
             sessions_by_id[session.session_id] = session
             view = session.public()
             view["runtime_status"] = status
+            if reading:
+                view.update(kind="message_session", readable=True,
+                            sendable=entry.description.supports(Cap.ACCEPT_TASKS))
             values.append(view)
+        if (reading and arguments.get("project_key") is None
+                and arguments.get("runtime_status") is None):
+            sources, failed = await record_source_rows(registry, endpoint, query)
+            values.extend(s for s in sources if s["session_id"] not in sessions_by_id)
+            unavailable.extend(failed)
         values.sort(
             key=lambda s: (
+                s.get("kind") == "read_only_source",
                 not str(s["runtime_status"]).startswith("running"),
-                -cast(float, s["last_activity"]),
+                (-cast(float, s["last_activity"])
+                 if s["last_activity"] is not None else float("inf")),
                 str(s["session_id"]),
             )
         )
@@ -185,32 +255,50 @@ def session_message_routes(
         page, next_cursor = page_values(
             values,
             [
-                {k: v for k, v in arguments.items() if k != "cursor"},
+                {k: v for k, v in arguments.items()
+                 if k != "cursor" and (reading or k != "purpose")},
                 [s["session_id"] for s in values],
             ],
             cursor,
             limit,
         )
+        tasks = (
+            await engine.ledger.tasks()
+            if engine and any(str(row["session_id"]) in sessions_by_id for row in page) else ()
+        )
         reported = (
             {
                 str(row["session_id"]): directory_route(sessions_by_id[str(row["session_id"])])
-                for row in page
+                for row in page if str(row["session_id"]) in sessions_by_id
             }
-            if directory_route and getattr(engine.guard, "enabled", False)
+            if engine and directory_route and getattr(engine.guard, "enabled", False)
             else {}
         )
         for row in page:
-            session = sessions_by_id[str(row["session_id"])]
+            row_id = str(row["session_id"])
+            if engine is None or row_id not in sessions_by_id:
+                continue
+            session = sessions_by_id[row_id]
             capability = reported.get(session.session_id) or await engine.transport.capability(
                 session
             )
             row["native_route"] = capability.public()
-            row["wake"] = {
-                **await engine.ledger.wake_view(session),
-                "capability": capability.qualification,
-                "may_switch_window": True,
-                "method": "deep_link",
-            }
+            registered = registry.find(session.endpoint)
+            if registered and registered.description.supports(Cap.WAKE):
+                row["wake"] = {
+                    **await engine.ledger.wake_view(session),
+                    "capability": capability.qualification,
+                    "may_switch_window": True,
+                    "method": "deep_link",
+                }
+            else:
+                # An online receiver can process an idle chat without launching the app.
+                row["wake"] = {
+                    "state": "unavailable",
+                    "capability": "unavailable",
+                    "may_switch_window": False,
+                    "method": None,
+                }
             row["delivery_modes"] = {"queue": capability.queue, "insert": capability.insert}
             own = [t for t in tasks if t.receiver.session_id == session.session_id]
             row["queue_summary"] = {
@@ -230,13 +318,28 @@ def session_message_routes(
                     row["permission_observation"] = current.public()["permission_observation"]
             except RouteError:
                 row["runtime_status"] = "unknown"
-        return {"sessions": page, "next_cursor": next_cursor}
+        return {"sessions": page, "next_cursor": next_cursor,
+                **({"unavailable_endpoints": unavailable} if reading else {})}
+
+    @app.post("/v2/messaging/sidecar/exchange")
+    async def sidecar(data: Exchange, request: Request) -> dict[str, object]:
+        mcp_authorize(request)
+        engine = available()
+        extension = getattr(engine.transport, "extension", None)
+        if extension is None or request.client is None or engine.guard is None:
+            raise RouteError("receiver_identity_unverified")
+        authorized = getattr(engine.guard, "enabled", False) and await engine.guard.check()
+        response: dict[str, object] = await extension.exchange(
+            request.client.port, data.report, authorized, data.scope
+        )
+        return response
 
     @app.get("/v2/messaging/status")
     async def status(request: Request) -> dict[str, object]:
         authorize(request)
         engine = available()
         return {
+            "endpoints": registry.catalog(),
             "installed_projects": list(engine.directory.installed_projects()),
             "consent": "local_installation",
             "routing_scope": "all_local",
@@ -246,6 +349,7 @@ def session_message_routes(
                 "codex": current_profile().codex_qualified
                 or getattr(engine.transport, "relay", None) is not None,
                 "claude": current_profile().claude_qualified,
+                "antigravity": getattr(engine.transport, "extension", None) is not None,
             },
             "pending_notifications": sum(
                 n.state in ("pending", "blocked") for n in await engine.ledger.notices()
@@ -288,6 +392,7 @@ def session_message_routes(
     async def sessions(
         request: Request,
         endpoint: str | None = None,
+        purpose: Literal["send", "read"] = "send",
         project_key: str | None = None,
         runtime_status: str | None = None,
         query: str | None = None,
@@ -298,12 +403,31 @@ def session_message_routes(
         return await sessions_page(
             {
                 "endpoint": endpoint,
+                "purpose": purpose,
                 "project_key": project_key,
                 "runtime_status": runtime_status,
                 "query": query,
                 "cursor": cursor,
                 "limit": limit,
             }
+        )
+
+    @app.get("/v2/messaging/source-inspection")
+    async def source_inspection(
+        request: Request, endpoint: str | None = None, source_id: str | None = None,
+        snapshot_id: str | None = None,
+    ) -> dict[str, object]:
+        authorize(request)
+        archive = archives or (contexts.archives if contexts is not None else None)
+        if archive is None:
+            raise RouteError("service_unavailable")
+        if snapshot_id is not None and endpoint is None and source_id is None:
+            return await inspect_snapshot(archive, snapshot_id)
+        if endpoint is None or not source_id or snapshot_id is not None:
+            raise RouteError("invalid_input")
+        return await inspect_source(
+            archive, service.directory if service is not None else None,
+            registry, endpoint, source_id,
         )
 
     @app.get("/v2/messaging/tasks")
@@ -425,6 +549,12 @@ def session_message_routes(
             seconds = args.get("wait_seconds", 0)
             if type(seconds) is not int or not 0 <= seconds <= 40:
                 raise RouteError("invalid_input")
+            target_id = args.get("target_session_id")
+            if isinstance(target_id, str):
+                target, separator, _ = target_id.partition(":")
+                entry = registry.find(target) if separator else None
+                if entry is not None and not entry.description.supports(Cap.ACCEPT_TASKS):
+                    raise RouteError("endpoint_capability_missing")
             fields = {k: v for k, v in args.items() if k != "wait_seconds"}
             try:
                 value = TypeAdapter(RouteInput).validate_json(
@@ -458,22 +588,25 @@ def session_message_routes(
             raise RouteError("service_unavailable")
         cursor = args.get("cursor")
         size = args.get("max_bytes", 16384)
-        last = args.get("last_turns", 10)
+        last = args.get("last_turns")
         limit = args.get("limit", 20)
         if (
             cursor is not None
             and not isinstance(cursor, str)
             or type(size) is not int
-            or type(last) is not int
+            or last is not None and type(last) is not int
             or type(limit) is not int
         ):
             raise RouteError("invalid_input")
         query = args.get("query") if tool == "search_context" else None
-        if query is not None and not isinstance(query, str):
+        session_id = args.get("session_id")
+        if (not isinstance(session_id, str)
+            or query is not None and not isinstance(query, str)
+            or tool == "search_context" and not query):
             raise RouteError("invalid_input")
         return await contexts.read(
             caller,
-            str(args.get("session_id", "")),
+            session_id,
             cursor=cursor,
             max_bytes=size,
             last_turns=last,
