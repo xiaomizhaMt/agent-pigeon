@@ -21,21 +21,25 @@ Splitting work across Codex, Claude Code, and Antigravity leaves decisions burie
 
 ## How it works
 
-Agent Pigeon runs a local Model Context Protocol (MCP) service on Windows and prefers each client's native messaging route when available. Each app handles its own model requests directly, so you do not need to switch clients or set up a model proxy.
+Agent Pigeon runs a local **Model Context Protocol (MCP)** service on Windows. It uses each client's native messaging features where available. Each app handles its own model requests, so you can keep using your existing clients without setting up a model proxy.
 
-- **Across projects.** Route a task by session ID, even when the chats belong to different projects or have no project.
-- **Separate permissions.** Each chat keeps its workspace and approval rules. An agent message cannot approve an action on your behalf.
-- **History on demand.** Search earlier discussions and read a fixed snapshot. You can follow the result back to its source and check which parts are available.
+- **The Hub** tracks requests, issues at most one delivery permit per task, and saves replies and on-demand snapshots. It runs independently of the chat windows.
+- **Each client's MCP process** exposes the tools to its agent. The Hub checks the calling process and the client's session metadata to identify the sender.
+- **The receiving client** handles the task in the original conversation, with its own workspace and approval rules. Another agent's message cannot approve an action on your behalf.
 
-| Client | Receiving a task | Conversation history |
+Chats can belong to different projects or have no project at all. The Hub routes tasks by stable session ID. Project names and chat titles help you find a conversation.
+
+| Client | Receiving a task | Getting a reply back |
 | --- | --- | --- |
-| [Codex](integrations/codex-relay/README.md) | The optional desktop relay uses native delegation. Keep Codex open. The message identifies the original sender. | Local conversation records, including available tool calls and results. |
-| [Claude Code](docs/messaging-setup.md) | The desktop session receives tasks. An optional Stop hook can wake an idle session to read a reply. | Local conversation records and supported branches. |
-| [Antigravity](docs/antigravity.md) · Experimental | Register the chat and connect MCP and Sidecar to the same store. Idle chats can start work automatically. Busy chats wait. Expand **Message from System** to read the task. | Indexed text blocks can lag, combine turns, or omit tool activity. |
+| [Codex](integrations/codex-relay/README.md) | The optional desktop relay delivers a native delegation bubble. Keep Codex open. The first line identifies the original sender. | With the relay enabled, the sending chat reads the reply by request ID. |
+| [Claude Code](docs/messaging-setup.md) | A receiver in the local Claude desktop session accepts tasks. | Claude can receive a reply-ready notice. An optional Stop hook can wake an idle session to read it. |
+| [Antigravity](docs/antigravity.md) · Experimental | Register the chat and run its Sidecar. An idle chat can start automatically. Busy chats wait. Expand **Message from System** to see the task. | The sending chat reads the reply by request ID. Conversation history is limited to indexed text. |
+
+[Read conversation history](#read-conversation-history) · [Troubleshooting](#troubleshooting) · [Add an integration](#add-an-integration)
 
 ## Quick start
 
-From the repository root, use PowerShell with Conda enabled on **64-bit Windows**. The [explicit lock file](locks/conda-win-64.lock) pins Python 3.14.7 and the project dependencies. Choose an unused environment name, or skip creation if you already have the project environment.
+Use PowerShell with Conda enabled on **64-bit Windows**. Run the commands from the repository root. The [lock file](locks/conda-win-64.lock) pins Python 3.14.7 and the project dependencies. Use an unused environment name. If you already have the project environment, activate it and skip the first two commands.
 
 ```powershell
 conda create --name agent-pigeon --file .\locks\conda-win-64.lock
@@ -45,60 +49,153 @@ $ProjectPython = Join-Path $env:CONDA_PREFIX 'python.exe'
 & $ProjectPython -B -X utf8 scripts/run_hub.py endpoint list --json
 ```
 
-`endpoint list` shows which clients this build registers and what each one supports. You can run it before starting the service or connecting a client. Check live availability after setup.
+`endpoint list` shows the clients and capabilities registered in this build. You can run it before starting the Hub. To check whether a client is connected, use [the readiness checks](#check-readiness) after setup.
 
 ## Connect your clients
 
-Run the following commands from the repository root. Keep a local coding chat open in both Codex and Claude so the installer can identify the running clients. The commands use the source launcher. Installing the Python package also provides the `agent-pigeon` CLI.
+The standard installer manages three components. Keep a local coding chat open in both Codex and Claude during setup so the installer can identify their running processes. The commands below run the service from the checkout, so keep it in a stable location. Installing the Python package also provides the `agent-pigeon` CLI.
 
-1. **Preview the service installation.** Review the paths, configuration changes, and Windows scheduled task in the plan.
+| Component | What it installs |
+| --- | --- |
+| `service` | A Windows scheduled task that starts the Hub when you sign in. |
+| `codex` | An `agent_pigeon` MCP entry in the user's Codex configuration. |
+| `claude` | An MCP entry in the user's Claude configuration by default. Use `--claude-scope local` to load the tools only in the selected project. |
 
-   ```powershell
-   $plan = & $ProjectPython -B -X utf8 scripts/run_hub.py plan --project . --part service --json | ConvertFrom-Json
-   $plan | ConvertTo-Json -Depth 32
-   ```
+### Preview and install each component
 
-2. **Apply only the plan you reviewed.** This command installs the service component.
+Start with `service`. Review the paths, settings, and scheduled task in the preview. Installation plans contain local details and should stay out of Git.
 
-   ```powershell
-   & $ProjectPython -B -X utf8 scripts/run_hub.py enable --project . --part service --expect-plan $plan.plan_sha256 --apply
-   ```
+```powershell
+$part = 'service'
+$plan = & $ProjectPython -B -X utf8 scripts/run_hub.py plan --project . --part $part --json | ConvertFrom-Json
+$plan | ConvertTo-Json -Depth 32
+```
 
-3. **Connect the clients.** Repeat the preview and apply steps for `--part codex` and `--part claude`, using each component's own plan hash. Follow the [installation guide](docs/messaging-setup.md) and [compatibility checks](docs/messaging-upgrades.md) before enabling delivery. Restart the clients once to load the `agent_pigeon` MCP server. The [Codex desktop relay](integrations/codex-relay/README.md) and [Antigravity Sidecar](docs/antigravity.md) have separate setup instructions.
+Apply the plan only after checking it. Use the same project, component, and options for both commands.
 
-4. **Check readiness.** Check the intended endpoint as well as the service. A running service can still be waiting for a client to connect.
+```powershell
+& $ProjectPython -B -X utf8 scripts/run_hub.py enable --project . --part $part --expect-plan $plan.plan_sha256 --apply
+```
 
-   ```powershell
-   & $ProjectPython -B -X utf8 scripts/run_hub.py status --json
-   & $ProjectPython -B -X utf8 scripts/run_hub.py check --project . --json
-   & $ProjectPython -B -X utf8 scripts/run_hub.py endpoint check codex --json
-   & $ProjectPython -B -X utf8 scripts/run_hub.py doctor
-   ```
+Repeat the preview and install steps for each client. Replace the first line with `$part = 'codex'` and then `$part = 'claude'`. Each component needs its own preview and hash. If the configuration changes between preview and installation, generate a fresh plan for that component. The [installation guide](docs/messaging-setup.md) covers configuration ownership and removal.
 
-Run `& $ProjectPython -B -X utf8 scripts/run_hub.py open` to inspect tasks, replies, sources, and service status in the local dashboard.
+### Enable delivery
+
+A fresh Hub installation starts with native delivery disabled. The MCP tools can be present while delivery is still unavailable. Review the installed clients and enable the verified configuration before sending tasks.
+
+<details>
+<summary><strong>Review and apply the local configuration</strong></summary>
+
+After installing all three components, save an inspection report outside the repository. Run both steps in the same PowerShell session.
+
+```powershell
+$ReviewFile = Join-Path $env:TEMP ("agent-pigeon-" + [guid]::NewGuid().ToString() + ".json")
+& $ProjectPython -B -X utf8 scripts/run_hub.py upgrade inspect --json --out $ReviewFile
+```
+
+Follow the [compatibility review procedure](docs/messaging-upgrades.md#代码适配与手动恢复). Check the paths, versions, and reported changes. The standard command checks the report's `codex_checked`, `claude_checked`, and `cross_checked` fields. Record only reviews that actually took place. Product code changes also require `user_confirmed_nonversion_change`.
+
+Once the review is complete, hash the reviewed file and apply it. This restarts the Hub. If the installed files or configuration have changed, repeat the inspection before applying.
+
+```powershell
+$ReviewFileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ReviewFile).Hash.ToLowerInvariant()
+& $ProjectPython -B -X utf8 scripts/run_hub.py upgrade apply --review $ReviewFile --expect-review $ReviewFileHash --apply
+```
+
+</details>
+
+**Codex desktop relay.** The optional [relay](integrations/codex-relay/README.md) requires a verified desktop account, matching Node.js and bridge components, and a dedicated Codex chat to forward tasks. This chat can be archived. Keep it separate from the target chat. The bubble's link points to the relay, so use the original receipt to identify the sender.
+
+**Antigravity.** Add the allowed lowercase conversation UUIDs to `antigravity_sessions` in the Hub configuration. Register the [MCP server and Sidecar](docs/antigravity.md) in Antigravity. Both must point to the same Hub. When using custom locations, pass matching absolute `--store` and `--config` paths. Unregistered chats remain unavailable.
+
+### Check readiness
+
+Restart the clients once to load their MCP entries. Check the installation and the running Hub, then check the client you intend to use.
+
+```powershell
+& $ProjectPython -B -X utf8 scripts/run_hub.py status --json
+& $ProjectPython -B -X utf8 scripts/run_hub.py check --project . --json
+& $ProjectPython -B -X utf8 scripts/run_hub.py endpoint check codex --json
+& $ProjectPython -B -X utf8 scripts/run_hub.py endpoint check claude --json
+& $ProjectPython -B -X utf8 scripts/run_hub.py doctor
+```
+
+For Antigravity, run `endpoint check antigravity --json` through the same launcher. Look for `passed` for `originate_tasks` on the sending client and `accept_tasks` on the receiving client. An `unverified` result means the Hub still lacks evidence for that capability. Check the accompanying reason.
+
+Open the local dashboard to inspect tasks, replies, saved sources, and service status.
+
+```powershell
+& $ProjectPython -B -X utf8 scripts/run_hub.py open
+```
 
 ## Send a task
 
-Call `list_message_peers` to confirm the target session and its stable ID, then send the request once with `dispatch_task` using a unique `request_key`.
+1. Find the target with `list_message_peers`. Check the client and stable `session_id`, especially if several chats share a title.
+2. Pass that ID as `target_session_id` to `dispatch_task`. Give each distinct task one `request_key` for deduplication. Put only the task itself in `task_body`. The Hub adds the verified sender label.
+3. Keep the returned `request_id`. Use it with `await_reply` to wait up to 40 seconds per call, then use `read_reply` for any remaining pages. A timeout leaves the original request in place.
 
-A `queued` receipt only confirms acceptance. Follow the original `request_id` with `await_reply` and fetch any remaining pages through `read_reply`. If the reply is still pending or the outcome is unclear, stay on that same request and do not send a duplicate task.
+### Delivery modes
+
+The default request is `insert`. The receipt's `effective_mode` is filled in once the Hub verifies what happened in the receiving chat.
+
+| Receiver | What happens |
+| --- | --- |
+| Idle | The task starts a new turn in the same chat. The receipt can show `queue` even when delivery was immediate. |
+| Busy and supports insertion | The task can join the current turn. Several tasks may share the same final reply. |
+| Busy without insertion support | The task waits until the chat is idle. |
+| Explicit `queue` | The Hub waits until the receiver is idle. |
+
+The complete outgoing message, including sender information and protocol overhead, is limited to **16 KiB**. For longer material, share a file path the recipient can access and a hash for verification.
+
+### Understand a receipt
+
+| What you see | What the Hub has verified |
+| --- | --- |
+| `state=queued` | The Hub accepted the request. Delivery is still pending. |
+| `delivery_status=confirmed` | The Hub found matching evidence in the receiving chat. |
+| `execution_status=observed` | The receiver showed activity associated with the task. |
+| `state=reply_received` | The Hub saved the final reply for that turn. A shared reply may leave individual questions unanswered. |
+| `reply_read_state=complete` | The Hub served the last page of a reply view to the sending session. This records tool access. It cannot confirm that a person read the reply. |
+
+**Getting the full reply.** Follow `next_cursor` until there are no more pages. Each page holds at most 16 KiB. The Hub returns the reply text without generating a summary. Use `detail=true` for the original text and diagnostic evidence. When changing views, start again at the first page of the same request.
+
+**Notifications.** A notice tells the sender that a reply is ready. When `reply_notice_mode=read_only`, the sender retrieves it by request ID. Reading a reply creates no new task bubble and suppresses any outstanding notice that has yet to be issued. Check `ready_replies` for up to 10 other unread reply groups for this sender, oldest first.
 
 <details>
-<summary><strong>All 7 MCP tools and delivery rules</strong></summary>
+<summary><strong>All 7 MCP tools</strong></summary>
 
-| MCP tool | When to use it |
+| Tool | Purpose |
 | --- | --- |
-| `list_message_peers` | Find a target and its stable ID. Use `purpose="read"` to find readable sources. |
-| `dispatch_task` | Send one task with a unique `request_key`. The service adds the sender label. |
-| `await_reply` / `read_reply` | Wait for the original request or read the next page of its reply. |
-| `search_context` / `read_context` | Find a phrase and read the surrounding discussion from a fixed snapshot. |
-| `abandon_task` | Stop tracking your own request with an unknown outcome. This cannot recall a delivered message. |
-
-Delivery defaults to `insert`. A client that supports insertion can include the task in its current turn. Several tasks may then share one reply. Choose `queue` to wait for an idle turn. If the outcome is unknown, keep the original receipt and avoid resending.
-
-The complete outgoing message, including its envelope, is limited to **16 KiB**. Follow `next_cursor` for more pages. For older context, check `older_cursor`, `coverage`, and `limits`. Reading a reply does not create another task bubble.
+| `list_message_peers` | Find send targets or readable sources by client, title, and status. |
+| `dispatch_task` | Submit one task to a specific conversation. |
+| `await_reply` | Wait on an existing receipt and return the reply when available. |
+| `read_reply` | Retrieve the saved reply and continue through its pages. |
+| `search_context` | Find literal text in a conversation snapshot. |
+| `read_context` | Read the discussion in order, including earlier history. |
+| `abandon_task` | Stop tracking an unknown outcome for a task you sent. A delivered message cannot be recalled. |
 
 </details>
+
+## Read conversation history
+
+When a reply leaves out constraints or the reasons behind a decision, look up the earlier discussion. Use `list_message_peers` with `purpose="read"` to find readable sources. A source can support history access without accepting tasks.
+
+- **Find a phrase** with `search_context`. Provide the source's `session_id` and the literal `query`. Search covers the available text in the snapshot.
+- **Read a discussion** with `read_context`. For Codex and Claude, the default selection is the last 10 turns where boundaries are available. Use `last_turns` to request 1–100 turns. Local records can include visible messages, tool calls, and results.
+- **Check the scope.** Each new read or search captures a snapshot on demand. Its pages stay fixed while the conversation grows. Follow `next_cursor` within the current selection and keep `older_cursor` from the first page to reach earlier material. Start a fresh read for newer messages.
+
+Check `representation`, `coverage`, `limits`, and `gaps` before assuming you have the whole discussion. Antigravity provides a derived text index (`derived_text_index`). Omit `last_turns` for this source. A block can combine several turns, lag behind the chat, or omit tool activity.
+
+## Troubleshooting
+
+| Symptom | What to do |
+| --- | --- |
+| A client is missing or stays offline | Check its MCP entry and the result of `endpoint check`. Keep Codex open for the relay. For `antigravity_sidecar_offline`, check that both Antigravity components use the same store as the running Hub. |
+| An older chat still shows the old tool defaults | Restart the client once to reload MCP. If the chat still uses a cached tool definition, set `delivery_mode` explicitly. |
+| `await_reply` returns `inbound_waiting` | A task is waiting for your chat to become idle. Finish the current turn so it can arrive, then continue with the original request ID. |
+| A reply seems incomplete | Check `next_cursor` and keep the same view while paging. If the reply is shared, check which questions the receiver answered. |
+| `unknown` blocks later tasks | Inspect the receiving chat first. Keep the original receipt. Only use `abandon_task` if you intend to stop tracking it and release later work. Never resend automatically. |
+| Sending pauses after an update | Run `upgrade report` to see what changed. Compatible client updates can recover automatically. Changes to product files or configuration require a fresh review. |
 
 ## Data and compatibility
 
@@ -124,7 +221,9 @@ Use an existing `ach://` record pointer for `$RecordPointer` and its snapshot ID
 
 ## Add an integration
 
-Register your client in the [endpoint registry](src/agent_context_hub/endpoints/registry.py) and declare only the capabilities it implements. A client can expose read-only history independently of task delivery.
+Register your client in the [endpoint registry](src/agent_context_hub/endpoints/registry.py). History access, messaging, and wake support are independent capabilities. You can start with a read-only source and add delivery later. Declare only the capabilities you have implemented and verified.
+
+Keep client-specific record parsing and transport logic in adapters and the core routing rules in pure Python. Validate format versions and byte limits, and report gaps in coverage. Before enabling delivery, verify the caller, the target conversation, and the evidence that a task reached the client. See the [interface guide](docs/integration.md) and [development guide](docs/development.md).
 
 ## Roadmap
 
