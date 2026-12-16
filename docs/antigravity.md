@@ -18,7 +18,7 @@ Antigravity 是可选的 Windows 桌面接入。MCP 和 Sidecar 各配置一次�
 
 ## 三个组件
 
-1. 保留 Hub 配置中现有的其他字段，按[升级说明](messaging-upgrades.md)核对并应用范围变更。示例字段为 `"antigravity_sessions": "all_local"`。只需要在启用或调整访问范围时改配置。
+1. 在 Hub 的 `config.json` 里按[会话范围](#选择会话范围)设置 `antigravity_sessions`，保留其他字段。按[升级说明](messaging-upgrades.md#代码适配与手动恢复)核对并应用变更。只有启用接入或调整范围时才需要修改这项配置。
 2. 在 Antigravity 的 MCP 配置中登记 `agent_pigeon`。用真实项目环境的 Python 解释器作为 `command`。从源码运行时，参数依次为 `-B`、`-X`、`utf8`、仓库内 `scripts/run_hub.py` 的绝对路径、`mcp`、`--messaging-endpoint`、`antigravity`。客户端必须提供会话调用元数据。工具参数里不能指定自己是谁。
 3. 在同一用户的 [Antigravity Sidecar](https://antigravity.google/docs/sidecars) 中登记同一个解释器和启动脚本。把第 2 步脚本后的参数换为 `antigravity-sidecar`。由 Antigravity 启用并管理它。不要手工复制客户端令牌、添加额外权限或把它作为独立登录任务运行。
 
@@ -26,7 +26,7 @@ Antigravity 是可选的 Windows 桌面接入。MCP 和 Sidecar 各配置一次�
 
 ## 无消息检查
 
-- 运行 `endpoint check antigravity --json` 核对当前服务。返回的 `session_scope.mode` 为 `local_discovery` 表示自动发现，`registered_ids` 表示使用名单，`disabled` 表示此 Hub 没有启用该端。面板的“服务”页也会显示范围。
+- 查看 `status --json` 的 `session_scope.antigravity.mode`，或查看 `endpoint check antigravity --json` 的 `session_scope.mode`。`local_discovery` 表示自动发现，`registered_ids` 表示只开放名单内的对话，`disabled` 表示关闭接入。面板的“服务”页也会显示当前范围。
 - 用 `list_message_peers` 查询已有聊天，按稳定 ID 区分同名对话。首次真实 MCP 调用之前身份可能显示等待，接收端就绪只说明 Sidecar 已连接。无需发送测试任务。
 - `caller_identity_unverified` 时先核对运行中的 MCP 的调用来源、会话范围和数据目录。`antigravity_sidecar_scope_mismatch` 表示两端加载的范围不同。`antigravity_sidecar_offline` 时核对 Sidecar 是否已启动，并确认其启动器、账本和配置与 MCP 一致。
 - 应用关闭时不会尝试启动替代客户端。要停用时，先移除或禁用自有 MCP 和 Sidecar 条目，再把此 Hub 范围改成空数组并核对资格。不删除聊天或已有回执。

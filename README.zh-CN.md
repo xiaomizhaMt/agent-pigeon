@@ -17,7 +17,7 @@
   <a href="#发送任务">发送任务</a>
 </p>
 
-同时用 Codex、Claude Code 和 Antigravity 写代码时，当初做决定的过程常常散落在不同窗口里。手动转述时，很容易漏掉关键细节。用 **Agent Pigeon**，编程助手可以直接在各自的应用里互发消息、取回回复，需要背景时再回看原来的讨论。
+用 **Agent Pigeon**，编程助手可以直接把任务交给另一个应用里已有的对话，自己取回回复。需要核对当初为什么这样决定时，还能回看之前的讨论。接收方在原对话里继续工作，沿用自己的项目、历史记录和审批设置。
 
 ## 工作方式
 
@@ -25,17 +25,17 @@ Agent Pigeon 在 Windows 本机运行模型上下文协议（MCP）服务，优�
 
 - **后台服务（Hub）** 独立于聊天窗口运行，记录任务和回执，为每条任务签发一次性投递许可，保存回复和按需采集的快照。
 - **各客户端的 MCP 进程** 把工具提供给编程助手。Hub 根据本机进程和客户端提供的会话信息核验发送方身份。
-- **接收端** 在原对话中处理任务，沿用自己的工作区和审批规则。其他智能体发来的消息不代表用户批准。
+- **接收端** 可以唤醒空闲对话，支持插入的客户端还可以在处理过程中接收新任务。其他智能体发来的消息不代表用户批准。
 
-对话可以属于不同项目，也可以没有项目。项目名和对话标题方便查找，实际投递使用稳定的会话 ID。
+**对话可以跨项目传话，也可以不属于任何项目。** 用项目名或标题查找对话，投递时使用稳定的会话 ID，改名不会改变 ID。查找 Codex 对话时，“无项目”和“项目未知”会分开显示。
 
 | 客户端 | 接收任务 | 作为发送方取回回复 |
 | --- | --- | --- |
 | [Codex](integrations/codex-relay/README.md) | 可选桌面中继通过原生委派气泡投递，正文首行标明真实来源。请保持 Codex 运行。 | 启用桌面中继时，按原请求号读取回复。 |
 | [Claude Code](docs/messaging-setup.md) | 由本机 Claude 桌面会话中的接收组件收件。 | 支持回复就绪通知。选装 Stop 钩子后，可唤醒空闲会话读取回复。 |
-| [Antigravity](docs/antigravity.md) | 选择接入范围并启动 Sidecar 后，空闲对话可以自动开始处理，忙时等待。展开 **Message from System** 查看来信。 | 按原请求号读取回复。回看历史时只能读取已索引的文字。 |
+| [Antigravity](docs/antigravity.md) | 保持应用运行。Sidecar 可以唤醒空闲对话，忙时等待。展开 **Message from System** 查看来信。 | 按原请求号读取回复。回看历史时只能读取已索引的文字。 |
 
-[回看原始讨论](#回看原始讨论) · [常见问题](#常见问题) · [接入更多客户端](#接入更多客户端)
+[Antigravity 接入范围](#antigravity-接入范围) · [回看原始讨论](#回看原始讨论) · [常见问题](#常见问题) · [接入更多客户端](#接入更多客户端)
 
 ## 快速开始
 
@@ -53,7 +53,9 @@ $ProjectPython = Join-Path $env:CONDA_PREFIX 'python.exe'
 
 ## 开始使用
 
-标准安装流程管理三个组件。安装期间，请在 Codex 和 Claude 桌面端各保留一个正在运行的本地代码对话，便于识别实际使用的客户端。从源码运行时，服务会直接使用当前目录里的文件，请先确定仓库的长期存放位置。下文直接使用源码启动脚本。安装 Python 包后也可使用 `agent-pigeon` 命令。
+标准安装流程管理下表中的三个组件。安装期间，请在 Codex 和 Claude 桌面端各保留一个正在运行的本地代码对话，方便安装器识别进程。从源码运行时，服务直接使用当前目录里的文件，请先确定仓库的长期存放位置。安装 Python 包后也可使用 `agent-pigeon` 命令。
+
+Antigravity 单独加载 MCP 和 Sidecar。启用消息投递前，请先选择[哪些 Antigravity 对话可以共享](#antigravity-接入范围)。
 
 | 组件 | 安装内容 |
 | --- | --- |
@@ -63,21 +65,40 @@ $ProjectPython = Join-Path $env:CONDA_PREFIX 'python.exe'
 
 ### 逐项预览和安装
 
-先预览 `service`，核对路径、配置变化和 Windows 计划任务。安装计划含有本机信息，请勿提交到 Git。
+先预览 `service`，把计划保存在仓库外，核对路径、配置变化和 Windows 计划任务。计划包含本机配置信息，请妥善保管。
 
 ```powershell
 $part = 'service'
-$plan = & $ProjectPython -B -X utf8 scripts/run_hub.py plan --project . --part $part --json | ConvertFrom-Json
+$PlanFile = Join-Path $env:TEMP ("agent-pigeon-plan-" + [guid]::NewGuid().ToString() + ".json")
+$plan = & $ProjectPython -B -X utf8 scripts/run_hub.py plan --project . --part $part --json --out $PlanFile | ConvertFrom-Json
 $plan | ConvertTo-Json -Depth 32
 ```
 
-确认后再应用计划。两条命令使用的项目、组件和选项要保持一致。
+确认后，在同一个 PowerShell 窗口中使用计划里的 `plan_sha256` 完成安装。使用 `--plan-file` 时，安装器从文件中读取选项，再按当前环境重新生成计划。哈希不一致时会停止安装。
 
 ```powershell
-& $ProjectPython -B -X utf8 scripts/run_hub.py enable --project . --part $part --expect-plan $plan.plan_sha256 --apply
+& $ProjectPython -B -X utf8 scripts/run_hub.py enable --plan-file $PlanFile --expect-plan $plan.plan_sha256 --apply
 ```
 
-将预览命令的第一行依次换成 `$part = 'codex'` 和 `$part = 'claude'`，分别完成预览和安装。每个组件使用自己的计划哈希。若预览后配置发生变化，请重新生成该组件的计划。配置归属和停用步骤见[安装与服务](docs/messaging-setup.md)。
+将第一行依次换成 `$part = 'codex'` 和 `$part = 'claude'`，分别预览和安装。每个组件单独保存一份新计划。使用 `--plan-file` 时，项目、组件和安装选项只传给 `plan`。若使用自定义数据目录，在两个子命令前都加上相同的 `--store` 参数。直接指定安装参数的写法仍可用，详见[安装与服务](docs/messaging-setup.md#从预览文件应用)。
+
+### Codex 桌面中继
+
+启用[桌面中继](integrations/codex-relay/README.md)前，请核验桌面账号、Node.js 和中继组件，并指定一个专门代转任务的 Codex 对话。代转对话可以归档，不能向自身转发任务。委派气泡的链接指向代转对话，正文首行和原回执标明实际发送方。
+
+### Antigravity 接入范围
+
+在 Hub 的 `config.json` 中设置 `antigravity_sessions`。这个选项同时决定哪些对话可以收发任务，以及其他已核验的本机智能体可以回看哪些对话的索引文字。升级会保留原有选择。
+
+| 配置值 | Hub 显示的范围 | 可用对话 |
+| --- | --- | --- |
+| 省略或 `[]` | `disabled` | 默认关闭。 |
+| UUID 数组 | `registered_ids` | 只开放名单中的对话。最多填入 100 个小写 UUID，不能重复或带前缀。 |
+| `"all_local"` | `local_discovery` | 自动发现符合条件的本机主对话，包括无项目对话。新建对话进入本机索引后即可找到。 |
+
+在 Antigravity 中登记 [MCP 服务和 Sidecar](docs/antigravity.md)，让两者连接同一个 Hub。使用自定义目录时，两者的 `--store` 和 `--config` 要分别指向相同的绝对路径。更改范围或数据目录后，核对变更并重新加载这两个组件。开启自动发现后，日常新建对话无需重载。
+
+远程路径下的对话和子会话不能收发任务。收发时，本机会话的 `.db` 文件必须与索引记录匹配。只剩 `.pb` 文件的旧对话，如果还保留索引文字，仍可[回看讨论](#回看原始讨论)。
 
 ### 启用消息投递
 
@@ -93,9 +114,12 @@ $ReviewFile = Join-Path $env:TEMP ("agent-pigeon-" + [guid]::NewGuid().ToString(
 & $ProjectPython -B -X utf8 scripts/run_hub.py upgrade inspect --json --out $ReviewFile
 ```
 
-按[兼容性复查流程](docs/messaging-upgrades.md#代码适配与手动恢复)核对路径、版本和变更内容。新版报告写明实施方与独立复查方，只记录实际完成的检查。涉及产品代码或配置变化时，还需要 `user_confirmed_nonversion_change` 对应的用户确认。
+先看报告里的 `state`，再决定是否需要应用。
 
-复查完成后，对最终报告计算哈希并应用。若报告显示 `no_changes`，可跳过这一步。应用变更时，正在运行的 Hub 会重启一次。若安装文件或配置已变化，请重新检查。
+- **`no_changes`** 表示本次无需执行 `upgrade apply`。客户端仍可能离线，请继续[核对连接状态](#核对连接状态)。
+- **`review_required`** 表示需要核对路径、版本和变更。只编辑报告的 `review` 部分，写明实际实施方 `implementer` 和独立复查方 `reviewer`。每项检查完成后，再将对应字段设为 `true`。若变更包含 `product_code`、`configuration` 或 `qualification`，须在用户确认后才能将 `user_confirmed_nonversion_change` 设为 `true`。
+
+需要复查时，按[兼容性复查流程](docs/messaging-upgrades.md#代码适配与手动恢复)核对后，计算**最终报告文件**的哈希并应用。若复查期间安装环境发生变化，请重新检查。只有正在运行的 Hub 会重启。
 
 ```powershell
 $ReviewFileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ReviewFile).Hash.ToLowerInvariant()
@@ -103,10 +127,6 @@ $ReviewFileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ReviewFile).Hash
 ```
 
 </details>
-
-**Codex 桌面中继。** [可选中继](integrations/codex-relay/README.md)需要核验桌面账号、Node.js 和中继组件，并指定一个专门代转任务的 Codex 对话。代转对话可以归档，不能同时作为投递目标。委派气泡的链接指向代转对话，实际发送方请按原回执核对。
-
-**Antigravity。** 将 Hub 的 `antigravity_sessions` 设为 `"all_local"`，自动接入本机已有和新建的主对话。也可以只列出指定对话的小写 UUID。再到 Antigravity 登记 [MCP 服务和 Sidecar](docs/antigravity.md)，让两者连接同一个 Hub。使用自定义目录时，两者的 `--store` 和 `--config` 要分别指向相同的绝对路径。留空数组或省略该配置项即可关闭接入。
 
 ### 核对连接状态
 
@@ -117,10 +137,13 @@ $ReviewFileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ReviewFile).Hash
 & $ProjectPython -B -X utf8 scripts/run_hub.py check --project . --json
 & $ProjectPython -B -X utf8 scripts/run_hub.py endpoint check codex --json
 & $ProjectPython -B -X utf8 scripts/run_hub.py endpoint check claude --json
+& $ProjectPython -B -X utf8 scripts/run_hub.py endpoint check antigravity --json
 & $ProjectPython -B -X utf8 scripts/run_hub.py doctor
 ```
 
-使用 Antigravity 时，可通过同一启动脚本运行 `endpoint check antigravity --json`。发送方的 `originate_tasks` 和接收方的 `accept_tasks` 应显示 `passed`。如果某项显示 `unverified`，说明当前证据不足，请查看对应的 `reason`。
+发送方的 `originate_tasks` 和接收方的 `accept_tasks` 应显示 `passed`。某项显示 `unverified` 时，请看对应的 `reason`。即使 Sidecar 已连接，Antigravity 在首次调用 MCP 前也可能仍在等待核验发送方身份。
+
+在 `status --json` 的输出里，`endpoint_states` 显示各客户端的实时状态，`session_scope.antigravity.mode` 显示当前生效的范围。单独检查 Antigravity 时，同一信息位于 `session_scope.mode`。面板的“服务”页也会显示范围，省略对话标题和 ID。
 
 在本机面板里可以查看任务、回复、已保存的来源和服务状态。
 
@@ -190,7 +213,9 @@ $ReviewFileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ReviewFile).Hash
 
 | 现象 | 处理方式 |
 | --- | --- |
-| 找不到客户端或一直显示离线 | 查看 MCP 配置和 `endpoint check` 的结果。使用桌面中继时请保持 Codex 运行。遇到 `antigravity_sidecar_offline`，检查 Antigravity 的 MCP 和 Sidecar 是否都指向正在运行的 Hub 所用的数据目录。 |
+| 客户端一直离线 | 查看 MCP 配置和 `endpoint check` 的结果。使用桌面中继时请保持 Codex 运行。遇到 `antigravity_sidecar_offline`，检查 Sidecar 是否已启动、数据目录是否与 Hub 一致。 |
+| 找不到新建的 Antigravity 对话 | 核对[当前接入范围](#antigravity-接入范围)。开启自动发现时，请等待本机索引更新。使用名单时，按需加入新对话的 ID。 |
+| `antigravity_sidecar_scope_mismatch` | Hub 和 Sidecar 加载了不同的范围。核对数据目录和配置路径，再重新加载 Antigravity 的 MCP 和 Sidecar。 |
 | 旧对话里的工具说明或默认值没有更新 | 重启客户端一次以重新加载 MCP。旧对话若仍使用缓存的工具定义，发送时显式填写 `delivery_mode`。 |
 | `await_reply` 提前返回 `inbound_waiting` | 有任务正在等当前对话空闲。先结束本轮处理以便收件，再按原请求号继续跟进。 |
 | 回复看起来只有一部分 | 检查 `next_cursor`，翻页时保持同一视图。共用回复还需核对接收方实际回答了哪些问题。 |

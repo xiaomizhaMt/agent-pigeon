@@ -17,7 +17,7 @@
   <a href="#send-a-task">Send a task</a>
 </p>
 
-Splitting work across Codex, Claude Code, and Antigravity leaves decisions buried in separate windows. With **Agent Pigeon**, each assistant can ask another session for a reply or read the original discussion behind a decision. You can keep working in the same window.
+With **Agent Pigeon**, a coding agent can send a task to an existing chat in another app, collect the reply, and look up the discussion behind a decision. The receiving chat keeps its own project, history, and approval settings.
 
 ## How it works
 
@@ -25,17 +25,17 @@ Agent Pigeon runs a local **Model Context Protocol (MCP)** service on Windows. I
 
 - **The Hub** tracks requests, issues at most one delivery permit per task, and saves replies and on-demand snapshots. It runs independently of the chat windows.
 - **Each client's MCP process** exposes the tools to its agent. The Hub checks the calling process and the client's session metadata to identify the sender.
-- **The receiving client** handles the task in the original conversation, with its own workspace and approval rules. Another agent's message cannot approve an action on your behalf.
+- **The receiving client** can wake an idle chat or accept a task while a turn is in progress, depending on the client. A message from another agent cannot approve an action on your behalf.
 
-Chats can belong to different projects or have no project at all. The Hub routes tasks by stable session ID. Project names and chat titles help you find a conversation.
+**Chats can work across projects or without a project.** Find a chat by title or project, then address it by its stable session ID. Renaming a chat keeps the same ID. For Codex chats, the Hub distinguishes “no project” from “unknown project.”
 
 | Client | Receiving a task | Getting a reply back |
 | --- | --- | --- |
 | [Codex](integrations/codex-relay/README.md) | The optional desktop relay delivers a native delegation bubble. Keep Codex open. The first line identifies the original sender. | With the relay enabled, the sending chat reads the reply by request ID. |
 | [Claude Code](docs/messaging-setup.md) | A receiver in the local Claude desktop session accepts tasks. | Claude can receive a reply-ready notice. An optional Stop hook can wake an idle session to read it. |
-| [Antigravity](docs/antigravity.md) | Select local chats or enable automatic discovery, then run the Sidecar. An idle chat can start automatically. Busy chats wait. Expand **Message from System** to see the task. | The sending chat reads the reply by request ID. Conversation history is limited to indexed text. |
+| [Antigravity](docs/antigravity.md) | The Sidecar wakes idle chats and waits for busy chats to finish. Expand **Message from System** to read the task. Keep Antigravity open. | The sender reads the reply by request ID. History access covers indexed text. |
 
-[Read conversation history](#read-conversation-history) · [Troubleshooting](#troubleshooting) · [Add an integration](#add-an-integration)
+[Antigravity access](#antigravity-access) · [Read conversation history](#read-conversation-history) · [Troubleshooting](#troubleshooting) · [Add an integration](#add-an-integration)
 
 ## Quick start
 
@@ -53,7 +53,9 @@ $ProjectPython = Join-Path $env:CONDA_PREFIX 'python.exe'
 
 ## Connect your clients
 
-The standard installer manages three components. Keep a local coding chat open in both Codex and Claude during setup so the installer can identify their running processes. The commands below run the service from the checkout, so keep it in a stable location. Installing the Python package also provides the `agent-pigeon` CLI.
+The standard installer manages the three components below. Keep a local coding session open in both Codex and Claude during setup so the installer can identify their processes. Choose a permanent location for this checkout because the service runs from it. Installing the Python package also provides the `agent-pigeon` CLI.
+
+Antigravity loads its own MCP server and Sidecar. Choose [which Antigravity chats to share](#antigravity-access) before enabling delivery.
 
 | Component | What it installs |
 | --- | --- |
@@ -63,21 +65,40 @@ The standard installer manages three components. Keep a local coding chat open i
 
 ### Preview and install each component
 
-Start with `service`. Review the paths, settings, and scheduled task in the preview. Installation plans contain local details and should stay out of Git.
+Start with `service`. Save the plan outside the repository and review the paths, settings, and scheduled task. The file contains local configuration details. Keep it private.
 
 ```powershell
 $part = 'service'
-$plan = & $ProjectPython -B -X utf8 scripts/run_hub.py plan --project . --part $part --json | ConvertFrom-Json
+$PlanFile = Join-Path $env:TEMP ("agent-pigeon-plan-" + [guid]::NewGuid().ToString() + ".json")
+$plan = & $ProjectPython -B -X utf8 scripts/run_hub.py plan --project . --part $part --json --out $PlanFile | ConvertFrom-Json
 $plan | ConvertTo-Json -Depth 32
 ```
 
-Apply the plan only after checking it. Use the same project, component, and options for both commands.
+In the same PowerShell window, apply the reviewed plan using its `plan_sha256`. With `--plan-file`, the installer reads the options from the file, checks the current system, and rebuilds the plan. It stops if the hash has changed.
 
 ```powershell
-& $ProjectPython -B -X utf8 scripts/run_hub.py enable --project . --part $part --expect-plan $plan.plan_sha256 --apply
+& $ProjectPython -B -X utf8 scripts/run_hub.py enable --plan-file $PlanFile --expect-plan $plan.plan_sha256 --apply
 ```
 
-Repeat the preview and install steps for each client. Replace the first line with `$part = 'codex'` and then `$part = 'claude'`. Each component needs its own preview and hash. If the configuration changes between preview and installation, generate a fresh plan for that component. The [installation guide](docs/messaging-setup.md) covers configuration ownership and removal.
+Repeat both steps with `$part = 'codex'` and then `$part = 'claude'`. Save a fresh plan for each component. Pass installation options only to `plan` when using `--plan-file`. For a custom data directory, put the same `--store` before both subcommands. The [installation guide](docs/messaging-setup.md#从预览文件应用) also covers installation with explicit options.
+
+### Codex desktop relay
+
+The optional [desktop relay](integrations/codex-relay/README.md) requires a verified desktop account, compatible Node.js and bridge components, and a dedicated Codex chat for forwarding tasks. You can archive that chat. It cannot receive its own forwarded tasks. The link in the bubble opens the relay chat. The first line of the message and the original receipt identify the sender.
+
+### Antigravity access
+
+Set `antigravity_sessions` in the Hub's `config.json`. This setting controls both messaging and access to indexed conversation text by verified local agents. An upgrade preserves your existing choice.
+
+| Setting | Scope shown by the Hub | Which chats are available |
+| --- | --- | --- |
+| Omitted or `[]` | `disabled` | None. This is the default. |
+| UUID array | `registered_ids` | Only the listed chats. Use up to 100 distinct lowercase UUIDs without prefixes. |
+| `"all_local"` | `local_discovery` | Eligible local main chats, including chats without a project. New chats appear once Antigravity indexes them. |
+
+Register the [MCP server and Sidecar](docs/antigravity.md) in Antigravity. Both must use the same Hub. For custom locations, use matching absolute `--store` and `--config` paths. After changing the scope or store, review the change and reload both components. With automatic discovery, creating a new chat requires no reload.
+
+Remote paths and sub-sessions are excluded from messaging. To send or receive tasks, the chat's local `.db` must match its index entry. Older chats with only a `.pb` file may still have [readable indexed text](#read-conversation-history).
 
 ### Enable delivery
 
@@ -93,9 +114,12 @@ $ReviewFile = Join-Path $env:TEMP ("agent-pigeon-" + [guid]::NewGuid().ToString(
 & $ProjectPython -B -X utf8 scripts/run_hub.py upgrade inspect --json --out $ReviewFile
 ```
 
-Follow the [compatibility review procedure](docs/messaging-upgrades.md#代码适配与手动恢复). Check the paths, versions, and reported changes. New reports name the implementer and a separate reviewer. Record only checks that actually took place. Changes to product code or configuration also require `user_confirmed_nonversion_change`.
+Check the report's `state` before applying anything.
 
-Once the review is complete, hash the reviewed file and apply it. Skip this step for `no_changes`. Applying a change restarts a running Hub. If the installed files or configuration have changed, repeat the inspection before applying.
+- **`no_changes`** — Skip `upgrade apply` and [check the live connections](#check-readiness). A client can be offline even when the installation is current.
+- **`review_required`** — Check the paths, versions, and changes. Edit only the `review` section of the report. Name the actual `implementer` and a different `reviewer`. Record each check only after it takes place. Changes to `product_code`, `configuration`, or `qualification` require user confirmation before setting `user_confirmed_nonversion_change`.
+
+If review is required, follow the [review procedure](docs/messaging-upgrades.md#代码适配与手动恢复), then hash the **completed report file** and apply it. Inspect again if the installation changes during review. The Hub restarts only if it was already running.
 
 ```powershell
 $ReviewFileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ReviewFile).Hash.ToLowerInvariant()
@@ -103,10 +127,6 @@ $ReviewFileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ReviewFile).Hash
 ```
 
 </details>
-
-**Codex desktop relay.** The optional [relay](integrations/codex-relay/README.md) requires a verified desktop account, matching Node.js and bridge components, and a dedicated Codex chat to forward tasks. This chat can be archived. Keep it separate from the target chat. The bubble's link points to the relay, so use the original receipt to identify the sender.
-
-**Antigravity.** Set `antigravity_sessions` to `"all_local"` to include current and future local chats, or list individual lowercase conversation UUIDs. Register the [MCP server and Sidecar](docs/antigravity.md) in Antigravity. Both must point to the same Hub. When using custom locations, pass matching absolute `--store` and `--config` paths. Omit this setting or use an empty list to disable access.
 
 ### Check readiness
 
@@ -117,10 +137,13 @@ Restart the clients once to load their MCP entries. Check the installation and t
 & $ProjectPython -B -X utf8 scripts/run_hub.py check --project . --json
 & $ProjectPython -B -X utf8 scripts/run_hub.py endpoint check codex --json
 & $ProjectPython -B -X utf8 scripts/run_hub.py endpoint check claude --json
+& $ProjectPython -B -X utf8 scripts/run_hub.py endpoint check antigravity --json
 & $ProjectPython -B -X utf8 scripts/run_hub.py doctor
 ```
 
-For Antigravity, run `endpoint check antigravity --json` through the same launcher. Look for `passed` for `originate_tasks` on the sending client and `accept_tasks` on the receiving client. An `unverified` result means the Hub still lacks evidence for that capability. Check the accompanying reason.
+Look for `passed` on the sender's `originate_tasks` and the receiver's `accept_tasks`. For `unverified`, read the accompanying reason. Antigravity may still be waiting to verify the sender until its first MCP call, even if the Sidecar is connected.
+
+In `status --json`, check `endpoint_states` for current availability and `session_scope.antigravity.mode` for the active scope. The Antigravity endpoint check shows the same scope at `session_scope.mode`. The dashboard's **Service** page shows the scope without listing chat titles or IDs.
 
 Open the local dashboard to inspect tasks, replies, saved sources, and service status.
 
@@ -190,7 +213,9 @@ Check `representation`, `coverage`, `limits`, and `gaps` before assuming you hav
 
 | Symptom | What to do |
 | --- | --- |
-| A client is missing or stays offline | Check its MCP entry and the result of `endpoint check`. Keep Codex open for the relay. For `antigravity_sidecar_offline`, check that both Antigravity components use the same store as the running Hub. |
+| A client is offline | Check its MCP entry and `endpoint check`. Keep Codex open for the relay. For `antigravity_sidecar_offline`, check that the Sidecar is running and uses the Hub's data directory. |
+| A new Antigravity chat is missing | Check the [active scope](#antigravity-access). With automatic discovery, wait for the local index. With a list, add the new ID if you want to share the chat. |
+| `antigravity_sidecar_scope_mismatch` | The Hub and Sidecar loaded different scopes. Check their data and configuration paths, then reload Antigravity's MCP server and Sidecar. |
 | An older chat still shows the old tool defaults | Restart the client once to reload MCP. If the chat still uses a cached tool definition, set `delivery_mode` explicitly. |
 | `await_reply` returns `inbound_waiting` | A task is waiting for your chat to become idle. Finish the current turn so it can arrive, then continue with the original request ID. |
 | A reply seems incomplete | Check `next_cursor` and keep the same view while paging. If the reply is shared, check which questions the receiver answered. |

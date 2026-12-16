@@ -32,7 +32,7 @@ plan 只读查看当前程序、代码和配置，返回组件的 `plan_sha256`�
 
 ### 从预览文件应用
 
-可以把一次预览保存在仓库外。以下示例为 Codex 安装，换组件时请分别保存计划。
+将 Codex 的安装预览保存在仓库外。安装其他组件时，分别生成新的计划文件。
 
 ```powershell
 $PlanFile = Join-Path $env:TEMP ("pigeon-" + [guid]::NewGuid() + ".json")

@@ -31,7 +31,14 @@ scripts/run_hub.py mcp --messaging-endpoint antigravity
 
 ## 会话范围与运行状态
 
-用 `endpoint check <端名> --json` 或 `status --json` 核对当前 Hub。已启用传话时，`session_scope` 显示 `local_discovery`（自动发现）、`registered_ids`（指定会话并返回数量）或 `disabled`（关闭）。状态摘要不包含会话名单。只在需要具体目标时调用 `list_message_peers`。
+运行 `status --json` 查看各端的实时状态 `endpoint_states` 和已加载的会话范围 `session_scope`。查看 [Antigravity 的接入范围](antigravity.md#选择会话范围)时，两个命令返回的字段层级不同。
+
+| 命令 | 当前范围 | 名单中的 ID 数量 |
+| --- | --- | --- |
+| `status --json` | `session_scope.antigravity.mode` | `session_scope.antigravity.registered_count` |
+| `endpoint check antigravity --json` | `session_scope.mode` | `session_scope.registered_count` |
+
+`local_discovery` 表示自动发现，`registered_ids` 表示仅限指定对话，`disabled` 表示关闭接入。只有 `registered_ids` 返回数量。状态摘要不包含会话名单。若缺少范围字段，先核对服务是否运行、传话是否启用。需要查找具体对话时，调用 `list_message_peers`。
 
 声明支持、当前连接和实际回执分别核对。有人在目标应用中新建对话，不意味着它已经在本机索引中出现。等待客户端保存记录后再查目录即可，无需重复发任务。
 
