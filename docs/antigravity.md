@@ -22,12 +22,11 @@
 
 用 `list_message_peers(purpose="read")` 查找来源。Antigravity 的 `read_context` 和 `search_context` 读取客户端文字索引，省略 `last_turns`。一个索引块可能合并多次问答，顺序、工具和刚产生的内容可能缺失。结果中 `derived_text_index` 和 `block` 标明这个限制。任务回执另外按原生输入、执行标识与最终回复核对，不从搜索结果推断送达。
 
-源码环境可以执行以下只读检查。最后一条只使用仓库中的合成样例，不需要真实聊天。
+在源码目录中用以下只读命令查看已登记的客户端和 Antigravity 的当前状态。
 
 ```powershell
 & $ProjectPython scripts/run_hub.py endpoint list --json
 & $ProjectPython scripts/run_hub.py endpoint check antigravity --json
-& $ProjectPython scripts/run_hub.py endpoint inspect --sample examples/endpoint-sample/conversation.jsonl --json
 ```
 
 能力声明不等于运行状态。没有来自该端的真实调用时，身份可能显示等待。旧版本回退前移除新增的配置字段并核对资格。已有记录型快照时应保留支持 v3 的读取版本，不删除原账本或快照。

@@ -20,14 +20,15 @@ Git 提交和推送仍依用户另行指示执行。
 
 ## 阅读顺序与依赖
 
-1. `domain/`：会话路由、任务、身份和归档契约，以及纯规则。
-2. `application/`：传话（`session_messaging.py`）、归档读取（`archives.py`）等用例和端口。
-3. `adapters/`：Codex／Claude 记录语义、原生外层与回执识别；JSONL 有界分帧，未知类型不丢弃。
-4. `infrastructure/sources.py`、`runtime/source_files.py`：来源、只读共享句柄、源一致性与依赖路径。
-5. `infrastructure/runtime/`：服务宿主、会话路由、接收端、回复唤醒、自动兼容和安装。
-6. `infrastructure/storage/`：SQLite 专用线程、迁移、账本、内容寻址对象和衍生索引。
-7. `interfaces/`：CLI、HTTP、MCP 和 Claude Stop 钩子入口。HTTP 输入模型不进入核心层。
-8. `bootstrap/runtime.py`：组装与生命周期；`web/` 为面板静态资源。
+1. `domain/` 定义会话路由、任务、身份、归档契约和纯规则。
+2. `application/` 提供传话（`session_messaging.py`）、归档读取（`archives.py`）等用例和端口。
+3. `adapters/` 负责解释客户端记录、封装原生消息和识别回执。
+4. `endpoints/` 包含显式注册表、各客户端的能力声明和读取实现。共享的 JSONL 读取逻辑限制单条记录大小，保留未知记录。
+5. `infrastructure/sources.py` 与 `infrastructure/runtime/source_files.py` 负责只读打开来源、核对一致性和解析依赖路径。
+6. `infrastructure/runtime/` 管理服务宿主、会话路由、接收端、回复唤醒、自动兼容和安装。
+7. `infrastructure/storage/` 管理 SQLite 专用线程、迁移、账本、内容寻址对象和衍生索引。
+8. `interfaces/` 提供 CLI、HTTP、MCP 和 Claude Stop 钩子入口。HTTP 输入模型留在接口层。
+9. `bootstrap/runtime.py` 负责组装和生命周期。`web/` 存放面板静态资源。
 
 依赖方向为入口／基础设施 → 应用端口与用例 → 纯模型。组装层连接实现；CLI 的服务启动分支进入组装层。导入包不会打开数据库、启动进程或注册客户端钩子。维护者本地的 AST 检查防止核心层引入文件系统、数据库或框架，并检查项目模块循环；该检查脚本与测试套件不随公开仓库发布。
 

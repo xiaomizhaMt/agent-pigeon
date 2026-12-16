@@ -1,6 +1,6 @@
 # Changelog
 
-## 未发布：Agent Pigeon
+## 未发布 — Agent Pigeon
 
 - 新增可选的 Antigravity 会话登记、Agent 消息收发和文字索引回看。新增端能力查询和合成样例自检。详见 [接入说明](docs/antigravity.md)。
 - 产品改名为 Agent Pigeon，不再区分模式。本机对话之间传话、读对方上下文就是产品本身的功能。
@@ -9,7 +9,7 @@
 - 来源改为按需保存，不再在后台持续采集。新增只读的全来源列表（`GET /v1/sources`）。
 - 面板只保留传话、原文、来源、服务四页，换用新名称和图标。
 - 安装、核对、服务等命令不再带 `b` 前缀。旧写法仍可用，已装的计划任务和 MCP 条目照常工作。
-- 两端客户端里的 MCP 条目名改为 `agent_pigeon`（原 `agent_context_hub_b`），工具名随之变成 `mcp__agent_pigeon__…`。已装的旧名条目由安装命令按所有权改名；回退时用 `--server-name agent_context_hub_b` 改回。
+- Codex 与 Claude 客户端里的 MCP 条目名改为 `agent_pigeon`（原 `agent_context_hub_b`），工具名随之变成 `mcp__agent_pigeon__…`。已装的旧名条目由安装命令按所有权改名，回退时用 `--server-name agent_context_hub_b` 改回。
 - 清理早期配对、同步、门控功能留下的、已经没有调用方的代码（规则函数、旧类型和旧解码辅助）。旧数据导出、数据库升级路径、维护工具和已停用入口的空壳都保留，行为不变。
 - 文档：已移除的入口、旧数据导出、旧命令写法和改名的兼容安排集中到 `docs/legacy.md`；新增 `docs/maintenance.md`，说明维护工具和人工来源修复的用法。
 - 任务链不再限制次数：去掉每期 12 次、人工消息重置和面板续行。旧版因次数暂停的任务在升级后首次启动时按原顺序放回队列；续行接口返回 `410 retired_api`；人工输入只作记录，读取出错不再挡住发送。每条请求仍只派发一次，不自动重试。回退前要先核对未签发的预留，见 `docs/legacy.md`。

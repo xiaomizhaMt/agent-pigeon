@@ -4,20 +4,21 @@
 
 ## MCP
 
-两端各用一个标准输入输出 MCP 进程，连接同一个已经在运行的本机服务：
+各客户端分别通过一个标准输入输出 MCP 进程连接同一个本机服务。Antigravity 为实验性接入，配置细节见 [Antigravity 接入](antigravity.md)。
 
 ~~~text
 scripts/run_hub.py mcp --messaging-endpoint codex
 scripts/run_hub.py mcp --messaging-endpoint claude
+scripts/run_hub.py mcp --messaging-endpoint antigravity
 ~~~
 
-两端的工具相同：
+所有接入端共用下面 7 个工具。
 
 | 工具 | 用途 |
 | --- | --- |
 | `list_message_peers` | 按名称、端和状态查找本机对话；重名时用稳定 ID 区分 |
 | `dispatch_task` | 给一个对话发任务，一项任务固定一个 `request_key` |
-| `abandon_task` | 发送方放弃自己结果不明的任务，不撤回、不退款、不重发 |
+| `abandon_task` | 发送方放弃自己结果不明的任务，不撤回也不重发 |
 | `await_reply` | 跟随原回执等待回复，单次最多 40 秒 |
 | `read_reply` | 按原回执读取整轮回复及后续页 |
 | `read_context` | 按会话 ID 读取对方对话的固定快照 |
@@ -25,7 +26,7 @@ scripts/run_hub.py mcp --messaging-endpoint claude
 
 - 工具参数里没有发送方。发送方由服务按调用进程、宿主元数据和原生日志核实，模型填的参数不能冒充别的对话。
 - 不带 `--messaging-endpoint` 启动 `mcp` 时，进程会报错退出：早期版本的上下文工具已经移除。
-- 客户端里的 MCP 条目名是 `agent_pigeon`，工具名由它生成，例如 `mcp__agent_pigeon__dispatch_task`。旧版本装的条目名是 `agent_context_hub_b`；调用核实只看短工具名，所以旧日志里的旧工具名照样能认出。
+- 客户端里的 MCP 条目名为 `agent_pigeon`。旧版条目名为 `agent_context_hub_b`。核对调用时使用工具短名，因此仍能识别旧记录。
 - 新的工具说明要等客户端正常重载 MCP 以后才显示。已经加载的旧进程不会因为服务重启被替换。
 
 ## 本机 HTTP 接口

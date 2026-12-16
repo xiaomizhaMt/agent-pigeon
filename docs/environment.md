@@ -1,8 +1,6 @@
 # 开发环境与锁文件
 
-产品使用 Python，开发环境由 Conda 管理。目标平台为 Windows win-64，
-包全部来自 conda-forge。P1 已建立本地服务基础，环境重建和安装形态有独立验证；
-真实客户端接入仍未启用，锁定环境不等同于接入验收。
+产品使用 Python，开发环境由 Conda 管理，目标平台为 Windows win-64，Conda 依赖全部来自 conda-forge。锁定环境让运行和构建使用相同版本的依赖。客户端兼容性需单独核对。
 
 ## 依赖从哪里维护
 
@@ -43,7 +41,7 @@
 求解时临时目录及日志应放在项目外。首次换渠道时比较版本、构建、来源及传递依赖；
 求解失败要保留错误，不自行更换版本、混回其他渠道或使用 pip 绕过。
 
-包缓存与证据分开，使用较短的固定目录，例如用户数据目录下的 `cache/conda`。
+包缓存和验证资料分开保存，缓存使用较短的固定目录。
 安装进程的 `CONDA_PKGS_DIRS` 只指定这个目录，不把深层证据目录拼入回退列表。
 缓存路径还会拼接包名及包内相对路径，必须为完整解包路径留出余量；不能只看
 缓存目录本身的长度。工具不要求用户修改 Windows 系统长路径设置。
@@ -58,7 +56,7 @@
 conda-forge 后，在可读清单加入 `nodefaults`，避免继承用户默认渠道。
 它记录统一锁文件的 SHA-256，不改动依赖版本。
 
-## 创建候选环境：由环境负责人执行
+## 创建候选环境
 
 先确认新环境名未被占用，保留原环境，再按已审查的锁文件创建。
 这里的 `$NewEnvironmentName` 由环境负责人确定，不能填入需要保留的旧环境名。
@@ -103,11 +101,7 @@ conda-forge 后，在可读清单加入 `nodefaults`，避免继承用户默认�
 
 ## 当前渠道的包粒度
 
-当前锁定的 conda-forge `fastapi` 元包还依赖 fastapi-core、fastapi-cli、
-uvicorn-standard 等，比 PyPI 的同名核心安装包含更多组件。不能因此在产品里
-隐式依赖这些附加组件。服务实现时应明确 Uvicorn 的 HTTP／WebSocket 后端，
-避免由环境里恰好装了哪些模块决定行为；是否精简为 fastapi-core 在服务实现时
-决定，改变后重新锁定并审查。本轮候选保持原依赖选择。
+当前锁定的 conda-forge `fastapi` 元包还带有 `fastapi-core`、`fastapi-cli` 和 `uvicorn-standard` 等组件。产品代码不隐式依赖这些附加组件。服务启动时指定 `h11` 处理 HTTP，并关闭 WebSocket，避免运行行为随环境中的额外模块变化。后续如精简为 `fastapi-core`，需重新锁定依赖并审查差异。
 
 参考：[conda-lock 的 pyproject 支持](https://conda.github.io/conda-lock/src_pyproject/)、
 [Conda 渠道管理](https://docs.conda.io/projects/conda/en/stable/user-guide/tasks/manage-channels.html)。
