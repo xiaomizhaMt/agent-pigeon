@@ -8,15 +8,13 @@ Start with the [README](README.md), [environment guide](docs/environment.md), an
 
 ## What to share
 
-For a bug report, include the client versions, steps to reproduce, expected behavior, and what you observed. Use invented chat names and synthetic messages. A short example is often enough.
+When reporting an issue, include the client versions, clear reproduction steps, the expected behavior, and what you actually observed. For messaging issues, also note the delivery mode you requested and the receipt states seen on both ends.
 
-> With the receiving chat busy, I sent one task using `insert`. The sender saw `queued`. Once the chat became idle, the task appeared once, but the sender still couldn't retrieve the reply.
-
-Keep real conversation logs, credentials, private documents, screenshots, and machine-specific paths out of public reports and commits. Keep test and experiment code, fixtures, and output local. Use synthetic data for local fixtures and follow the [public sample format](examples/endpoint-sample/README.md) for examples.
+Keep real conversation logs, credentials, private documents, screenshots, and machine-specific paths out of public reports and commits. Keep test and experiment code, fixtures, and output local. Use synthetic data for local fixtures.
 
 ## Making a change
 
-- **Client support.** Keep core rules in pure Python and client-specific formats in adapters. For a new client, start with the [read-only adapter example](examples/endpoint-template/README.md). Describe which capabilities you verified, such as reading context, delivering tasks, or waking an idle chat.
+- **Client support.** Keep core rules in pure Python and client-specific formats in adapters. For each new client, document which capabilities you verified and what remains untested.
 - **Dependencies.** Declare changes in [`pyproject.toml`](pyproject.toml). Review the generated lockfile diff, keep the Conda packages on conda-forge, and leave the developer's environment untouched unless they request a change.
 - **Stored data.** When changing a format owned by Agent Pigeon, document its version, migration, backup, and rollback steps. Preserve original records and user decisions throughout the migration.
 - **Packaging.** Track new runtime modules and assets in Git. Update the package data in `pyproject.toml` and the source distribution in [`MANIFEST.in`](MANIFEST.in) as needed. Check that a clean checkout works without ignored files.

@@ -12,15 +12,12 @@
 <p align="center">
   <a href="README.md">English</a> · <strong>简体中文</strong>
   &nbsp;|&nbsp;
-  <a href="#快速体验"><strong>快速体验</strong></a> ·
+  <a href="#快速开始"><strong>快速开始</strong></a> ·
   <a href="#开始使用">安装配置</a> ·
-  <a href="#发送第一条任务">发送任务</a>
+  <a href="#发送任务">发送任务</a>
 </p>
 
-在 Codex、Claude Code 和 Antigravity之间切换时，来回复制聊天记录，很容易忘了当初为什么这么定。
-
-> **在 Codex 里**<br>
-> 让 Claude Code 的「API review」看看鉴权改动，再查下当初为什么保留旧 token 格式。
+同时用 Codex、Claude Code 和 Antigravity 写代码时，当初做决定的过程常常散落在不同窗口里。手动转述时，很容易漏掉关键细节。用 **Agent Pigeon**，编程助手可以直接在各自的应用里互发消息、取回回复，需要背景时再回看原来的讨论。
 
 ## 工作方式
 
@@ -36,9 +33,7 @@ Agent Pigeon 在 Windows 本机运行模型上下文协议（MCP）服务，传�
 | [Claude Code](docs/messaging-setup.md) | 由桌面端会话收件。选装 Stop 钩子后，可以唤醒空闲会话读取回复。 | 本机对话记录和支持的会话分支。 |
 | [Antigravity](docs/antigravity.md) · 实验性 | 需登记会话，让 MCP 和 Sidecar 连接同一数据目录。在线空闲时可自动开始处理，忙时等待。展开 **Message from System** 查看来信。 | 文字索引可能延迟、合并多轮问答或缺失工具记录。 |
 
-## 快速体验
-
-先用仓库里的 [6 条合成记录](examples/endpoint-sample/conversation.jsonl) 验证读取功能。这个示例无需启动服务、打开真实对话或发送消息。
+## 快速开始
 
 在 **64 位 Windows** 上，使用已启用 Conda 的 PowerShell 进入仓库根目录。[环境锁文件](locks/conda-win-64.lock) 固定了 Python 3.14.7 和项目依赖。请选择未占用的环境名。已有项目环境时，可跳过创建步骤，直接激活该环境。
 
@@ -47,14 +42,14 @@ conda create --name agent-pigeon --file .\locks\conda-win-64.lock
 conda activate agent-pigeon
 $ProjectPython = Join-Path $env:CONDA_PREFIX 'python.exe'
 
-& $ProjectPython -B -X utf8 scripts/run_hub.py endpoint inspect --sample examples/endpoint-sample/conversation.jsonl --json
+& $ProjectPython -B -X utf8 scripts/run_hub.py endpoint list --json
 ```
 
-预期结果包含 `"record_count":6`、`"gaps":0` 和 `"coverage_complete":true`。输出中的两个未知类型是样例特意保留的，详见[样例说明](examples/endpoint-sample/README.md)。这个检查只验证读取器，实际传话还需完成下方配置。
+`endpoint list` 会列出当前版本登记的客户端和各自声明的能力。这个命令可以在服务启动前运行。客户端是否已连接，请在安装后核对。
 
 ## 开始使用
 
-请在仓库根目录运行以下命令。先在 Codex 和 Claude 桌面端各保留一个正在运行的本地代码对话，便于安装程序识别客户端。示例直接使用源码启动脚本。安装 Python 包后也可使用 `agent-pigeon` 命令。
+请在仓库根目录运行以下命令。先在 Codex 和 Claude 桌面端各保留一个正在运行的本地代码对话，便于安装程序识别客户端。以下命令使用源码启动脚本。安装 Python 包后，也可使用 `agent-pigeon` 命令。
 
 1. **预览服务安装计划。** 核对路径、配置变化和 Windows 计划任务。
 
@@ -82,18 +77,11 @@ $ProjectPython = Join-Path $env:CONDA_PREFIX 'python.exe'
 
 运行 `& $ProjectPython -B -X utf8 scripts/run_hub.py open` 打开本机面板，查看任务、回复、原文来源和服务状态。
 
-## 发送第一条任务
+## 发送任务
 
-安装完成后，在 Claude Code 中打开名为 `API review` 的对话，或把下面的名称换成已有对话的名称。将这段话粘贴给 Codex 会发送一条真实消息。
+服务和客户端就绪后，先用 `list_message_peers` 核对目标会话与稳定 ID，再用 `dispatch_task` 指定唯一的 `request_key`，只发送一次任务。
 
-```text
-请用 Agent Pigeon 查找名为「API review」的 Claude Code 对话。
-只有唯一匹配时才发送一次任务，请对方仅回复 PIGEON_OK，
-不要修改文件，也不要另发消息。
-等待并向我展示回复。如果仍在处理中，保留原请求号，不要重发。
-```
-
-当 Codex 从原请求中读到 `PIGEON_OK`，这次往返才算完成。`queued` 只表示服务已经受理。
+`queued` 只表示服务已经受理。凭原 `request_id`调用 `await_reply` 等待回复，并通过 `read_reply` 读完剩余分页。回复仍在处理或结果不明时，继续跟进原请求，不要重复发送。
 
 <details>
 <summary><strong>7 个 MCP 工具与投递规则</strong></summary>
@@ -136,7 +124,7 @@ $ProjectPython = Join-Path $env:CONDA_PREFIX 'python.exe'
 
 ## 接入更多客户端
 
-可以从[只读适配器示例](examples/endpoint-template/README.md)和[端注册表](src/agent_context_hub/endpoints/registry.py)开始。回看上下文可以独立于消息投递实现。建议先用合成样例验证输出，再接入真实会话。
+在[端注册表](src/agent_context_hub/endpoints/registry.py)中登记新的客户端，只声明实际实现的能力。回看上下文可以独立于消息投递实现。
 
 ## 后续计划
 

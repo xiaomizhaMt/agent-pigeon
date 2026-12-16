@@ -17,10 +17,7 @@
   <a href="#send-a-task">Send a task</a>
 </p>
 
-Switching between Codex, Claude Code, and Antigravity splits your context across windows. You copy chat snippets by hand and still lose track of why an earlier decision was made.
-
-> **In Codex**<br>
-> Ask the “API review” chat in Claude Code to check my auth middleware patch and dig up our earlier thread on why we kept the legacy token format.
+Splitting work across Codex, Claude Code, and Antigravity leaves decisions buried in separate windows. With **Agent Pigeon**, each assistant can ask another session for a reply or read the original discussion behind a decision. You can keep working in the same window.
 
 ## How it works
 
@@ -38,8 +35,6 @@ Agent Pigeon runs a local Model Context Protocol (MCP) service on Windows and pr
 
 ## Quick start
 
-Try the [six-record sample](examples/endpoint-sample/conversation.jsonl) in this repository before connecting any clients. This check runs locally without starting the service, opening a real chat, or sending a message.
-
 From the repository root, use PowerShell with Conda enabled on **64-bit Windows**. The [explicit lock file](locks/conda-win-64.lock) pins Python 3.14.7 and the project dependencies. Choose an unused environment name, or skip creation if you already have the project environment.
 
 ```powershell
@@ -47,14 +42,14 @@ conda create --name agent-pigeon --file .\locks\conda-win-64.lock
 conda activate agent-pigeon
 $ProjectPython = Join-Path $env:CONDA_PREFIX 'python.exe'
 
-& $ProjectPython -B -X utf8 scripts/run_hub.py endpoint inspect --sample examples/endpoint-sample/conversation.jsonl --json
+& $ProjectPython -B -X utf8 scripts/run_hub.py endpoint list --json
 ```
 
-Look for `"record_count":6`, `"gaps":0`, and `"coverage_complete":true`. The [sample guide](examples/endpoint-sample/README.md) explains the two expected unknown record types. This checks the reader only. Live messaging requires the setup below.
+`endpoint list` shows which clients this build registers and what each one supports. You can run it before starting the service or connecting a client. Check live availability after setup.
 
 ## Connect your clients
 
-Run the commands below from the repository root. Keep a local coding chat open in both Codex and Claude so the installer can identify the running clients. The `agent-pigeon` CLI is available after installing the Python package. These examples use the source launcher directly.
+Run the following commands from the repository root. Keep a local coding chat open in both Codex and Claude so the installer can identify the running clients. The commands use the source launcher. Installing the Python package also provides the `agent-pigeon` CLI.
 
 1. **Preview the service installation.** Review the paths, configuration changes, and Windows scheduled task in the plan.
 
@@ -84,17 +79,9 @@ Run `& $ProjectPython -B -X utf8 scripts/run_hub.py open` to inspect tasks, repl
 
 ## Send a task
 
-After setup, open a Claude Code chat named `API review` or substitute the name of an existing chat. Paste this into Codex to send one real message.
+Call `list_message_peers` to confirm the target session and its stable ID, then send the request once with `dispatch_task` using a unique `request_key`.
 
-```text
-Use Agent Pigeon to find the Claude Code chat named "API review".
-If exactly one chat matches, ask it once to reply with PIGEON_OK
-without editing files or sending any other messages.
-Wait for the reply and show it to me. If the request is still pending,
-keep the request ID and do not send a second task.
-```
-
-The round trip is complete when Codex reads `PIGEON_OK` from the original request. A `queued` receipt only means the service accepted the task.
+A `queued` receipt only confirms acceptance. Follow the original `request_id` with `await_reply` and fetch any remaining pages through `read_reply`. If the reply is still pending or the outcome is unclear, stay on that same request and do not send a duplicate task.
 
 <details>
 <summary><strong>All 7 MCP tools and delivery rules</strong></summary>
@@ -137,7 +124,7 @@ Use an existing `ach://` record pointer for `$RecordPointer` and its snapshot ID
 
 ## Add an integration
 
-Start with the [read-only adapter example](examples/endpoint-template/README.md) and [endpoint registry](src/agent_context_hub/endpoints/registry.py). An adapter can expose conversation history independently of message delivery. Check its output against the synthetic sample before working with real sessions.
+Register your client in the [endpoint registry](src/agent_context_hub/endpoints/registry.py) and declare only the capabilities it implements. A client can expose read-only history independently of task delivery.
 
 ## Roadmap
 
