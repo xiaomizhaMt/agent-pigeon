@@ -81,7 +81,7 @@ $ProjectPython = Join-Path $env:CONDA_PREFIX 'python.exe'
 
 服务和客户端就绪后，先用 `list_message_peers` 核对目标会话与稳定 ID，再用 `dispatch_task` 指定唯一的 `request_key`，只发送一次任务。
 
-`queued` 只表示服务已经受理。凭原 `request_id`调用 `await_reply` 等待回复，并通过 `read_reply` 读完剩余分页。回复仍在处理或结果不明时，继续跟进原请求，不要重复发送。
+`queued` 只表示服务已经受理。凭原 `request_id` 调用 `await_reply` 等待回复，并通过 `read_reply` 读完剩余分页。回复仍在处理或结果不明时，继续跟进原请求，不要重复发送。
 
 <details>
 <summary><strong>7 个 MCP 工具与投递规则</strong></summary>
