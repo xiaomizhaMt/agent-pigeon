@@ -1,8 +1,10 @@
 """Read client metadata without modifying clients or retaining unrelated field values."""
 
+import os
+import sqlite3
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -37,6 +39,59 @@ def metadata_scope() -> Iterator[None]:
         _READS.reset(token)
 
 
+def _codex_membership(path: Path) -> bytes:
+    """Read only the four desktop assignment fields from one local settings snapshot."""
+    keys = (
+        "thread-project-assignments", "projectless-thread-ids",
+        "local-projects", "thread-project-membership-host-ids",
+    )
+    if (
+        not path.is_absolute() or path.drive.startswith("\\\\") or not path.is_file()
+        or any(p.is_symlink() or p.is_junction() for p in (path, *path.parents))
+    ):
+        raise ValueError("metadata_path")
+    original = path.stat()
+    # Only the observed rollback-journal format. Opening an unrecognized WAL in
+    # SQLite could create side files in the client's directory.
+    with path.open("rb") as stream:
+        if stream.read(20)[18:20] != b"\x01\x01":
+            raise ValueError("metadata_format")
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+            db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_METADATA_BYTES)
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA temp_store=MEMORY")
+            db.execute("BEGIN")
+            if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+                raise ValueError("metadata_version")
+            rows = db.execute(
+                "SELECT key,value FROM settings WHERE scope='global' AND key IN (?,?,?,?) LIMIT 5",
+                keys,
+            ).fetchall()
+            if len(rows) != len(keys) or {k for k, _ in rows} != set(keys):
+                raise ValueError("metadata_incomplete")
+            fragments = []
+            size = 0
+            for key, value in rows:
+                if not isinstance(value, str):
+                    raise ValueError("metadata_type")
+                size += len(value.encode("utf-8"))
+                if size > MAX_METADATA_BYTES:
+                    raise ValueError("metadata_limit")
+                field = JsonFields(value).root
+                if key == "projectless-thread-ids":
+                    field.items(MAX_SESSION_FILES)
+                else:
+                    field.keys(MAX_SESSION_FILES)
+                fragments.append(f'"{key}":{value}')
+            if not os.path.samestat(original, path.stat()):
+                raise ValueError("metadata_changed")
+            return ("{" + ",".join(fragments) + "}").encode("utf-8")
+    except sqlite3.Error as exc:
+        raise ValueError("metadata_unavailable") from exc
+
+
 class LocalClientProjects:
     def __init__(
         self,
@@ -44,9 +99,22 @@ class LocalClientProjects:
         claude_roots: tuple[Path, ...] | None = None,
         claude_desktop_ids: tuple[str, ...] | None = None,
     ) -> None:
-        self.codex_state = codex_state or Path.home() / ".codex" / ".codex-global-state.json"
+        self._codex_state = codex_state or Path.home() / ".codex" / ".codex-global-state.json"
         self.claude_roots = claude_roots
         self.claude_desktop_ids = claude_desktop_ids
+
+    @property
+    def codex_state(self) -> Path:
+        path = self._codex_state
+        if path.name == ".codex-global-state.json":
+            current = path.with_suffix(".sqlite")
+            try:
+                current.lstat()
+            except FileNotFoundError:
+                return path
+            # Do not merge a stale JSON assignment into a newer SQLite snapshot.
+            return current
+        return path
 
     def _roots(self) -> tuple[Path, ...]:
         if self.claude_roots is not None:
@@ -75,8 +143,11 @@ class LocalClientProjects:
             return cached
         if cache is not None:
             cache[path] = None
-        with path.open("rb") as stream:
-            raw = stream.read(MAX_METADATA_BYTES + 1)
+        if path.name == ".codex-global-state.sqlite":
+            raw = _codex_membership(path)
+        else:
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_METADATA_BYTES + 1)
         if len(raw) > MAX_METADATA_BYTES:
             raise ValueError("metadata_limit")
         value = JsonFields(raw.decode("utf-8")).root

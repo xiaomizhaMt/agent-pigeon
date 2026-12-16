@@ -5,7 +5,7 @@
 <h1 align="center">让本机编程助手自己传话</h1>
 
 <p align="center">
-  <strong>Codex</strong> &nbsp;·&nbsp; <strong>Claude Code</strong> &nbsp;·&nbsp; <strong>Antigravity</strong>（实验性）<br>
+  <strong>Codex</strong> &nbsp;·&nbsp; <strong>Claude Code</strong> &nbsp;·&nbsp; <strong>Antigravity</strong><br>
   通过 Windows 本机 MCP 连接桌面端对话，让助手自己发任务、取回复，按需回看以前的讨论。
 </p>
 
@@ -33,7 +33,7 @@ Agent Pigeon 在 Windows 本机运行模型上下文协议（MCP）服务，优�
 | --- | --- | --- |
 | [Codex](integrations/codex-relay/README.md) | 可选桌面中继通过原生委派气泡投递，正文首行标明真实来源。请保持 Codex 运行。 | 启用桌面中继时，按原请求号读取回复。 |
 | [Claude Code](docs/messaging-setup.md) | 由本机 Claude 桌面会话中的接收组件收件。 | 支持回复就绪通知。选装 Stop 钩子后，可唤醒空闲会话读取回复。 |
-| [Antigravity](docs/antigravity.md) · 实验性 | 登记对话并启动 Sidecar 后，空闲对话可以自动开始处理，忙时等待。展开 **Message from System** 查看来信。 | 按原请求号读取回复。回看历史时只能读取已索引的文字。 |
+| [Antigravity](docs/antigravity.md) | 选择接入范围并启动 Sidecar 后，空闲对话可以自动开始处理，忙时等待。展开 **Message from System** 查看来信。 | 按原请求号读取回复。回看历史时只能读取已索引的文字。 |
 
 [回看原始讨论](#回看原始讨论) · [常见问题](#常见问题) · [接入更多客户端](#接入更多客户端)
 
@@ -93,9 +93,9 @@ $ReviewFile = Join-Path $env:TEMP ("agent-pigeon-" + [guid]::NewGuid().ToString(
 & $ProjectPython -B -X utf8 scripts/run_hub.py upgrade inspect --json --out $ReviewFile
 ```
 
-按[兼容性复查流程](docs/messaging-upgrades.md#代码适配与手动恢复)核对路径、版本和变更内容。标准命令会检查报告中的 `codex_checked`、`claude_checked` 和 `cross_checked`。只记录实际完成的复查。涉及产品代码变化时，还需要 `user_confirmed_nonversion_change` 对应的用户确认。
+按[兼容性复查流程](docs/messaging-upgrades.md#代码适配与手动恢复)核对路径、版本和变更内容。新版报告写明实施方与独立复查方，只记录实际完成的检查。涉及产品代码或配置变化时，还需要 `user_confirmed_nonversion_change` 对应的用户确认。
 
-复查完成后，对最终报告计算哈希并应用。这一步会重启 Hub。若安装文件或配置已变化，请重新检查。
+复查完成后，对最终报告计算哈希并应用。若报告显示 `no_changes`，可跳过这一步。应用变更时，正在运行的 Hub 会重启一次。若安装文件或配置已变化，请重新检查。
 
 ```powershell
 $ReviewFileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ReviewFile).Hash.ToLowerInvariant()
@@ -106,7 +106,7 @@ $ReviewFileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ReviewFile).Hash
 
 **Codex 桌面中继。** [可选中继](integrations/codex-relay/README.md)需要核验桌面账号、Node.js 和中继组件，并指定一个专门代转任务的 Codex 对话。代转对话可以归档，不能同时作为投递目标。委派气泡的链接指向代转对话，实际发送方请按原回执核对。
 
-**Antigravity。** 在 Hub 配置的 `antigravity_sessions` 中登记允许接入的会话 UUID，使用小写且不加客户端前缀。再到 Antigravity 登记 [MCP 服务和 Sidecar](docs/antigravity.md)，让两者连接同一个 Hub。使用自定义目录时，两者的 `--store` 和 `--config` 要分别指向相同的绝对路径。未登记的对话不可用。
+**Antigravity。** 将 Hub 的 `antigravity_sessions` 设为 `"all_local"`，自动接入本机已有和新建的主对话。也可以只列出指定对话的小写 UUID。再到 Antigravity 登记 [MCP 服务和 Sidecar](docs/antigravity.md)，让两者连接同一个 Hub。使用自定义目录时，两者的 `--store` 和 `--config` 要分别指向相同的绝对路径。留空数组或省略该配置项即可关闭接入。
 
 ### 核对连接状态
 

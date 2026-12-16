@@ -131,4 +131,8 @@ def dispatch(
                 "reason": reason,
             }
         )
-    return {"endpoint": description.name, "checks": checks}
+    report: dict[str, object] = {"endpoint": description.name, "checks": checks}
+    scope = _mapping(status.get("session_scope")).get(description.name)
+    if isinstance(scope, dict):
+        report["session_scope"] = scope
+    return report

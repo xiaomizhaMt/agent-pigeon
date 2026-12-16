@@ -174,3 +174,9 @@ ANTIGRAVITY = MessageEndpoint(
     "antigravity", "Antigravity", _ONLINE, "sidecar", "antigravity_agentapi"
 )
 MESSAGE_ENDPOINTS = {spec.name: spec for spec in (CODEX, CLAUDE, ANTIGRAVITY)}
+MANAGED_ENDPOINTS = tuple(
+    name for name, spec in MESSAGE_ENDPOINTS.items()
+    if spec.supports(EndpointCapability.MANAGED_INSTALL)
+)
+
+MANAGED_PARTS = ("service", *MANAGED_ENDPOINTS)

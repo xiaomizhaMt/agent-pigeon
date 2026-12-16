@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from agent_context_hub.domain.endpoints import MANAGED_ENDPOINTS, MANAGED_PARTS
 from agent_context_hub.domain.message_routes import RouteError
 
 from .b_state import _save, _write, installation
@@ -73,6 +74,8 @@ def service_action(
 def disable(
     layout: StoreLayout, project: Path, part: str, tasks: WindowsTasks | None = None
 ) -> dict[str, Any]:
+    if part not in (*MANAGED_PARTS, "all"):
+        raise RouteError("invalid_input")
     if not layout.root.exists():
         return {"state": "not_installed"}
     project_text = str(project.resolve())
@@ -86,7 +89,7 @@ def disable(
                 known.add(value["project"])
         if not any(os.path.normcase(p) == os.path.normcase(project_text) for p in known):
             return {"state": "not_installed", "project": project_text, "data_preserved": True}
-        targets = ("codex", "claude", "service") if part == "all" else (part,)
+        targets = (*MANAGED_ENDPOINTS, "service") if part == "all" else (part,)
         # Refuse before disabling qualification, stopping service or changing the journal.
         if any(pending_entry_update(parts.get(target, {})) for target in targets):
             raise RouteError("entry_update_resume_required")

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import cast
 
 from agent_context_hub.adapters.message_rounds import obj
+from agent_context_hub.domain.endpoints import MANAGED_PARTS
 from agent_context_hub.domain.message_routes import RouteError
 
 from .b_state import source_command
@@ -255,7 +256,7 @@ def installation_view(layout: StoreLayout) -> dict[str, object]:
         parts = obj(value.get("parts"))
         applied = {
             key: obj(parts.get(key)).get("state") == "installed"
-            for key in ("service", "codex", "claude")
+            for key in MANAGED_PARTS
         }
         return {
             "state": "installed"
@@ -266,7 +267,7 @@ def installation_view(layout: StoreLayout) -> dict[str, object]:
             "parts": applied,
         }
     except OSError, ValueError, RouteError:
-        return {"state": "unmanaged", "parts": {"service": False, "codex": False, "claude": False}}
+        return {"state": "unmanaged", "parts": dict.fromkeys(MANAGED_PARTS, False)}
 
 
 def notice_callback(layout: StoreLayout) -> Callable[[str, str], None] | None:

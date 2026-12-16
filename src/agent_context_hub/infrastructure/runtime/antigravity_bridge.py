@@ -28,6 +28,7 @@ from agent_context_hub.endpoints.antigravity.reader import (
     NAME,
     AntigravityRecords,
     Metadata,
+    project_key,
     scope_tag,
 )
 
@@ -128,9 +129,11 @@ class AntigravityBridge:
         self._signal = asyncio.Event()
         self._messages: dict[str, float] = {}
 
-    def _session(self, key: str) -> RouteSession:
+    def _session(self, key: str, meta: Metadata | None = None) -> RouteSession:
         try:
-            meta = self.provider.metadata(key)
+            meta = meta or self.provider.metadata(key)
+            if meta.key != key:
+                raise RouteError("session_identity_unverified")
             path = self.provider.path(key)
             stat = path.stat()
             if path.is_symlink() or path.is_junction() or not path.is_file():
@@ -145,7 +148,7 @@ class AntigravityBridge:
                 NAME,
                 key,
                 key,
-                "antigravity:" + meta.project if meta.project else "client-projectless",
+                project_key(meta.project),
                 meta.directory,
                 generation,
                 str(path),
@@ -165,13 +168,20 @@ class AntigravityBridge:
         return await asyncio.to_thread(self._session, key)
 
     async def sessions(self) -> tuple[RouteSession, ...]:
-        result = []
-        for key in self.provider.enabled:
+        def discover() -> tuple[RouteSession, ...]:
+            result = []
             try:
-                result.append(await self.identify(key))
-            except RouteError:
-                continue
-        return tuple(result)
+                items = self.provider.inventory()
+            except (OSError, HubError):
+                return ()  # Other clients remain available while this index is busy.
+            for item in items:
+                try:
+                    result.append(self._session(item.key, item))
+                except RouteError:
+                    continue
+            return tuple(result)
+
+        return await asyncio.to_thread(discover)
 
     async def caller(
         self,
@@ -184,11 +194,14 @@ class AntigravityBridge:
             raise RouteError("caller_identity_unverified")
         proof = await asyncio.to_thread(self.identity.verify, port, self.port)
         session = await self.identify(key)
-        self.last_call = time.monotonic()
-        if not require_origin:
-            return CallerOrigin(session, "", "", "unknown")
         try:
+            if not require_origin:
+                if self.provider.enabled == "all_local":
+                    await asyncio.to_thread(evidence.verify_identity, session)
+                self.last_call = time.monotonic()
+                return CallerOrigin(session, "", "", "unknown")
             origin = await asyncio.to_thread(evidence.caller_origin, session)
+            self.last_call = time.monotonic()
         except HubError as exc:
             if exc.code == ErrorCode.SOURCE_UNSTABLE:
                 raise RouteError("antigravity_origin_busy") from exc

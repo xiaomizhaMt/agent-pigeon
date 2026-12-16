@@ -1,4 +1,4 @@
-"""Private replay of one enrolled conversation. No SQLite connection to live sources."""
+"""Private WAL replay for the local summary or one selected conversation."""
 
 import hashlib
 import os
@@ -85,8 +85,32 @@ def _capture(path: Path, dest: Path) -> bytes:
         return index
 
 
+def _checkpoint_copy(path: Path, dest: Path) -> None:
+    """Active WAL with no frames. Accept only a stable, completely checkpointed image."""
+    journal = Path(str(path) + "-journal")
+    wal = Path(str(path) + "-wal")
+    shm = Path(str(path) + "-shm")
+    with _pinned(path, shared=True) as main, _pinned(wal, shared=True) as log:
+        before = _state(main, path), _state(log, wal)
+        size, wal_size = before[0][2], before[1][2]
+        _stable(size >= 100 and wal_size in (0, 32) and not journal.exists())
+        if size > MAX_PAIR:
+            raise HubError(ErrorCode.SNAPSHOT_LIMIT)
+        _stable(os.read(main, 20)[18:20] == b"\x02\x02")
+        with _pinned(shm, shared=True) as index:
+            identity = _state(index, shm)
+            header = _index(index)
+            _stable(struct.unpack_from("<I", header, 16)[0] == 0)
+            prefix = _copy_digest(log, wal_size, None)
+            content = _copy_digest(main, size, dest)
+            _stable(content == _copy_digest(main, size, None))
+            _stable(prefix == _copy_digest(log, wal_size, None))
+            _stable(identity == _state(index, shm) and header == _index(index))
+            _stable(before == (_state(main, path), _state(log, wal)) and not journal.exists())
+
+
 @contextmanager
-def conversation_snapshot(path: Path, key: str) -> Iterator[sqlite3.Connection]:
+def conversation_snapshot(path: Path, key: str | None) -> Iterator[sqlite3.Connection]:
     """SQLite replays the WAL in a private directory; it owns all frame validation."""
     from .snapshot import snapshot
 
@@ -94,16 +118,18 @@ def conversation_snapshot(path: Path, key: str) -> Iterator[sqlite3.Connection]:
         os.name != "nt"
         or not path.is_absolute()
         or path.drive.startswith("\\\\")
-        or path.name != key + ".db"
-        or path.parent.name != "conversations"
+        or (key is None and (
+            path.name != "conversation_summaries.db" or path.parent.name != "antigravity"
+        ))
+        or (key is not None and (path.name != key + ".db" or path.parent.name != "conversations"))
         or any(p.is_symlink() or p.is_junction() for p in (path, *path.parents))
     ):
         raise HubError(ErrorCode.PATH_UNAVAILABLE)
     try:
-        if str(uuid.UUID(key)) != key:
+        if key is not None and str(uuid.UUID(key)) != key:
             raise HubError(ErrorCode.PATH_UNAVAILABLE)
         wal = Path(str(path) + "-wal")
-        if not wal.exists() or wal.stat().st_size <= 32:
+        if not wal.exists():
             with snapshot(path) as db:
                 yield db
             return
@@ -117,6 +143,11 @@ def conversation_snapshot(path: Path, key: str) -> Iterator[sqlite3.Connection]:
         private.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="conversation-", dir=private) as folder:
             dest = Path(folder) / "view.db"
+            if wal.stat().st_size <= 32:
+                _checkpoint_copy(path, dest)
+                with snapshot(dest) as db:
+                    yield db
+                return
             source = _capture(path, dest)
             with closing(
                 sqlite3.connect(

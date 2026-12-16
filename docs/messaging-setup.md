@@ -30,6 +30,24 @@ plan 只读查看当前程序、代码和配置，返回组件的 `plan_sha256`�
 
 服务首次安装使用 disabled 原生资格。两端安装完成后，按[升级复查流程](messaging-upgrades.md)核对并应用当前组合的正式资格；不能仅改一个 qualified=true 跳过核对。各端 MCP 配置均完成后，只需正常退出并重开两端一次。用状态核对加载、接收端和独立服务，不必发测试任务、粘贴准备标记或新建对话。
 
+### 从预览文件应用
+
+可以把一次预览保存在仓库外。以下示例为 Codex 安装，换组件时请分别保存计划。
+
+```powershell
+$PlanFile = Join-Path $env:TEMP ("pigeon-" + [guid]::NewGuid() + ".json")
+$Plan = & $ProjectPython -B -X utf8 scripts/run_hub.py plan --project . --part codex --json --out $PlanFile | ConvertFrom-Json
+$Plan | ConvertTo-Json -Depth 32
+```
+
+核对计划中的项目、组件、路径和改动，再使用该次预览的哈希。自定义数据目录时，两个命令都要在子命令前指定同一 `--store`。
+
+```powershell
+& $ProjectPython -B -X utf8 scripts/run_hub.py enable --plan-file $PlanFile --expect-plan $Plan.plan_sha256 --apply
+```
+
+使用 `--plan-file` 时不再传项目、组件、通知、作用域或名称参数。安装器只复用选项，会重新核对现场并重建计划。文件不匹配、计划变化或安装归属冲突时停止。原来的显式参数写法仍可用。旧客户端条目同时需要改名和迁移启动目录时，先按原目录设置完成改名，再单独预览目录更新。
+
 ## 配置与数据
 
 默认复用 `~/.agent-context-hub`。可在子命令前显式传入 `--store` 指定其他仓库外目录；全程使用同一个 store。配置、资格、安装状态都是该目录内的产品文件，运行只使用 objects/manifests/tmp/backups/logs/drafts 等标准目录，不扫描其下的开发资料。

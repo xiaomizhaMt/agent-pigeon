@@ -121,8 +121,9 @@ class LocalInventory:
         identifiers: set[str] = set()
         doc_ok = True
         try:
-            self._watch(self.projects.codex_state, "codex")
-            document = self.projects._read(self.projects.codex_state)
+            state_path = self.projects.codex_state
+            self._watch(state_path, "codex")
+            document = self.projects._read(state_path)
             assigned = document.child("thread-project-assignments")
             outside = document.child("projectless-thread-ids")
             projects = document.child("local-projects")
@@ -401,5 +402,3 @@ class LocalInventory:
 
     async def inventory(self, timeout: float = 1.0) -> InventoryRead:
         return await finish_io(lambda: LocalInventory(self.projects, self.scopes)._read(timeout))
-
-

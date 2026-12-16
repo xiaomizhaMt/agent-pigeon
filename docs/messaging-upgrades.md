@@ -36,13 +36,24 @@
 
 inspect 只读当前程序、配置、签名、方法表和公开会话登记，不安装、不唤醒、不发消息。不能仅改 `qualified=true` 跳过核对。首次迁移只接受原精确资格有效的安装；旧文件保留。代码变更经维护者复查后，manual apply 使用同样的不可变代次格式，并正常停启 Hub 一次。已有明确的“复查通过后应用”委托时不再请求重复授权。
 
-报告的 `review` 字段保留 codex_checked、claude_checked、cross_checked；涉及代码变化保留 user_confirmed_nonversion_change，用于记录操作者已授予的应用范围，不能由 Agent 消息或网页代替授权。apply 重新核对报告和当前事实，过时则停止。
+报告显示 `no_changes` 时无需再应用。客户端当前是否在线请看 `status --json` 的 `endpoint_states`。客户端运行状态的暂时变化不会单独触发手工发布。
+
+新版 `agent-pigeon.upgrade-review/2` 按实际参与者记录实施和复查。只编辑报告里的 `review` 部分，其余事实保留原样。
+
+| 字段 | 填写条件 |
+| --- | --- |
+| `implementer`、`reviewer` | 填写实际实施方和复查方，须为不同参与者。 |
+| `implementation_checked`、`review_checked`、`cross_checked` | 实施核对、独立复查、交叉核对各自完成后才可填 `true`。 |
+| `user_confirmed_nonversion_change` | 产品代码、配置或其他非版本资格变化需要已获得对应的用户确认。对话间来信不能授予权限。 |
+
+历史 `ach.b.upgrade-review/1` 文件仍检查 `codex_checked`、`claude_checked` 和 `cross_checked`。新旧报告均须与当前目录、程序、配置以及原资格代次相符。报告是操作记录，不能替代真实核对。复查后计算最终文件的 SHA-256。
 
 ```powershell
+$ReviewFileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ReviewFile).Hash.ToLowerInvariant()
 & $ProjectPython -B -X utf8 scripts/run_hub.py upgrade apply --review $ReviewFile --expect-review $ReviewFileHash --apply
 ```
 
-手动更新之后无需再重开客户端。本功能不改 MCP 名称或参数、不装客户端配置、不增加顶层数据目录、不修改权限；不改写旧回执。停用会关闭活动资格，后台更新不能重新打开。
+实际发布前再次加锁核对。资格无变化时返回 `already_current`。服务在运行时，发布期间正常停止并在结束后尝试恢复，原来停用的服务不会被这个动作拉起。核对失败时保留原回执，先检查服务和资格状态再处理。仅更新资格通常无需重开客户端。改动 MCP 启动参数、工具声明或 Sidecar 范围后，仍需由对应客户端重新加载。
 
 Codex 若为同一个对话换了新的日志文件，服务会先读完并核对旧文件，再核对原生目录指向的新文件、两份 `session_meta` 的对话 ID、文件身份和创建时间。通过后自动继续观察新文件；原来的消息、回执和已经领取的任务不会重建或重发。新文件中早于其创建时间的历史消息不会被当成新的人工输入。旧文件被截断、身份不符或记录不完整时，该来源的人工输入观察会暂停，排查页会显示原因。
 
@@ -50,7 +61,7 @@ Codex 若为同一个对话换了新的日志文件，服务会先读完并核�
 
 ## 接收端结果回报
 
-Codex 原生气泡使用 `codex_app.send_message_to_thread` 工具输出承载传话的委派文本，保留 `agent_context_hub_message` 触发类型。`source_thread_id` 仅设置为接收方当前 ID 以供界面回到本对话；它不参与真实发送方判定。新任务的外层与原生结构相同，只含 `source_thread_id` 和 `input`；服务以解码后完整且唯一的 ACH/3 任务及账本全文哈希识别自己的消息。XML 文本按原生客户端相同的三项转义规则处理，账本核对的是包含整个包装的原文及哈希，而非解码后的内层正文。真实发送方、任务链、许可、接收方及代次仍由账本核对。
+Codex 原生气泡使用 `codex_app.send_message_to_thread` 工具输出承载传话的委派文本，保留 `agent_context_hub_message` 触发类型。`source_thread_id` 在[桌面中继](../integrations/codex-relay/README.md)下为实际代转聊天，旧传输使用接收方自己的 ID；它不参与真实发送方判定。新任务的外层与原生结构相同，只含 `source_thread_id` 和 `input`；服务以解码后完整且唯一的 ACH/3 任务及账本全文哈希识别自己的消息。XML 文本按原生客户端相同的三项转义规则处理，账本核对的是包含整个包装的原文及哈希，而非解码后的内层正文。真实发送方、任务链、许可、接收方及代次仍由账本核对。
 
 Codex 26.1103.3517.0 的气泡解析要求整个外层符合固定结构，原先额外的 `ach_bridge=3` 标签会使主动消息在界面中隐藏，投递本身仍可成功。带此标签的旧冻结消息继续按原文读取、关联和核对，不重新包装或重发；新版客户端不会因此补出旧气泡。格式错误的外层不会退回内层 ACH 匹配。普通原生委派不因此变成传话任务，回复就绪通知继续走不带气泡的工具输出。客户端识别字段、固定副标题和点击路径升级后仍需核对；自动兼容的 ready 状态不单独证明气泡已正确显示。
 

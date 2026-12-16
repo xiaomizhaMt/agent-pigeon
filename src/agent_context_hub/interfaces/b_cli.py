@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from agent_context_hub.domain.endpoints import MANAGED_PARTS
+
 
 def run_service(args: argparse.Namespace) -> int:
     import asyncio
@@ -43,10 +45,10 @@ def run_service(args: argparse.Namespace) -> int:
 def add_commands(actions: Any) -> None:
     for name in ("plan", "enable"):
         child = actions.add_parser(name)
-        child.add_argument("--project", type=Path, default=Path.cwd())
-        child.add_argument("--part", choices=("service", "codex", "claude"), default="service")
-        child.add_argument("--claude-scope", choices=("user", "local"), default="user")
-        child.add_argument("--notifications", choices=("on", "off"), default="on")
+        child.add_argument("--project", type=Path)
+        child.add_argument("--part", choices=MANAGED_PARTS)
+        child.add_argument("--claude-scope", choices=("user", "local"))
+        child.add_argument("--notifications", choices=("on", "off"))
         child.add_argument("--server-name", choices=("agent_pigeon", "agent_context_hub_b"))
         child.add_argument(
             "--codex-cwd",
@@ -57,6 +59,7 @@ def add_commands(actions: Any) -> None:
         if name == "plan":
             child.add_argument("--out", type=Path)
         if name == "enable":
+            child.add_argument("--plan-file", type=Path, help="复用预览参数，仍需核对计划哈希")
             child.add_argument("--apply", action="store_true")
             child.add_argument("--expect-plan", required=True)
     for name in ("status", "check"):
@@ -76,7 +79,7 @@ def add_commands(actions: Any) -> None:
             child.add_argument("--expect-plan", required=True)
     child = actions.add_parser("disable")
     child.add_argument("--project", type=Path, default=Path.cwd())
-    child.add_argument("--part", choices=("service", "codex", "claude", "all"), required=True)
+    child.add_argument("--part", choices=(*MANAGED_PARTS, "all"), required=True)
     child.add_argument("--apply", action="store_true")
     service = actions.add_parser("service")
     service.add_argument("service_action", choices=("start", "stop", "restart", "status", "run"))
@@ -118,29 +121,29 @@ def dispatch(args: argparse.Namespace) -> int:
         else:
             result = wake.disable(layout)
     elif args.b_action in ("plan", "enable"):
+        if args.b_action == "enable" and not args.apply:
+            raise RouteError("apply_flag_required")
         try:
-            value = (
-                life.resume_or_plan(
-                    layout,
-                    args.project,
-                    args.part,
-                    args.claude_scope,
-                    args.expect_plan,
-                    notifications=args.notifications == "on",
-                    server_name=args.server_name,
-                    codex_cwd=args.codex_cwd,
-                )
-                if args.b_action == "enable"
-                else life.plan(
-                    layout,
-                    args.project,
-                    args.part,
-                    args.claude_scope,
-                    notifications=args.notifications == "on",
-                    server_name=args.server_name,
-                    codex_cwd=args.codex_cwd,
-                )
-            )
+            if args.b_action == "enable" and args.plan_file is not None:
+                if any(v is not None for v in (
+                    args.project, args.part, args.claude_scope, args.notifications,
+                    args.server_name, args.codex_cwd,
+                )):
+                    raise RouteError("plan_options_conflict")
+                value = life.resume_from_file(layout, args.plan_file, args.expect_plan)
+            else:
+                options: dict[str, Any] = {
+                    "project": args.project or Path.cwd(),
+                    "part": args.part or "service",
+                    "scope": args.claude_scope or "user",
+                    "notifications": args.notifications != "off",
+                    "server_name": args.server_name,
+                    "codex_cwd": args.codex_cwd,
+                }
+                if args.b_action == "enable":
+                    value = life.resume_or_plan(layout, expected=args.expect_plan, **options)
+                else:
+                    value = life.plan(layout, **options)
         except RouteError as error:
             if error.code != "name_migration_required_first":
                 raise
@@ -160,8 +163,6 @@ def dispatch(args: argparse.Namespace) -> int:
             )
             return 2
         if args.b_action == "enable":
-            if not args.apply:
-                raise RouteError("apply_flag_required")
             result = life.apply_plan(layout, value, args.expect_plan)
         else:
             result = value
@@ -179,16 +180,24 @@ def dispatch(args: argparse.Namespace) -> int:
         if args.upgrade_action == "apply":
             if not args.apply or not args.review or (not args.expect_review):
                 raise RouteError("review_and_apply_required")
-            raw = args.review.read_bytes()
-            result = life.apply_upgrade(layout, json.loads(raw), args.expect_review, raw)
+            from agent_context_hub.infrastructure.runtime.lifecycle_files import json_doc
+
+            try:
+                raw = args.review.read_bytes()
+                report = json_doc(raw)
+            except (ValueError, OSError) as error:
+                raise RouteError("review_changed") from error
+            result = life.apply_upgrade(layout, report, args.expect_review, raw)
         else:
             result = life.inspection(layout)
             if args.upgrade_action == "report":
+                changed = result["changes"]
                 result = {
-                    "state": "review_required",
-                    "summary": "Agent Pigeon 升级适配请求："
-                    + ", ".join(result["changes"])
-                    + "。请核对两端版本和协议，版本差异经复查后更新资格；其他变化先向用户确认。",
+                    "state": result["state"],
+                    "summary": (
+                        "待核对的变化包括 " + ", ".join(changed)
+                        if changed else "检查未发现变化。各端的实际连接请查看 status。"
+                    ),
                     "inspection": result,
                 }
     else:

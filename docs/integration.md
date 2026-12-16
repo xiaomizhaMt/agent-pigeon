@@ -4,7 +4,7 @@
 
 ## MCP
 
-各客户端分别通过一个标准输入输出 MCP 进程连接同一个本机服务。Antigravity 为实验性接入，配置细节见 [Antigravity 接入](antigravity.md)。
+各客户端分别通过一个标准输入输出 MCP 进程连接同一个本机服务。配置 Antigravity 的会话范围和接收组件，详见 [Antigravity 接入](antigravity.md)。
 
 ~~~text
 scripts/run_hub.py mcp --messaging-endpoint codex
@@ -28,6 +28,12 @@ scripts/run_hub.py mcp --messaging-endpoint antigravity
 - 不带 `--messaging-endpoint` 启动 `mcp` 时，进程会报错退出：早期版本的上下文工具已经移除。
 - 客户端里的 MCP 条目名为 `agent_pigeon`。旧版条目名为 `agent_context_hub_b`。核对调用时使用工具短名，因此仍能识别旧记录。
 - 新的工具说明要等客户端正常重载 MCP 以后才显示。已经加载的旧进程不会因为服务重启被替换。
+
+## 会话范围与运行状态
+
+用 `endpoint check <端名> --json` 或 `status --json` 核对当前 Hub。已启用传话时，`session_scope` 显示 `local_discovery`（自动发现）、`registered_ids`（指定会话并返回数量）或 `disabled`（关闭）。状态摘要不包含会话名单。只在需要具体目标时调用 `list_message_peers`。
+
+声明支持、当前连接和实际回执分别核对。有人在目标应用中新建对话，不意味着它已经在本机索引中出现。等待客户端保存记录后再查目录即可，无需重复发任务。
 
 ## 本机 HTTP 接口
 

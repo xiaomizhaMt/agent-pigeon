@@ -1169,12 +1169,14 @@ function endpointSection() {
     return section;
   }
   const current = (model.status.upgrade && model.status.upgrade.endpoints) || {};
-  section.append(h("ul", { class: "rows" }, endpoints.map((item) => endpointRow(item, current[item.name]))));
+  const scopes = model.status.session_scope || {};
+  section.append(h("ul", { class: "rows" }, endpoints.map((item) =>
+    endpointRow(item, current[item.name], scopes[item.name]))));
   section.append(h("p", { class: "hint" }, "逐项检查一个端：", h("code", { text: `${RUN_COMMAND} endpoint check <名称>` })));
   return section;
 }
 
-function endpointRow(item, current) {
+function endpointRow(item, current, scope) {
   const capabilities = Array.isArray(item.capabilities) ? item.capabilities : [];
   const [level, tone] = SUPPORT_LEVEL[item.support_level] || ["部分能力", "plain"];
   const messaging = capabilities.includes("accept_tasks") || capabilities.includes("originate_tasks");
@@ -1184,6 +1186,12 @@ function endpointRow(item, current) {
       h("div", { class: "row-title" }, badge(level, tone), h("strong", { text: item.display_name || item.name }),
         h("code", { class: "field-name", text: item.name })),
       h("div", { class: "row-sub", text: `声明的能力：${declared || "没有"}` }),
+      scope?.mode === "registered_ids" ? h("div", { class: "row-sub",
+        text: `当前 Hub 已登记 ${scope.registered_count} 个会话。已有 ID 可重复使用，新 ID 需单独登记。`,
+      }) : scope?.mode === "disabled"
+        ? h("div", { class: "row-sub", text: "此 Hub 尚未启用该端的会话访问。" })
+        : scope?.mode === "local_discovery"
+        ? h("div", { class: "row-sub", text: "自动发现并核验本机对话，无需逐个登记。" }) : null,
       h("div", { class: "row-sub" }, "当前状态：", endpointNow(current, messaging))));
 }
 

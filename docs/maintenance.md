@@ -8,6 +8,12 @@
 
 下面的 `$ProjectPython` 指 [环境说明](environment.md) 里那个环境的 Python 绝对路径，命令在仓库目录下运行。
 
+## 日常排查
+
+1. 在使用插件的同一个数据目录运行 `status --json`。先看 `service`，再看当前实例的 `endpoint_states` 和 `session_scope`。服务停止时，落盘的旧升级记录仅供回溯。
+2. 如果只有一个端无法收件，用 `endpoint check <端名> --json` 看具体原因。Antigravity 自动发现只需设置一次。已有聊天突然消失时先核对 MCP、Sidecar 和 Hub 是否指向同一个目录，详见[会话范围](antigravity.md#选择会话范围)。
+3. `upgrade report` 返回 `no_changes` 时，优先排查客户端连接。如果确有产品代码或配置变化，再查看[升级说明](messaging-upgrades.md#代码适配与手动恢复)。不要把现有请求换个键再发。
+
 ## 一览
 
 | 工具 | 用途 | 会改什么 | 有没有预览 | 说明 |
@@ -17,7 +23,7 @@
 | `service status` | 看后台服务 | 不改 | 不需要 | [安装与服务](messaging-setup.md#独立后台服务) |
 | `service restart` | 重启后台服务 | 停止再启动服务 | **没有**。它核对后台任务确实属于本产品，然后直接停启 | [安装与服务](messaging-setup.md#独立后台服务) |
 | `upgrade report` / `inspect` | 产品代码或配置变化后，查看和导出当前事实 | 不改；`inspect --out` 会写出一份审阅文件 | 它们本身就是预览 | [客户端升级后的核对](messaging-upgrades.md#代码适配与手动恢复) |
-| `upgrade apply` | 发布新的兼容资格 | 资格记录；正常停启服务一次 | 有，凭审阅文件的哈希 | 同上 |
+| `upgrade apply` | 发布新的兼容资格 | 有变化时更新资格，原本运行的服务会重启 | 有，凭审阅文件的哈希 | 同上 |
 | `verify <snapshot>` | 核对一份原文快照的完整性 | 不改 | 不需要 | [原文与上下文回看](archives.md#校验与恢复) |
 | `history tables` / `history export` | 只读导出早期版本留下的旧表 | 不改 | 不需要 | [兼容与旧内容](legacy.md#旧数据的只读导出) |
 | `human_repair plan` / `apply` | 仓库文件夹移动以后，修复某个 Codex 对话的人工输入观察 | `plan` 只写出预览文件；`apply` 改读取位置和链成员登记 | 有，凭预览文件的哈希 | 本文下一节 |

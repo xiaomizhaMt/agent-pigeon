@@ -23,7 +23,7 @@ from agent_context_hub.infrastructure.runtime.route_profiles import RouteProfile
 from agent_context_hub.infrastructure.storage.message_receivers import MessageReceivers
 
 from .messages import message
-from .session_messages_http import session_message_routes
+from .session_messages_http import session_message_routes, session_scope
 
 
 class SessionInput(BaseModel):
@@ -240,6 +240,8 @@ def create_app(
             "generation": generation,
             "store_directory": store_directory,
             "compatibility_generation": compatibility.get("generation"),
+            "endpoint_states": compatibility.get("endpoints", {}),
+            "session_scope": session_scope(session_messaging),
             "background_capture": False,
             "pending": 0,
             "requests": 0,

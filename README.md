@@ -5,7 +5,7 @@
 <h1 align="center">Let your coding agents talk directly</h1>
 
 <p align="center">
-  <strong>Codex</strong> &nbsp;·&nbsp; <strong>Claude Code</strong> &nbsp;·&nbsp; <strong>Antigravity</strong> (experimental)<br>
+  <strong>Codex</strong> &nbsp;·&nbsp; <strong>Claude Code</strong> &nbsp;·&nbsp; <strong>Antigravity</strong><br>
   Exchange tasks and replies on one Windows PC and check earlier discussions on demand.
 </p>
 
@@ -33,7 +33,7 @@ Chats can belong to different projects or have no project at all. The Hub routes
 | --- | --- | --- |
 | [Codex](integrations/codex-relay/README.md) | The optional desktop relay delivers a native delegation bubble. Keep Codex open. The first line identifies the original sender. | With the relay enabled, the sending chat reads the reply by request ID. |
 | [Claude Code](docs/messaging-setup.md) | A receiver in the local Claude desktop session accepts tasks. | Claude can receive a reply-ready notice. An optional Stop hook can wake an idle session to read it. |
-| [Antigravity](docs/antigravity.md) · Experimental | Register the chat and run its Sidecar. An idle chat can start automatically. Busy chats wait. Expand **Message from System** to see the task. | The sending chat reads the reply by request ID. Conversation history is limited to indexed text. |
+| [Antigravity](docs/antigravity.md) | Select local chats or enable automatic discovery, then run the Sidecar. An idle chat can start automatically. Busy chats wait. Expand **Message from System** to see the task. | The sending chat reads the reply by request ID. Conversation history is limited to indexed text. |
 
 [Read conversation history](#read-conversation-history) · [Troubleshooting](#troubleshooting) · [Add an integration](#add-an-integration)
 
@@ -93,9 +93,9 @@ $ReviewFile = Join-Path $env:TEMP ("agent-pigeon-" + [guid]::NewGuid().ToString(
 & $ProjectPython -B -X utf8 scripts/run_hub.py upgrade inspect --json --out $ReviewFile
 ```
 
-Follow the [compatibility review procedure](docs/messaging-upgrades.md#代码适配与手动恢复). Check the paths, versions, and reported changes. The standard command checks the report's `codex_checked`, `claude_checked`, and `cross_checked` fields. Record only reviews that actually took place. Product code changes also require `user_confirmed_nonversion_change`.
+Follow the [compatibility review procedure](docs/messaging-upgrades.md#代码适配与手动恢复). Check the paths, versions, and reported changes. New reports name the implementer and a separate reviewer. Record only checks that actually took place. Changes to product code or configuration also require `user_confirmed_nonversion_change`.
 
-Once the review is complete, hash the reviewed file and apply it. This restarts the Hub. If the installed files or configuration have changed, repeat the inspection before applying.
+Once the review is complete, hash the reviewed file and apply it. Skip this step for `no_changes`. Applying a change restarts a running Hub. If the installed files or configuration have changed, repeat the inspection before applying.
 
 ```powershell
 $ReviewFileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ReviewFile).Hash.ToLowerInvariant()
@@ -106,7 +106,7 @@ $ReviewFileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ReviewFile).Hash
 
 **Codex desktop relay.** The optional [relay](integrations/codex-relay/README.md) requires a verified desktop account, matching Node.js and bridge components, and a dedicated Codex chat to forward tasks. This chat can be archived. Keep it separate from the target chat. The bubble's link points to the relay, so use the original receipt to identify the sender.
 
-**Antigravity.** Add the allowed lowercase conversation UUIDs to `antigravity_sessions` in the Hub configuration. Register the [MCP server and Sidecar](docs/antigravity.md) in Antigravity. Both must point to the same Hub. When using custom locations, pass matching absolute `--store` and `--config` paths. Unregistered chats remain unavailable.
+**Antigravity.** Set `antigravity_sessions` to `"all_local"` to include current and future local chats, or list individual lowercase conversation UUIDs. Register the [MCP server and Sidecar](docs/antigravity.md) in Antigravity. Both must point to the same Hub. When using custom locations, pass matching absolute `--store` and `--config` paths. Omit this setting or use an empty list to disable access.
 
 ### Check readiness
 

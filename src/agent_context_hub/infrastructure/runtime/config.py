@@ -6,6 +6,7 @@ from agent_context_hub.adapters.projects import windows_directory
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.models import ProjectKey
 from agent_context_hub.domain.native_hooks import HookScope
+from agent_context_hub.endpoints.antigravity.reader import SessionScope
 
 from .desktop_relay import DesktopRelay
 from .values import integer, mapping, sequence, string
@@ -26,7 +27,7 @@ class Settings:
     messaging_profiles: Path | None = None
     messaging_compatibility: Path | None = None
     messaging_codex_relay: DesktopRelay | None = None
-    antigravity_sessions: tuple[str, ...] = ()
+    antigravity_sessions: SessionScope = ()
 
     def __post_init__(self) -> None:
         if any(
@@ -160,6 +161,7 @@ def load_settings(
             raise HubError(ErrorCode.CONFIGURATION)
         manifest = Path(string(acceptance["manifest"])) if acceptance else None
         manifest_hash = string(acceptance["sha256"]) if acceptance else None
+        ag_scope = values.get("antigravity_sessions", [])
         return Settings(
             chosen,
             chosen_port,
@@ -178,7 +180,8 @@ def load_settings(
             if values.get("messaging_compatibility")
             else None,
             DesktopRelay.parse(values.get("messaging_codex_relay")),
-            tuple(string(x) for x in sequence(values.get("antigravity_sessions", []))),
+            "all_local" if ag_scope == "all_local"
+            else tuple(string(x) for x in sequence(ag_scope)),
         )
     except (OSError, ValueError, KeyError, TypeError, HubError) as exc:
         raise HubError(ErrorCode.CONFIGURATION) from exc

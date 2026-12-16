@@ -14,6 +14,7 @@ from agent_context_hub.adapters.route_envelope import canonical, digest
 from agent_context_hub.application.archives import ArchiveService
 from agent_context_hub.application.message_route_ports import TaskKeys, TaskPageSelector
 from agent_context_hub.application.session_messaging import SessionMessaging
+from agent_context_hub.domain.endpoints import MANAGED_PARTS, MESSAGE_ENDPOINTS
 from agent_context_hub.domain.endpoints import EndpointCapability as Cap
 from agent_context_hub.domain.errors import HubError
 from agent_context_hub.domain.message_routes import (
@@ -104,6 +105,26 @@ def page_values[T](
     return values[start:end], cursor_encode({"signature": stamp, "start": end}) if end < len(
         values
     ) else None
+
+
+def session_scope(service: SessionMessaging | None) -> dict[str, dict[str, object]]:
+    """Report the scope loaded by this Hub without disclosing IDs or chat titles."""
+    if service is None:
+        return {}
+    extension = getattr(service.transport, "extension", None)
+    scopes: dict[str, dict[str, object]] = {}
+    for name, profile in MESSAGE_ENDPOINTS.items():
+        if profile.transport == "sidecar":
+            keys = extension.provider.enabled if extension and extension.name == name else ()
+            if keys == "all_local":
+                scopes[name] = {"mode": "local_discovery"}
+            elif keys:
+                scopes[name] = {"mode": "registered_ids", "registered_count": len(keys)}
+            else:
+                scopes[name] = {"mode": "disabled"}
+        else:
+            scopes[name] = {"mode": "local_discovery"}
+    return scopes
 
 
 def session_message_routes(
@@ -312,6 +333,10 @@ def session_message_routes(
                 ),
                 "blocked": sum(t.state in ("unknown", "blocked", "budget_paused") for t in own),
             }
+            # Only file-backed clients have a separate permission observation.
+            # Reopening a live sidecar index once per row can mix generations.
+            if registered and registered.record_provider is not None:
+                continue
             try:
                 current = await engine.directory.identify(str(row["session_id"]))
                 if current.generation == row["runtime_generation"]:
@@ -343,6 +368,7 @@ def session_message_routes(
             "installed_projects": list(engine.directory.installed_projects()),
             "consent": "local_installation",
             "routing_scope": "all_local",
+            "session_scope": session_scope(engine),
             "messaging_enabled": bool(engine.directory.installed_projects()),
             "requires_confirmation": False,
             "qualification_configured": {
@@ -363,7 +389,7 @@ def session_message_routes(
             if receivers
             else {
                 "state": "unmanaged",
-                "parts": {"service": False, "codex": False, "claude": False},
+                "parts": dict.fromkeys(MANAGED_PARTS, False),
             },
             "service": {
                 "state": "running",

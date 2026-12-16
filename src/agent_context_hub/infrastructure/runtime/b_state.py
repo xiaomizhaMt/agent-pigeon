@@ -53,7 +53,9 @@ def installation(layout: StoreLayout) -> dict[str, Any]:
 def client_path(endpoint: str) -> Path:
     if endpoint == "codex":
         return Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "config.toml"
-    return Path.home() / ".claude.json"
+    if endpoint == "claude":
+        return Path.home() / ".claude.json"
+    raise RouteError("invalid_input")
 
 
 def codex_cwd_mode(part: str, mode: str | None) -> str | None:

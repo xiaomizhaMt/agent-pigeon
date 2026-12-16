@@ -114,6 +114,12 @@ def _identity(db: sqlite3.Connection, key: str) -> str:
     return str(entries[0][0])
 
 
+def verify_identity(session: RouteSession) -> None:
+    """A syntactically valid UUID is not evidence of a local chat."""
+    key = session.actor_id
+    read_stable(Path(session.source_path), lambda db: _identity(db, key), key=key)
+
+
 def _last(db: sqlite3.Connection) -> int:
     return int(db.execute("SELECT coalesce(max(idx),-1) FROM steps").fetchone()[0])
 

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from typing import Any, cast
 
+from agent_context_hub.domain.endpoints import MANAGED_ENDPOINTS, MANAGED_PARTS
 from agent_context_hub.domain.message_routes import RouteError
 
 from .b_state import (
@@ -158,7 +159,7 @@ def plan(
     codex_cwd: str | None = None,
 ) -> dict[str, Any]:
     project = project.resolve()
-    if not project.is_dir() or part not in ("service", "codex", "claude"):
+    if not project.is_dir() or part not in MANAGED_PARTS:
         raise RouteError("invalid_input")
     if server_name is not None and (part == "service" or server_name not in SERVER_NAMES):
         raise RouteError("invalid_server_name")
@@ -300,12 +301,47 @@ def resume_or_plan(
     )
 
 
+def resume_from_file(layout: StoreLayout, path: Path, expected: str) -> dict[str, Any]:
+    """Reuse only the reviewed options. Never install entries supplied by a file."""
+    try:
+        saved = json_doc(raw_file(path.resolve()))
+        part, resource = saved["part"], saved["resource"]
+        if (
+            saved.get("format") != "ach.b.lifecycle/1"
+            or saved.get("action") != "plan"
+            or saved.get("store") != str(layout.root)
+            or part not in MANAGED_PARTS
+            or not isinstance(resource, dict)
+            or type(saved.get("notifications")) is not bool
+            or not isinstance(saved.get("project"), str)
+            or not Path(saved["project"]).is_absolute()
+            or saved.get("plan_sha256") != expected
+            or plan_fingerprint(saved) != expected
+        ):
+            raise RouteError("installation_plan_changed")
+        scope = resource.get("scope", "user")
+        if scope not in ("user", "local"):
+            raise RouteError("invalid_input")
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise RouteError("installation_plan_changed") from error
+    current = resume_or_plan(
+        layout, Path(saved["project"]), part, scope, expected,
+        notifications=saved["notifications"], server_name=resource.get("server_name"),
+        codex_cwd=resource.get("codex_cwd"),
+    )
+    if current.get("plan_sha256") != expected or plan_fingerprint(current) != expected:
+        raise RouteError("installation_plan_changed")
+    return current
+
+
 def apply_plan(
     layout: StoreLayout, value: dict[str, Any], expected: str, *, tasks: WindowsTasks | None = None
 ) -> dict[str, Any]:
     if value.get("plan_sha256") != expected or plan_fingerprint(value) != expected:
         raise RouteError("installation_plan_changed")
     part = value["part"]
+    if part not in MANAGED_PARTS or value.get("store") != str(layout.root):
+        raise RouteError("installation_plan_changed")
     # Do not scan the store. Only standard initialization and named product files are used.
     layout.initialize()
     from .install_lock import InstallationLock
@@ -504,7 +540,7 @@ def status(layout: StoreLayout, *, tasks: WindowsTasks | None = None) -> dict[st
         "not_installed"
         if not parts
         else "installed"
-        if len(flags) == 3 and all(v == "installed" for v in flags)
+        if all(parts.get(k, {}).get("state") == "installed" for k in MANAGED_PARTS)
         else "disabled"
         if all(v == "disabled" for v in flags)
         else "partial_install"
@@ -534,7 +570,7 @@ def status(layout: StoreLayout, *, tasks: WindowsTasks | None = None) -> dict[st
         "state": status_name,
         "service": "unavailable",
     }
-    for endpoint in ("codex", "claude"):
+    for endpoint in MANAGED_ENDPOINTS:
         owned = parts.get(endpoint, {})
         if owned.get("state") in ("installed", "planned", "failed", "remove_failed"):
             result["installation"][endpoint].update(registration_status(owned, endpoint))
@@ -550,8 +586,15 @@ def status(layout: StoreLayout, *, tasks: WindowsTasks | None = None) -> dict[st
 
     try:
         reply = call(connection(layout), "/v1/status", timeout=2)
+        if not isinstance(reply, dict):
+            raise RouteError("service_unavailable")
         result["service"] = "running"
         result["service_status"] = reply
+        # The durable status file can predate the newest boot.
+        if isinstance(reply.get("endpoint_states"), dict):
+            result["endpoint_states"] = reply["endpoint_states"]
+        if isinstance(reply.get("session_scope"), dict):
+            result["session_scope"] = reply["session_scope"]
     except Exception:
         pass
     task = state.get("parts", {}).get("service", {})
@@ -575,25 +618,38 @@ def inspection(layout: StoreLayout) -> dict[str, Any]:
         current_generation.value() if current_generation else json_doc(raw_file(baseline_path))
     )
     changes = []
-    if baseline.get("binaries") != facts["binaries"] or baseline.get("resources", {}) != facts.get(
-        "resources", {}
-    ):
+    proposed = facts["generation"]
+    if not current_generation or not baseline.get("enabled"):
+        changes.append("activation")
+    if any(baseline.get(k) != proposed.get(k) for k in (
+        "binaries", "installed_desktops", "resources",
+    )):
         changes.append("versions_paths_hashes")
-    if baseline.get("installed_desktops", {}) != facts.get("installed_desktops", {}):
-        if "versions_paths_hashes" not in changes:
-            changes.append("versions_paths_hashes")
-    if baseline.get("code_files") != facts["code_files"]:
+    if any(baseline.get(k) != proposed.get(k) for k in (
+        "code_root", "code_files", "code_identities",
+    )):
         changes.append("product_code")
+    if baseline.get("config_sha256") != proposed.get("config_sha256"):
+        changes.append("configuration")
+    # Capability observations (e.g. an idle client versus the active desktop relay)
+    # belong to the running guard. They alone never require a republish.
+    if not changes and any(
+        baseline.get(k) != proposed.get(k)
+        for k in baseline.keys() | proposed.keys() if k not in {"endpoint_states", "origin"}
+    ):
+        changes.append("qualification")
     candidate: dict[str, Any] = {
-        "format": "ach.b.upgrade-review/1",
-        "state": "review_required",
+        "format": "agent-pigeon.upgrade-review/2",
+        "state": "review_required" if changes else "no_changes",
         "store": str(layout.root),
         "baseline_sha256": file_digest(baseline_path) if baseline_path.exists() else None,
         "facts": facts,
         "changes": changes,
         "review": {
-            "codex_checked": False,
-            "claude_checked": False,
+            "implementer": "",
+            "reviewer": "",
+            "implementation_checked": False,
+            "review_checked": False,
             "cross_checked": False,
             "user_confirmed_nonversion_change": False,
         },
@@ -602,13 +658,35 @@ def inspection(layout: StoreLayout) -> dict[str, Any]:
     return candidate
 
 
+def _review_complete(report: dict[str, Any]) -> bool:
+    review = report.get("review")
+    if not isinstance(review, dict) or review.get("cross_checked") is not True:
+        return False
+    if report.get("format") == "ach.b.upgrade-review/1":
+        return all(review.get(k) is True for k in ("codex_checked", "claude_checked"))
+    if report.get("format") != "agent-pigeon.upgrade-review/2":
+        return False
+    # Record the actual two participants without prescribing a vendor or granting rights.
+    if not all(review.get(k) is True for k in ("implementation_checked", "review_checked")):
+        return False
+    names = (review.get("implementer"), review.get("reviewer"))
+    return (
+        all(isinstance(n, str) and n.isprintable() and 0 < len(n.strip()) <= 128 for n in names)
+        and len({" ".join(str(n).casefold().split()) for n in names}) == 2
+    )
+
+
 def apply_upgrade(
     layout: StoreLayout, report: dict[str, Any], expected: str, raw: bytes
 ) -> dict[str, Any]:
-    if sha(raw) != expected or report.get("store") != str(layout.root):
+    if (
+        not isinstance(report, dict)
+        or sha(raw) != expected or report.get("store") != str(layout.root)
+        or json_doc(raw) != report
+    ):
         raise RouteError("review_changed")
     review = report.get("review", {})
-    if not all(review.get(k) is True for k in ("codex_checked", "claude_checked", "cross_checked")):
+    if not _review_complete(report):
         raise RouteError("review_required")
     current = inspection(layout)
     if current["facts"] != report.get("facts") or current["baseline_sha256"] != report.get(
@@ -616,7 +694,7 @@ def apply_upgrade(
     ):
         raise RouteError("upgrade_inspection_stale")
     if (
-        "product_code" in current["changes"]
+        set(current["changes"]).intersection({"product_code", "configuration", "qualification"})
         and review.get("user_confirmed_nonversion_change") is not True
     ):
         raise RouteError("nonversion_confirmation_required")
@@ -629,15 +707,28 @@ def apply_upgrade(
         state = installation(layout)
         if not all(
             state.get("parts", {}).get(k, {}).get("state") == "installed"
-            for k in ("service", "codex", "claude")
+            for k in MANAGED_PARTS
         ):
             raise RouteError("installation_incomplete")
-        service_action(layout, "stop")
-        facts = current["facts"]
         from .generation_lifecycle import publish_reviewed
+        from .qualification_generations import GenerationStore
 
-        generation_id = publish_reviewed(layout, facts, lock_held=True)
-        service_action(layout, "start")
+        facts = current["facts"]
+        previous = GenerationStore(layout).current()
+        if previous and not current["changes"]:
+            return {
+                "state": "already_current",
+                "generation": previous.identifier,
+                "client_restart_required": False,
+            }
+        running = service_action(layout, "status").get("state") == 4
+        if running:
+            service_action(layout, "stop")
+        try:
+            generation_id = publish_reviewed(layout, facts, lock_held=True)
+        finally:
+            if running:
+                service_action(layout, "start")
     return {
         "state": "qualification_updated",
         "generation": generation_id,
