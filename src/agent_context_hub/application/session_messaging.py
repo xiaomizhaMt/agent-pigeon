@@ -307,7 +307,7 @@ class SessionMessaging:
         try:
             sid = caller.session.session_id
             states = await self.ledger.reply_read_states(sid)
-            tasks = await self.ledger.tasks()
+            tasks: tuple[RouteTask, ...] | None = None
             groups = []
             untracked = 0
             for gid, (tracked, partial, complete) in states.items():
@@ -316,6 +316,8 @@ class SessionMessaging:
                 if not tracked:
                     untracked += 1
                     continue
+                if tasks is None:
+                    tasks = await self.ledger.tasks()
                 owned = tuple(
                     t
                     for t in tasks
