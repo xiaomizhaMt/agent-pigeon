@@ -13,7 +13,7 @@
 | 工具 | 用途 | 会改什么 | 有没有预览 | 说明 |
 | --- | --- | --- | --- | --- |
 | `status`、`check` | 看安装、服务和两端的状态 | 不改 | 不需要 | [安装与服务](messaging-setup.md#独立后台服务) |
-| `doctor` | 只读检查运行中的服务 | 不改 | 不需要 | [README](../README.md#开始使用) |
+| `doctor` | 只读检查运行中的服务 | 不改 | 不需要 | [中文使用说明](../README.zh-CN.md#开始使用) |
 | `service status` | 看后台服务 | 不改 | 不需要 | [安装与服务](messaging-setup.md#独立后台服务) |
 | `service restart` | 重启后台服务 | 停止再启动服务 | **没有**。它核对后台任务确实属于本产品，然后直接停启 | [安装与服务](messaging-setup.md#独立后台服务) |
 | `upgrade report` / `inspect` | 产品代码或配置变化后，查看和导出当前事实 | 不改；`inspect --out` 会写出一份审阅文件 | 它们本身就是预览 | [客户端升级后的核对](messaging-upgrades.md#代码适配与手动恢复) |

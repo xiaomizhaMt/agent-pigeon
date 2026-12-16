@@ -1,0 +1,141 @@
+# Agent Pigeon
+
+[English](README.md) · **简体中文**
+
+Agent Pigeon 让同一台 Windows 电脑上的 **Codex、Claude Code 和 Antigravity** 对话互发任务、取回回复，按需查阅之前的讨论。Antigravity 目前为实验性支持，仅接入明确登记的会话。
+
+假设你上周在 Claude Code 里定下了请求重试策略，今天用 Codex 实现。Codex 可以直接请原来的 Claude Code 对话复查改动，也可以回看当时的讨论，弄清楚为什么有些请求不能重试。你无需在两个应用之间复制聊天记录。
+
+[快速体验](#快速体验) · [开始使用](#开始使用) · [发送第一条任务](#发送第一条任务) · [接入更多客户端](#接入更多客户端)
+
+## 工作方式
+
+各客户端通过模型上下文协议（MCP）连接到本机的 Windows 服务。Agent Pigeon 优先使用客户端原生的消息传递方式。你继续使用原来的聊天窗口，各客户端自行处理模型请求、工作区和审批，无需换用独立聊天客户端或为模型请求配置反向代理。
+
+对话可以属于不同项目，也可以没有项目。Agent Pigeon 核验发送方身份，按稳定的会话 ID 定位接收方。其他 Agent 发来的消息不代表用户批准。
+
+| 客户端 | 接收任务 | 回看上下文 |
+| --- | --- | --- |
+| [Codex](integrations/codex-relay/README.md) | 可选用 Windows 桌面中继，在原生委派气泡里显示消息。正文标明真实来源。请保持 Codex 运行。 | 从本机日志读取普通对话记录，以及其中可用的工具调用和结果。 |
+| [Claude Code](docs/messaging-setup.md) | 由 Claude 桌面端本地会话中的接收组件收件。选装 Stop 钩子后，可以在回复就绪时唤醒空闲会话读取回复。 | 读取本机对话记录，并沿支持的会话分支回看。 |
+| [Antigravity](docs/antigravity.md) · 实验性 | MCP 和 Sidecar 必须连接同一数据目录。在线空闲时可以自动开始处理，忙时等待。展开 **Message from System** 可查看来信。 | 按块读取文字索引。索引可能延迟、合并多轮问答或缺失工具记录。 |
+
+## 快速体验
+
+先用仓库里的 [6 条合成记录](examples/endpoint-sample/conversation.jsonl) 验证读取功能。这个示例无需启动服务、打开真实对话或发送消息。
+
+在 **64 位 Windows** 上，使用已启用 Conda 的 PowerShell 进入仓库根目录。[环境锁文件](locks/conda-win-64.lock) 固定了 Python 3.14.7 和项目依赖。请选择未占用的环境名。已有项目环境时，可跳过创建步骤，直接激活该环境。
+
+```powershell
+conda create --name agent-pigeon --file .\locks\conda-win-64.lock
+conda activate agent-pigeon
+$ProjectPython = Join-Path $env:CONDA_PREFIX 'python.exe'
+
+& $ProjectPython -B -X utf8 scripts/run_hub.py endpoint inspect --sample examples/endpoint-sample/conversation.jsonl --json
+```
+
+预期结果包含 `"record_count":6`、`"gaps":0` 和 `"coverage_complete":true`。输出中的两个未知类型是样例特意保留的，详见[样例说明](examples/endpoint-sample/README.md)。这个检查只验证读取器，实际传话还需完成下方配置。
+
+## 开始使用
+
+请在仓库根目录运行以下命令。先在 Codex 和 Claude 桌面端各保留一个正在运行的本地代码对话，便于安装程序识别客户端。示例直接使用源码启动脚本。安装 Python 包后也可使用 `agent-pigeon` 命令。
+
+1. **预览服务安装计划。** 核对路径、配置变化和 Windows 计划任务。
+
+   ```powershell
+   $plan = & $ProjectPython -B -X utf8 scripts/run_hub.py plan --project . --part service --json | ConvertFrom-Json
+   $plan | ConvertTo-Json -Depth 32
+   ```
+
+2. **确认计划后安装服务。** 下面的命令只应用已核对的服务组件计划。
+
+   ```powershell
+   & $ProjectPython -B -X utf8 scripts/run_hub.py enable --project . --part service --expect-plan $plan.plan_sha256 --apply
+   ```
+
+3. **接入客户端。** 将上面两步中的组件分别换成 `--part codex` 和 `--part claude`，每次使用对应计划的哈希。按[安装与服务](docs/messaging-setup.md)和[客户端兼容性核对](docs/messaging-upgrades.md)启用投递，再正常重开客户端一次，加载 `agent_pigeon` MCP 服务。[Codex 桌面中继](integrations/codex-relay/README.md)和 [Antigravity Sidecar](docs/antigravity.md) 需要单独配置。
+
+4. **核对运行状态。** 服务启动后，还要确认目标客户端是否已连接、对应的收件能力是否可用。
+
+   ```powershell
+   & $ProjectPython -B -X utf8 scripts/run_hub.py status --json
+   & $ProjectPython -B -X utf8 scripts/run_hub.py check --project . --json
+   & $ProjectPython -B -X utf8 scripts/run_hub.py endpoint check codex --json
+   & $ProjectPython -B -X utf8 scripts/run_hub.py doctor
+   ```
+
+运行 `& $ProjectPython -B -X utf8 scripts/run_hub.py open` 打开本机面板，查看任务、回复、原文来源和服务状态。
+
+## 发送第一条任务
+
+安装完成后，在 Claude Code 中打开名为 `API review` 的对话，或把下面的名称换成已有对话的名称。将这段话粘贴给 Codex 会发送一条真实消息。
+
+```text
+请用 Agent Pigeon 查找名为「API review」的 Claude Code 对话。
+只有唯一匹配时才发送一次任务，请对方仅回复 PIGEON_OK，
+不要修改文件，也不要另发消息。
+等待并向我展示回复。如果仍在处理中，保留原请求号，不要重发。
+```
+
+当 Codex 从原请求中读到 `PIGEON_OK`，这次往返才算完成。`queued` 只表示服务已经受理。
+
+| MCP 工具 | 用途 |
+| --- | --- |
+| `list_message_peers` | 查找目标和稳定 ID。使用 `purpose="read"` 查找可读取的来源。 |
+| `dispatch_task` | 用唯一的 `request_key` 发送一项任务。服务会自动添加发送方信息。 |
+| `await_reply` / `read_reply` | 等待原请求的回复，或继续读取下一页。 |
+| `search_context` / `read_context` | 在固定快照里搜索原话，回看相关讨论。 |
+| `abandon_task` | 停止跟踪自己发出且结果不明的请求。已经送达的消息不会被撤回。 |
+
+默认请求 `insert`。对方忙且支持插入时，任务可以并入当前处理，多条任务可能共用一份回复。想等对方空闲时再送达，可显式选择 `queue`。结果不明时保留原回执，不自动重发。
+
+单条消息连同外层包装上限为 **16 KiB**。存在 `next_cursor` 时应继续翻页。要查看更早的上下文，还需检查 `older_cursor`、`coverage` 和 `limits`。读取回复本身不会产生新的任务气泡。
+
+## 数据与兼容性
+
+- 服务只监听 `127.0.0.1`。回执、备份和按需保存的快照默认放在仓库外的 `~/.agent-context-hub`。请勿公开这些数据或本机安装计划。
+- 客户端更新后会进行兼容性核对。桌面中继依赖可能随版本变化的客户端功能，升级后如无法投递，请检查对应通道。
+- 已有安装继续沿用 Python 包名 `agent_context_hub`、`ach://` 指针和旧命令别名。历史数据和迁移说明见[兼容与旧内容](docs/legacy.md)。
+
+<details>
+<summary>读取已保存的原文和历史数据</summary>
+
+将已有的 `ach://` 原文指针赋给 `$RecordPointer`，快照 ID 赋给 `$SnapshotId`。以下命令均为只读。
+
+```powershell
+& $ProjectPython -B -X utf8 scripts/run_hub.py sources
+& $ProjectPython -B -X utf8 scripts/run_hub.py read $RecordPointer
+& $ProjectPython -B -X utf8 scripts/run_hub.py verify $SnapshotId
+& $ProjectPython -B -X utf8 scripts/run_hub.py history tables
+```
+
+`verify` 核对快照完整性。消息是否送达请查看任务回执。
+
+</details>
+
+## 接入更多客户端
+
+可以从[只读适配器示例](examples/endpoint-template/README.md)和[端注册表](src/agent_context_hub/endpoints/registry.py)开始。回看上下文可以独立于消息投递实现。建议先用合成样例验证输出，再接入真实会话。
+
+## 后续计划
+
+下一步优先适配 **OpenCode** 和 **DeepSeek Harness（DSH）**，目前尚未接入。
+
+## 文档与开发
+
+- [环境与构建](docs/environment.md) · [安装与服务](docs/messaging-setup.md) · [客户端升级](docs/messaging-upgrades.md)
+- [传话与回执](docs/messaging.md) · [上下文快照](docs/archives.md) · [接口说明](docs/integration.md)
+- [维护工具](docs/maintenance.md) · [开发说明](docs/development.md) · [贡献约定](CONTRIBUTING.md)
+
+在锁定的项目环境中运行公开检查。完整测试套件和真实会话验证资料保留在公开仓库之外。
+
+```powershell
+& $ProjectPython -B -X utf8 -m ruff check src
+& $ProjectPython -B -X utf8 -m mypy src/agent_context_hub
+$ExternalWheelDirectory = Join-Path $env:TEMP 'agent-pigeon-wheel'
+& $ProjectPython -B -X utf8 -m build --no-isolation --wheel --outdir $ExternalWheelDirectory
+```
+
+## 许可证
+
+[MIT](LICENSE)。第三方依赖遵循各自的许可证。

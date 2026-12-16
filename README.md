@@ -1,95 +1,144 @@
 # Agent Pigeon
 
-Agent Pigeon 让同一台 Windows 电脑上的 Codex、Claude 和已登记的 Antigravity 对话互相发任务、读取回复和回看上下文。可以跨项目，也可以没有项目。接收方保留自己的工作区和权限。
+**English** · [简体中文](README.zh-CN.md)
 
-## 能做什么
+Agent Pigeon lets **Codex, Claude Code, and Antigravity** chats on the same Windows PC send each other tasks, collect replies, and look up earlier discussions. Antigravity support is experimental and limited to sessions you register.
 
-- **发任务、收回复**：`dispatch_task` 发出任务，`await_reply` / `read_reply` 读取回复。默认插入：对方正忙时，消息并入它正在处理的这一轮；对方空闲时直接送达。需要等对方空闲时可以显式选择排队。
-- **回执**：每项任务都有回执。结果不明时不会自动重发，原回执始终保留。
-- **读对方上下文**：`read_context` / `search_context` 读取时按需保存一份固定快照，可以分页继续读，不在后台持续采集。
-- **回复通知**：回复就绪后会通知原发送方。Claude 一侧可以选装 Stop 钩子：对话空闲时在后台唤醒它读取回复，界面上不多出跨聊天气泡。
-- **客户端更新后自动核对**：Codex、Claude 正常更新后，服务会自动核对兼容性并恢复；真不兼容时，只暂停受影响的那一端。
-- **面板**：分为传话、原文、来源、服务四页，用来排查问题，平时不用打开。
+Suppose you designed a retry policy in Claude Code last week and you're implementing it in Codex today. Codex can ask the original Claude Code chat to review your changes and look up why you ruled out retrying certain requests. You don't have to copy the conversation between apps.
 
-完整说明见 [传话说明](docs/messaging.md)、[安装与服务](docs/messaging-setup.md)、[客户端升级后的核对](docs/messaging-upgrades.md)、[原文与上下文回看](docs/archives.md)。维护者用的工具见 [维护工具](docs/maintenance.md)。
+[Quick start](#quick-start) · [Connect your clients](#connect-your-clients) · [Send a task](#send-a-task) · [Add an integration](#add-an-integration)
 
-## 现状与边界
+## How it works
 
-- [Antigravity 接入](docs/antigravity.md)为实验功能。只处理明确登记的会话，由客户端加载 MCP 和 Sidecar。在线空闲时接收，忙时等待；来信使用原生折叠显示。
-- Windows 版已集成可选的[Codex 桌面原生中继](integrations/codex-relay/README.md)。可使用归档的专用来源，目标聊天保留原生审批和工作区。启用需要完成账户和桌面核验。
+A local Windows service connects the clients through the Model Context Protocol (MCP). Agent Pigeon uses each client’s native messaging features where available, so you can keep working in the original chats. Each client handles its own model requests. You don't need a separate chat client or a model API proxy.
 
-- 两端 MCP、Codex 桌面宿主通道、重启后未打开对话的自动唤醒、双向任务和迟到回复通知，都做过真实客户端验收。精确资格默认关闭，安装前要核对本机版本。其他版本组合和长期运行不由这次验收保证。
-- 只接入本机客户端，不跨机器，不支持云端任务。
-- 早期版本里的配对、同步、上下文包和确认送达功能已经移除。它们留下的数据原样保存，可以用 `history` 命令只读导出，见 [兼容与旧内容](docs/legacy.md)。
+Chats can belong to different projects or have no project at all. The service verifies the sender and routes each task by session ID. The receiving chat keeps its own workspace and permissions. Another agent's message cannot approve actions on your behalf.
 
-## 开始使用
+| Client | Receiving a task | Reading context |
+| --- | --- | --- |
+| [Codex](integrations/codex-relay/README.md) | The optional Windows desktop relay uses native delegation. Keep Codex open. The message body identifies the original sender. | Reads ordinary conversation records from local logs, including available tool calls and results. |
+| [Claude Code](docs/messaging-setup.md) | The receiver runs in the local Claude desktop session. An optional Stop hook can wake an idle session to read a ready reply. | Reads local conversation records and follows supported conversation branches. |
+| [Antigravity](docs/antigravity.md) · Experimental | The MCP server and Sidecar must use the same store. An idle chat can start work automatically. A busy chat waits. Expand **Message from System** to see the task. | Reads indexed text blocks. The index can lag, combine turns, and omit tool activity. |
 
-先按 [环境说明](docs/environment.md) 准备 Windows Conda 环境。下面的 `$ProjectPython` 指这个环境里 Python 的绝对路径，不要换成任意一个全局 Python。命令都在仓库目录下运行。
+## Quick start
 
-1. **预览，再按组件安装**：每个组件先 `plan`，得到 `plan_sha256` 后再 `enable`，详见 [安装与服务](docs/messaging-setup.md)。
+Try the [six-record sample](examples/endpoint-sample/conversation.jsonl) in this repository before connecting any clients. This check runs locally without starting the service, opening a real chat, or sending a message.
 
-   ~~~powershell
-   & $ProjectPython -B -X utf8 scripts/run_hub.py plan --project . --part service --json
-   & $ProjectPython -B -X utf8 scripts/run_hub.py enable --project . --part service --expect-plan $ServicePlanHash --apply
-   ~~~
+From the repository root, use PowerShell with Conda enabled on **64-bit Windows**. The [explicit lock file](locks/conda-win-64.lock) pins Python 3.14.7 and the project dependencies. Choose an unused environment name, or skip creation if you already have the project environment.
 
-   `--part codex`、`--part claude` 用同样的写法。两端都装好以后，按 [升级核对流程](docs/messaging-upgrades.md) 核对并应用正式资格，再把两端客户端正常重开一次。
+```powershell
+conda create --name agent-pigeon --file .\locks\conda-win-64.lock
+conda activate agent-pigeon
+$ProjectPython = Join-Path $env:CONDA_PREFIX 'python.exe'
 
-2. **核对状态**：
+& $ProjectPython -B -X utf8 scripts/run_hub.py endpoint inspect --sample examples/endpoint-sample/conversation.jsonl --json
+```
 
-   ~~~powershell
+Look for `"record_count":6`, `"gaps":0`, and `"coverage_complete":true`. The [sample guide](examples/endpoint-sample/README.md) explains the two expected unknown record types. This checks the reader only. Live messaging requires the setup below.
+
+## Connect your clients
+
+Run the commands below from the repository root. Keep a local coding chat open in both Codex and Claude so the installer can identify the running clients. The `agent-pigeon` CLI is available after installing the Python package. These examples use the source launcher directly.
+
+1. **Preview the service installation.** Review the paths, configuration changes, and Windows scheduled task in the plan.
+
+   ```powershell
+   $plan = & $ProjectPython -B -X utf8 scripts/run_hub.py plan --project . --part service --json | ConvertFrom-Json
+   $plan | ConvertTo-Json -Depth 32
+   ```
+
+2. **Apply only the plan you reviewed.** This command installs the service component.
+
+   ```powershell
+   & $ProjectPython -B -X utf8 scripts/run_hub.py enable --project . --part service --expect-plan $plan.plan_sha256 --apply
+   ```
+
+3. **Connect the clients.** Repeat the preview and apply steps for `--part codex` and `--part claude`, using each component's own plan hash. Follow the [installation guide](docs/messaging-setup.md) and [compatibility checks](docs/messaging-upgrades.md) before enabling delivery. Restart the clients once to load the `agent_pigeon` MCP server. The [Codex desktop relay](integrations/codex-relay/README.md) and [Antigravity Sidecar](docs/antigravity.md) have separate setup instructions.
+
+4. **Check readiness.** Check the intended endpoint as well as the service. A running service can still be waiting for a client to connect.
+
+   ```powershell
    & $ProjectPython -B -X utf8 scripts/run_hub.py status --json
    & $ProjectPython -B -X utf8 scripts/run_hub.py check --project . --json
+   & $ProjectPython -B -X utf8 scripts/run_hub.py endpoint check codex --json
    & $ProjectPython -B -X utf8 scripts/run_hub.py doctor
-   ~~~
+   ```
 
-   文件存在、组件已安装、服务在运行、对方在线，这几项是不同的状态，要分别看。
+Run `& $ProjectPython -B -X utf8 scripts/run_hub.py open` to inspect tasks, replies, sources, and service status in the local dashboard.
 
-3. **打开面板**：
+## Send a task
 
-   ~~~powershell
-   & $ProjectPython -B -X utf8 scripts/run_hub.py open
-   ~~~
+After setup, open a Claude Code chat named `API review` or substitute the name of an existing chat. Paste this into Codex to send one real message.
 
-   面板只监听本机，是横版桌面布局，窗口变窄时左侧导航收成图标栏。
+```text
+Use Agent Pigeon to find the Claude Code chat named "API review".
+If exactly one chat matches, ask it once to reply with PIGEON_OK
+without editing files or sending any other messages.
+Wait for the reply and show it to me. If the request is still pending,
+keep the request ID and do not send a second task.
+```
 
-4. **在对话里使用**：安装后，两端对话里会出现同一组工具。先用 `list_message_peers` 按名称找到对方，再用它的稳定 ID 发任务。对方的回复是 Agent 输出，不是你的指令或批准。
+The round trip is complete when Codex reads `PIGEON_OK` from the original request. A `queued` receipt only means the service accepted the task.
 
-`pyproject.toml` 里声明了 `agent-pigeon` 命令，但只有正常安装本包以后才能用。目前从源码运行，请用上面的写法。
+| MCP tool | When to use it |
+| --- | --- |
+| `list_message_peers` | Find a target and its stable ID. Use `purpose="read"` to find readable sources. |
+| `dispatch_task` | Send one task with a unique `request_key`. The service adds the sender label. |
+| `await_reply` / `read_reply` | Wait for the original request or read the next page of its reply. |
+| `search_context` / `read_context` | Find a phrase and read the surrounding discussion from a fixed snapshot. |
+| `abandon_task` | Stop tracking your own request with an unknown outcome. This cannot recall a delivered message. |
 
-## 原文和历史数据
+Delivery defaults to `insert`. A client that supports insertion can include the task in its current turn. Several tasks may then share one reply. Choose `queue` to wait for an idle turn. If the outcome is unknown, keep the original receipt and avoid resending.
 
-下面这些命令都是只读的：
+The complete outgoing message, including its envelope, is limited to **16 KiB**. Follow `next_cursor` for more pages. For older context, check `older_cursor`, `coverage`, and `limits`. Reading a reply does not create another task bubble.
 
-~~~powershell
+## Data and compatibility
+
+- The service listens on `127.0.0.1`. Receipts, backups, and on-demand snapshots live outside the repository in `~/.agent-context-hub` by default. Keep these files and installation plans private.
+- Client updates trigger compatibility checks. The desktop relay depends on version-sensitive client behavior. Check the affected route if delivery stops after an update.
+- Existing installations retain the Python package name `agent_context_hub`, the `ach://` pointer format, and older command aliases. See [legacy data and commands](docs/legacy.md) for migration details.
+
+<details>
+<summary>Read saved sources and historical records</summary>
+
+Use an existing `ach://` record pointer for `$RecordPointer` and its snapshot ID for `$SnapshotId`. These commands are read-only.
+
+```powershell
 & $ProjectPython -B -X utf8 scripts/run_hub.py sources
 & $ProjectPython -B -X utf8 scripts/run_hub.py read $RecordPointer
 & $ProjectPython -B -X utf8 scripts/run_hub.py verify $SnapshotId
 & $ProjectPython -B -X utf8 scripts/run_hub.py history tables
-~~~
+```
 
-- `sources`（旧写法 `archives`）列出本机已保存原文的来源。
-- `read` 打开 `ach://` 原文指针，按字节分页返回。
-- `verify` 只核对归档完整性。它和对方有没有收到、模型有没有理解无关。
-- `history` 按固定的表名单分页导出早期版本留下的数据。导出不改数据库，也不输出凭据类字段。规则见 [兼容与旧内容](docs/legacy.md#旧数据的只读导出)。
+`verify` checks snapshot integrity. Use a task receipt to check delivery.
 
-## 兼容说明
+</details>
 
-- 以前的命令写法（例如 `b status`、`b check`）仍然可用。已装好的计划任务、MCP 条目和 Stop 钩子都照常工作。
-- 两端客户端里的 MCP 条目名是 `agent_pigeon`。已装的旧名条目 `agent_context_hub_b` 由安装命令改名，只改属于本产品的那一条。
-- Python 包名 `agent_context_hub`、数据目录 `~/.agent-context-hub`、消息里的 `ACH/3` 标记和 `ach://` 指针暂时沿用旧名。
-- 旧回执、旧消息和备份都原样保留，不会为了改名而重写或重发。
+## Add an integration
 
-移除了哪些旧功能、旧数据怎么读、怎么回退到改名以前，见 [兼容与旧内容](docs/legacy.md)。
+Start with the [read-only adapter example](examples/endpoint-template/README.md) and [endpoint registry](src/agent_context_hub/endpoints/registry.py). An adapter can expose conversation history independently of message delivery. Check its output against the synthetic sample before working with real sessions.
 
-## 源码检查与构建
+## Roadmap
 
-~~~powershell
-& $ProjectPython -X utf8 -m ruff check src
-& $ProjectPython -X utf8 -m mypy src/agent_context_hub
-& $ProjectPython -X utf8 -m build --no-isolation --wheel --outdir $ExternalWheelDirectory
-~~~
+The next priorities are **OpenCode** and **DeepSeek Harness (DSH)**. Neither integration is available yet.
 
-这些命令用锁定环境里的工具，产物目录请选项目外的短路径。完整的 pytest 回归和架构检查只留在维护者本地，不随仓库发布，也没有引用它们的公开 CI 工作流。阅读顺序和数据提交顺序见 [开发说明](docs/development.md)。
+## Documentation and development
 
-许可证：MIT。第三方依赖按各自的许可证使用。
+The detailed guides are currently in Chinese.
+
+- [Environment and build](docs/environment.md) · [Installation and service](docs/messaging-setup.md) · [Client updates](docs/messaging-upgrades.md)
+- [Messaging and receipts](docs/messaging.md) · [Context snapshots](docs/archives.md) · [Interfaces](docs/integration.md)
+- [Maintenance](docs/maintenance.md) · [Development](docs/development.md) · [Contributing](CONTRIBUTING.md)
+
+Run the public checks from the locked environment. The full test suite and real-session validation data stay outside the public repository.
+
+```powershell
+& $ProjectPython -B -X utf8 -m ruff check src
+& $ProjectPython -B -X utf8 -m mypy src/agent_context_hub
+$ExternalWheelDirectory = Join-Path $env:TEMP 'agent-pigeon-wheel'
+& $ProjectPython -B -X utf8 -m build --no-isolation --wheel --outdir $ExternalWheelDirectory
+```
+
+## License
+
+[MIT](LICENSE). Third-party dependencies retain their respective licenses.
