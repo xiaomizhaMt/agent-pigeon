@@ -13,7 +13,6 @@ from agent_context_hub.domain.archive import (
     BranchView,
     BrowseCursor,
     Dependency,
-    Discovery,
     FileObservation,
     GapSummary,
     MetadataPage,
@@ -214,7 +213,6 @@ class ArchiveService:
         self._operations: set[asyncio.Task[object]] = set()
         self._closing = False
         self._observations: dict[str, tuple[FileObservation, float]] = {}
-        self._discovered: dict[str, tuple[SourceSession, float]] = {}
 
     def _log(self, event: str, **identifiers: str | int) -> None:
         try:
@@ -237,26 +235,6 @@ class ArchiveService:
         task.add_done_callback(done)
         return await asyncio.shield(task)
 
-    async def list_sessions(self, roots: tuple[str, ...] = ()) -> Discovery:
-        found = await self.sources.list_sessions(roots)
-        now = self.clock.now()
-        self._discovered = {
-            self.sources.source_key(source): (source, now) for source in found.sessions
-        }
-        return found
-
-    async def select_discovered(self, source_key: str) -> SnapshotManifest:
-        item = self._discovered.get(source_key)
-        if item is None or not 0 <= self.clock.now() - item[1] < 300:
-            raise HubError(ErrorCode.STALE_DECISION)
-        source = await self.sources.probe(item[0].source_locator)
-        if self.sources.source_key(source) != source_key:
-            raise HubError(ErrorCode.TARGET_CHANGED)
-        # The normal selection path re-probes and persists the source; never trust a caller path.
-        return await self._complete(
-            self._select_and_capture(source.source_locator, expected_key=source_key)
-        )
-
     async def selected(self) -> tuple[SelectedSource, ...]:
         return await self.catalog.selected()
 
@@ -268,13 +246,11 @@ class ArchiveService:
         return await self._complete(self._select_and_capture(locator, promote=False))
 
     async def _select_and_capture(
-        self, locator: str, *, expected_key: str | None = None, promote: bool = True
+        self, locator: str, *, promote: bool = True
     ) -> SnapshotManifest:
         async with self._lock:
             source = await self.sources.probe(locator)
             key = self.sources.source_key(source)
-            if expected_key is not None and key != expected_key:
-                raise HubError(ErrorCode.TARGET_CHANGED)
             await self.catalog.select(key, source, promote=promote)
             return await self._capture_checked(key, source)
 

@@ -135,18 +135,6 @@ class SelectedSource:
 
 
 @dataclass(frozen=True)
-class DiscoveryIssue:
-    locator: str
-    code: str
-
-
-@dataclass(frozen=True)
-class Discovery:
-    sessions: tuple[SourceSession, ...]
-    issues: tuple[DiscoveryIssue, ...]
-
-
-@dataclass(frozen=True)
 class RecordPointer:
     snapshot_id: str
     ordinal: int

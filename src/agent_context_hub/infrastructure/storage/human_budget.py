@@ -237,17 +237,6 @@ def cursor_rows(db: sqlite3.Connection) -> tuple[tuple[RouteSession, HumanCursor
     )
 
 
-def blocked_chains(db: sqlite3.Connection) -> set[str]:
-    return {
-        str(row[0])
-        for row in db.execute(
-            "SELECT DISTINCT m.chain_id FROM messaging_chain_members m LEFT JOIN "
-            "messaging_human_cursors c ON m.session_id=c.session_id AND m.generation=c.generation "
-            "WHERE c.error IS NOT NULL OR c.session_id IS NULL OR m.joined_offset<0"
-        )
-    }
-
-
 def scan_issues(db: sqlite3.Connection) -> list[dict[str, object]]:
     return [
         {"session_id": row[0], "code": row[1]}

@@ -4,7 +4,6 @@ import hashlib
 import json
 import sqlite3
 import time
-from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, replace
@@ -34,6 +33,9 @@ from .sqlite import SqliteState
 TASK = TypeAdapter(RouteTask)
 GROUP = TypeAdapter(ReplyGroup)
 NOTICE = TypeAdapter(ReplyNotice)
+# Include unknown and every non-terminal predecessor when checking ordering.
+_ACTIVE = "state NOT IN (" + ",".join("?" for _ in TERMINAL) + ")"
+_FINAL_STATES = tuple(sorted(TERMINAL))
 
 
 def encode(value: RouteTask | ReplyGroup | ReplyNotice) -> str:
@@ -114,36 +116,79 @@ class SqliteMessageRoutes:
     async def get(self, request_id: str) -> RouteTask:
         return await self.state._run(lambda: self._get(self.state._db(), request_id))
 
-    async def tasks(self) -> tuple[RouteTask, ...]:
+    async def tasks(
+        self, *, active: bool = False, receiver: str | None = None
+    ) -> tuple[RouteTask, ...]:
+        sql = "SELECT payload FROM messaging_tasks_v2 WHERE " + (_ACTIVE if active else "1")
+        args = _FINAL_STATES if active else ()
+        if receiver is not None:
+            sql += " AND receiver_id=?"
+            args += (receiver,)
         return await self.state._run(
             lambda: tuple(
                 task_value(row[0])
-                for row in self.state._db().execute(
-                    "SELECT payload FROM messaging_tasks_v2 ORDER BY sequence"
-                )
+                for row in self.state._db().execute(sql + " ORDER BY sequence", args)
             )
         )
 
-    async def task_view_snapshot(self, select: TaskPageSelector) -> TaskViewSnapshot:
+    @staticmethod
+    def _page(
+        db: sqlite3.Connection, query: TaskPageSelector
+    ) -> tuple[list[RouteTask], str | None]:
+        keys = db.execute(
+            "SELECT request_id,revision FROM messaging_tasks_v2 "
+            "WHERE (:receiver IS NULL OR receiver_id=:receiver) "
+            "AND (:state IS NULL OR state=:state) AND (:chain IS NULL OR chain_id=:chain) "
+            "AND (:mode IS NULL OR json_extract(payload,'$.mode')=:mode) ORDER BY sequence",
+            dict(
+                receiver=query.receiver_id, state=query.state, chain=query.chain_id, mode=query.mode
+            ),
+        ).fetchall()
+        selected, cursor = query.select(keys)
+        if not selected:
+            return [], cursor
+        ids = [rid for rid, _ in selected]
+        marks = ",".join("?" for _ in ids)
+        page = [
+            task_value(raw)
+            for (raw,) in db.execute(
+                "SELECT payload FROM messaging_tasks_v2 "
+                f"WHERE request_id IN ({marks}) ORDER BY sequence", ids,
+            )
+        ]
+        if [(t.request_id, t.revision) for t in page] != selected:
+            raise RouteError("storage_corrupt")
+        return page, cursor
+
+    @staticmethod
+    def _related(db: sqlite3.Connection, page: list[RouteTask]) -> tuple[RouteTask, ...]:
+        """Include off-page queue entries, unknown barriers and referenced origins."""
+        if not page:
+            return ()
+        receivers = {t.receiver.session_id for t in page}
+        origins = {rid for t in page for rid in t.origin_candidates}
+        sql = (
+            "SELECT payload FROM messaging_tasks_v2 WHERE "
+            "(receiver_id IN (SELECT value FROM json_each(?)) AND "
+            f"(state='unknown' OR (permit_id IS NULL AND {_ACTIVE}))) "
+            "OR request_id IN (SELECT value FROM json_each(?)) ORDER BY sequence"
+        )
+        args = (json.dumps(sorted(receivers)), *_FINAL_STATES, json.dumps(sorted(origins)))
+        return tuple(task_value(raw) for (raw,) in db.execute(sql, args))
+
+    async def task_view_snapshot(
+        self, select: TaskPageSelector | RouteTask
+    ) -> TaskViewSnapshot:
         def read() -> TaskViewSnapshot:
             with transaction(self.state._db(), write=False) as db:
-                ordered = []
-                pending: Counter[str] = Counter()
-                paused: Counter[str] = Counter()
-                for raw, cid, state in db.execute(
-                    "SELECT payload,chain_id,state FROM messaging_tasks_v2 ORDER BY sequence"
-                ):
-                    ordered.append(task_value(raw))
-                    # Match _chain's stored chain/state columns, including older rows.
-                    if cid is not None and state not in TERMINAL:
-                        pending[cid] += 1
-                        if state == "budget_paused":
-                            paused[cid] += 1
-                tasks = tuple(ordered)
-                page, cursor = select(tasks)
+                if isinstance(select, RouteTask):
+                    page, cursor = [select], None
+                else:
+                    page, cursor = self._page(db, select)
+                related = self._related(db, page)
                 chain_ids = {t.chain_id for t in page if t.chain_id is not None}
                 group_ids = {t.reply_group_id for t in page if t.reply_group_id is not None}
-                chains = self._page_chains(db, chain_ids, pending, paused)
+                chains = self._chains(db, chain_ids)
                 notices: dict[tuple[str, str], tuple[str, str]] = {}
                 replies: dict[str, ReplyGroup] = {}
                 if group_ids:
@@ -165,7 +210,7 @@ class SqliteMessageRoutes:
                             (notice.reply_group_id, notice.recipient.session_id),
                             (notice.notification_id, notice.state),
                         )
-                return TaskViewSnapshot(tasks, page, cursor, notices, replies, chains)
+                return TaskViewSnapshot(related, page, cursor, notices, replies, chains)
 
         return await self.state._run(read)
 
@@ -414,34 +459,27 @@ class SqliteMessageRoutes:
         return await self.state._run(operation)
 
     @classmethod
-    def _chain(cls, db: sqlite3.Connection, cid: str) -> dict[str, object]:
-        row = db.execute(
-            "SELECT root_session,root_turn,reserved,used,revision,budget_epoch,epoch_used_base,"
-            "last_reset FROM messaging_chains WHERE chain_id=?", (cid,)
-        ).fetchone()
-        if row is None:
-            raise RouteError("not_found")
-        pending, paused = db.execute(
-            "SELECT count(*),count(CASE WHEN state='budget_paused' THEN 1 END) "
-            "FROM messaging_tasks_v2 WHERE chain_id=? AND "
-            "state NOT IN ('reply_received','cancelled','abandoned','not_sent')", (cid,)
-        ).fetchone()
-        return cls._chain_view(cid, row, pending, paused)
-
-    @classmethod
-    def _page_chains(
-        cls, db: sqlite3.Connection, ids: set[str], pending: Counter[str], paused: Counter[str],
+    def _chains(
+        cls, db: sqlite3.Connection, ids: set[str] | None = None
     ) -> dict[str, dict[str, object]]:
-        if not ids:
+        if ids is not None and not ids:
             return {}
-        marks = ",".join("?" for _ in ids)
+        # Group once, including chains whose tasks are all terminal or absent.
+        sql = (
+            "SELECT c.chain_id,c.root_session,c.root_turn,c.reserved,c.used,c.revision,"
+            "c.budget_epoch,c.epoch_used_base,c.last_reset,"
+            "coalesce(a.pending,0),coalesce(a.paused,0) FROM messaging_chains c LEFT JOIN ("
+            "SELECT chain_id,count(*) AS pending,sum(state='budget_paused') AS paused "
+            f"FROM messaging_tasks_v2 WHERE chain_id IS NOT NULL AND {_ACTIVE} "
+            "GROUP BY chain_id) a ON a.chain_id=c.chain_id"
+        )
+        args = _FINAL_STATES
+        if ids is not None:
+            sql += " WHERE c.chain_id IN (" + ",".join("?" for _ in ids) + ")"
+            args += tuple(ids)
         return {
-            row[0]: cls._chain_view(row[0], row[1:], pending[row[0]], paused[row[0]])
-            for row in db.execute(
-                "SELECT chain_id,root_session,root_turn,reserved,used,revision,budget_epoch,"
-                f"epoch_used_base,last_reset FROM messaging_chains WHERE chain_id IN ({marks})",
-                tuple(ids),
-            )
+            row[0]: cls._chain_view(row[0], row[1:9], row[9], row[10])
+            for row in db.execute(sql + " ORDER BY c.chain_id", args)
         }
 
     @staticmethod
@@ -472,12 +510,7 @@ class SqliteMessageRoutes:
         }
 
     async def chains(self) -> tuple[dict[str, object], ...]:
-        return await self.state._run(
-            lambda: tuple(
-                self._chain(self.state._db(), row[0])
-                for row in self.state._db().execute("SELECT chain_id FROM messaging_chains")
-            )
-        )
+        return await self.state._run(lambda: tuple(self._chains(self.state._db()).values()))
 
     def _release_old_quota_pauses(self, db: sqlite3.Connection) -> int:
         """Re-admit intact, never-issued v15 quota pauses, retaining their FIFO sequence."""
@@ -592,9 +625,6 @@ class SqliteMessageRoutes:
                 human_budget.resume_source(db, previous, current, before, after)
 
         await self.state._run(operation)
-
-    async def human_blocked(self) -> set[str]:
-        return await self.state._run(lambda: human_budget.blocked_chains(self.state._db()))
 
     async def repair_human_source(
         self, previous: RouteSession, current: RouteSession,
@@ -755,13 +785,20 @@ class SqliteMessageRoutes:
 
         await self.state._run(operation)
 
-    async def notices(self) -> tuple[ReplyNotice, ...]:
+    async def notices(
+        self, *, active: bool = False, recipient: str | None = None
+    ) -> tuple[ReplyNotice, ...]:
+        sql = "SELECT payload FROM messaging_notifications WHERE 1"
+        if active:
+            sql += " AND state IN ('pending','blocked','issued')"
+        args: tuple[str, ...] = ()
+        if recipient is not None:
+            sql += " AND recipient_id=?"
+            args = (recipient,)
         return await self.state._run(
             lambda: tuple(
                 NOTICE.validate_json(row[0], strict=True, extra="forbid")
-                for row in self.state._db().execute(
-                    "SELECT payload FROM messaging_notifications ORDER BY rowid"
-                )
+                for row in self.state._db().execute(sql + " ORDER BY rowid", args)
             )
         )
 

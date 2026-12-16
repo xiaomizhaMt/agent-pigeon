@@ -19,12 +19,23 @@ from agent_context_hub.domain.message_routes import (
 )
 
 TERMINAL = frozenset({"reply_received", "cancelled", "abandoned", "not_sent"})
-type TaskPageSelector = Callable[[tuple[RouteTask, ...]], tuple[list[RouteTask], str | None]]
+type TaskKeys = list[tuple[str, int]]
+
+
+@dataclass(frozen=True)
+class TaskPageSelector:
+    """Filter before paging. The cursor binds all matching request IDs and revisions."""
+
+    select: Callable[[TaskKeys], tuple[TaskKeys, str | None]]
+    receiver_id: str | None = None
+    state: str | None = None
+    chain_id: str | None = None
+    mode: str | None = None
 
 
 @dataclass(frozen=True)
 class TaskViewSnapshot:
-    tasks: tuple[RouteTask, ...]
+    related: tuple[RouteTask, ...]
     page: list[RouteTask]
     next_cursor: str | None
     notices: dict[tuple[str, str], tuple[str, str]]
@@ -39,7 +50,7 @@ class RouteDirectory(Protocol):
 
 
 class HumanMaintenance(Protocol):
-    async def scan(self) -> set[str]: ...
+    async def scan(self) -> None: ...
     def view(self) -> dict[str, object]: ...
 
 
@@ -84,14 +95,18 @@ class RouteTransport(Protocol):
 
 
 class RouteLedger(Protocol):
-    async def task_view_snapshot(self, select: TaskPageSelector) -> TaskViewSnapshot: ...
+    async def task_view_snapshot(
+        self, select: TaskPageSelector | RouteTask
+    ) -> TaskViewSnapshot: ...
     async def wake_view(self, session: RouteSession) -> dict[str, object]: ...
     async def reserve_wake(self, session: RouteSession, now: float) -> tuple[bool, float, str]: ...
     async def wake_state(self, session: RouteSession, state: str) -> None: ...
     async def recover(self) -> int: ...
     async def find(self, sender: str, key: str, fingerprint: str) -> RouteTask | None: ...
     async def get(self, request_id: str) -> RouteTask: ...
-    async def tasks(self) -> tuple[RouteTask, ...]: ...
+    async def tasks(
+        self, *, active: bool = False, receiver: str | None = None
+    ) -> tuple[RouteTask, ...]: ...
     async def chain_origin(self, caller: CallerOrigin, human_id: str) -> ChainOrigin: ...
     async def admit(self, task: RouteTask, chain: ChainOrigin | None) -> RouteTask: ...
     async def update(self, task: RouteTask) -> RouteTask: ...
@@ -108,7 +123,9 @@ class RouteLedger(Protocol):
     async def record_reply_read(
         self, reply_group_id: str, session_id: str, completed: bool, now: float,
     ) -> None: ...
-    async def notices(self) -> tuple[ReplyNotice, ...]: ...
+    async def notices(
+        self, *, active: bool = False, recipient: str | None = None
+    ) -> tuple[ReplyNotice, ...]: ...
     async def notice_update(self, notice: ReplyNotice) -> ReplyNotice: ...
     async def notice_permit(
         self, notice: ReplyNotice, permit_id: str, anchor: dict[str, object],

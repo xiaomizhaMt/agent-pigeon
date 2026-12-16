@@ -111,7 +111,6 @@ def read_human_batch(
 class HumanMessageObserver:
     def __init__(self, directory: RouteDirectory, ledger: SqliteMessageRoutes) -> None:
         self.directory, self.ledger = directory, ledger
-        self.blocked: set[str] = set()
         self._view: dict[str, object] = {
             "state": "ready",
             "last_scan_at": None,
@@ -136,11 +135,11 @@ class HumanMessageObserver:
             raise RouteError("human_source_changed")
         return current
 
-    async def scan(self) -> set[str]:
+    async def scan(self) -> None:
         with metadata_scope():
-            return await self._scan_snapshot()
+            await self._scan_snapshot()
 
-    async def _scan_snapshot(self) -> set[str]:
+    async def _scan_snapshot(self) -> None:
         pending_issues: list[dict[str, object]] = []
         for session in await self.ledger.uninitialized_members():
             if session.endpoint not in ("claude", "codex"):
@@ -175,7 +174,6 @@ class HumanMessageObserver:
             except OSError, ValueError, TypeError:
                 await self.ledger.human_error(session, "human_source_unverified")
         issues = pending_issues + await self.ledger.human_issues()
-        self.blocked = await self.ledger.human_blocked()
         self._view = {
             "state": "blocked"
             if any(v["code"] != "human_log_catching_up" for v in issues)
@@ -185,4 +183,3 @@ class HumanMessageObserver:
             "last_scan_at": time.time(),
             "issues": issues,
         }
-        return self.blocked

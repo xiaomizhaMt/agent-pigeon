@@ -5,7 +5,6 @@ from contextlib import AbstractAsyncContextManager
 from typing import Protocol, overload
 
 from agent_context_hub.domain.archive import (
-    Discovery,
     FileObservation,
     Projection,
     ReadEvidence,
@@ -59,8 +58,6 @@ class RecordProvider(Protocol):
 
 
 class SourcePort(Protocol):
-    async def list_sessions(self, roots: tuple[str, ...] = ()) -> Discovery: ...
-
     async def probe(self, locator: str) -> SourceSession: ...
 
     @overload

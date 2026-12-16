@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from agent_context_hub.adapters.route_envelope import canonical, digest
 from agent_context_hub.application.archives import ArchiveService
+from agent_context_hub.application.message_route_ports import TaskKeys, TaskPageSelector
 from agent_context_hub.application.session_messaging import SessionMessaging
 from agent_context_hub.domain.endpoints import EndpointCapability as Cap
 from agent_context_hub.domain.errors import HubError
@@ -22,7 +23,6 @@ from agent_context_hub.domain.message_routes import (
     RouteError,
     RouteInput,
     RouteSession,
-    RouteTask,
 )
 from agent_context_hub.domain.messaging import native_uuid
 from agent_context_hub.endpoints.registry import EndpointRegistry, builtins
@@ -263,7 +263,7 @@ def session_message_routes(
             limit,
         )
         tasks = (
-            await engine.ledger.tasks()
+            await engine.ledger.tasks(active=True)
             if engine and any(str(row["session_id"]) in sessions_by_id for row in page) else ()
         )
         reported = (
@@ -352,7 +352,7 @@ def session_message_routes(
                 "antigravity": getattr(engine.transport, "extension", None) is not None,
             },
             "pending_notifications": sum(
-                n.state in ("pending", "blocked") for n in await engine.ledger.notices()
+                n.state in ("pending", "blocked") for n in await engine.ledger.notices(active=True)
             ),
             "warnings": [engine.last_error] if engine.last_error else [],
             "wake_may_switch_window": True,
@@ -443,19 +443,13 @@ def session_message_routes(
         authorize(request)
         engine = available()
 
-        def select(rows: tuple[RouteTask, ...]) -> tuple[list[RouteTask], str | None]:
-            matching = [
-                task for task in rows if receiver_session_id in (None, task.receiver.session_id)
-                and state in (None, task.state) and chain_id in (None, task.chain_id)
-                and delivery_mode in (None, task.mode)
-            ]
-            signature = [
-                receiver_session_id, state, chain_id, delivery_mode,
-                [(t.request_id, t.revision) for t in matching],
-            ]
-            return page_values(matching, signature, cursor, limit)
+        def select(keys: TaskKeys) -> tuple[TaskKeys, str | None]:
+            signature = [receiver_session_id, state, chain_id, delivery_mode, keys]
+            return page_values(keys, signature, cursor, limit)
 
-        page, next_cursor = await engine.task_views(select)
+        page, next_cursor = await engine.task_views(
+            TaskPageSelector(select, receiver_session_id, state, chain_id, delivery_mode)
+        )
         grouped: dict[str, list[dict[str, object]]] = {}
         for item in page:
             receiver = item["receiver"]
@@ -562,9 +556,9 @@ def session_message_routes(
                 )
             except ValidationError, ValueError, TypeError:
                 raise RouteError("invalid_input") from None
-            task = await engine.dispatch(caller, value)
+            task = await engine.admit(caller, value)
             return display_task(
-                await engine.wait(caller, str(task["request_id"]), seconds, display=not detail)
+                await engine.wait(caller, task.request_id, seconds, display=not detail)
             )
         if tool == "await_reply":
             seconds = args.get("seconds", 40)

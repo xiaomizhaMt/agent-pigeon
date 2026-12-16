@@ -1,4 +1,4 @@
-"""Filesystem discovery is explicit; only selected sessions are continuously archived."""
+"""Read explicit local sources and project their native records."""
 
 import asyncio
 import hashlib
@@ -19,7 +19,7 @@ from agent_context_hub.application.core_ports import (
     RecordSourceReader,
     SourceReader,
 )
-from agent_context_hub.domain.archive import Discovery, DiscoveryIssue, FileObservation, Projection
+from agent_context_hub.domain.archive import FileObservation, Projection
 from agent_context_hub.domain.endpoints import ContextSourceIdentity
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.models import NativeIdentity, ProjectKey, SourceSession
@@ -152,67 +152,6 @@ class LocalSources:
             return await asyncio.to_thread(self._probe, locator)
         except OSError as exc:
             raise HubError(ErrorCode.PATH_UNAVAILABLE) from exc
-
-    async def list_sessions(self, roots: tuple[str, ...] = ()) -> Discovery:
-        def discover() -> Discovery:
-            sessions: dict[str, SourceSession] = {}
-            issues: list[DiscoveryIssue] = []
-            visited: set[Path] = set()
-            for locator in roots or self.roots:
-                try:
-                    root = self._path(locator)
-                    paths = [root] if root.is_file() else []
-                    if root.is_dir():
-
-                        def failed(error: OSError, scope: Path = root) -> None:
-                            issues.append(
-                                DiscoveryIssue(str(error.filename or scope), "path_unavailable")
-                            )
-
-                        for directory, dirs, files in os.walk(
-                            root, followlinks=False, onerror=failed
-                        ):
-                            dirs[:] = sorted(
-                                d
-                                for d in dirs
-                                if d not in ("tool-results", "subagents", ".git")
-                                and not Path(directory, d).is_symlink()
-                                and not Path(directory, d).is_junction()
-                            )
-                            paths.extend(
-                                Path(directory, f) for f in sorted(files) if f.endswith(".jsonl")
-                            )
-                            if len(paths) > 1000:
-                                issues.append(
-                                    DiscoveryIssue(
-                                        str(root), "discovery_limit_choose_narrower_root"
-                                    )
-                                )
-                                paths = paths[:1000]
-                                break
-                    if not paths and not root.exists():
-                        issues.append(DiscoveryIssue(str(root), "path_unavailable"))
-                    for path in paths:
-                        if path.resolve() in visited:
-                            continue
-                        visited.add(path.resolve())
-                        try:
-                            source = self._probe(str(path))
-                            sessions[self.source_key(source)] = source
-                        except (HubError, OSError) as exc:
-                            issues.append(
-                                DiscoveryIssue(
-                                    str(path),
-                                    exc.code.value
-                                    if isinstance(exc, HubError)
-                                    else "path_unavailable",
-                                )
-                            )
-                except HubError as exc:
-                    issues.append(DiscoveryIssue(locator, exc.code.value))
-            return Discovery(tuple(sessions.values()), tuple(issues))
-
-        return await asyncio.to_thread(discover)
 
     @overload
     def open(self, locator: str) -> AbstractAsyncContextManager[FileSourceReader]: ...

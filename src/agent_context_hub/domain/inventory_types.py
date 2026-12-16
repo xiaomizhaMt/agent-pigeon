@@ -32,8 +32,6 @@ class HookScope:
             raise HubError(ErrorCode.INVALID_INPUT)
 
 
-
-
 @dataclass(frozen=True)
 class InventoryMember:
     identity: NativeIdentity | None
@@ -74,17 +72,3 @@ class InventoryRead:
     issues: tuple[str, ...] = ()
     coverage: tuple[InventoryCoverage, ...] = ()
     format_version: int = 1
-
-
-
-
-
-
-def inventory_scope(project: ClientProject) -> ProjectKey | None:
-    if project.kind == "project" and project.directory is not None:
-        return ProjectKey("client-folder:" + project.directory)
-    if project.kind == "projectless":
-        return ProjectKey("client-projectless")
-    return None
-
-

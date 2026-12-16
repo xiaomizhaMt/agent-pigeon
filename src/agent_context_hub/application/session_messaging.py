@@ -165,11 +165,16 @@ class SessionMessaging:
         return now
 
     async def dispatch(self, caller: CallerOrigin, value: RouteInput) -> dict[str, object]:
+        """Return the immediate receipt to callers that do not use wait()."""
+        return await self.task_view(await self.admit(caller, value))
+
+    async def admit(self, caller: CallerOrigin, value: RouteInput) -> RouteTask:
+        """Resolve the key and admit once, without expanding a receipt."""
         await self.current(caller.session)
         fingerprint = self.codec.fingerprint(value)
         old = await self.ledger.find(caller.session.session_id, value.request_key, fingerprint)
         if old is not None:
-            return await self.task_view(old)
+            return old
         receiver = await self.directory.identify(value.target_session_id)
         if receiver.session_id == caller.session.session_id:
             raise RouteError("self_target")
@@ -220,7 +225,7 @@ class SessionMessaging:
             origin_candidates=candidates,
             anchor={**anchor, ROUND_CLOSURE_POLICY: 1},
         )
-        return await self.task_view(await self.ledger.admit(task, chain))
+        return await self.ledger.admit(task, chain)
 
     async def owned(self, caller: CallerOrigin, request_id: str) -> RouteTask:
         await self.current(caller.session)
@@ -237,11 +242,11 @@ class SessionMessaging:
         return await self.task_view(task)
 
     async def task_view(self, task: RouteTask) -> dict[str, object]:
-        page, _ = await self.task_views(lambda _: ([task], None))
+        page, _ = await self.task_views(task)
         return page[0]
 
     async def task_views(
-        self, select: TaskPageSelector
+        self, select: TaskPageSelector | RouteTask
     ) -> tuple[list[dict[str, object]], str | None]:
         snapshot = await self.ledger.task_view_snapshot(select)
         if not snapshot.page:
@@ -250,7 +255,7 @@ class SessionMessaging:
         first_unknown: dict[str, RouteTask] = {}
         counts: Counter[str] = Counter()
         positions: dict[str, int] = {}
-        for item in snapshot.tasks:
+        for item in snapshot.related:
             sid = item.receiver.session_id
             by_id[item.request_id] = item
             if item.state == "unknown":
@@ -401,7 +406,9 @@ class SessionMessaging:
         except Exception:
             result["read_tracking_unavailable"] = True
         # An explicit read consumes the existing notification intent.
-        for notice in await self.ledger.notices():
+        for notice in await self.ledger.notices(
+            active=True, recipient=caller.session.session_id
+        ):
             if (
                 notice.reply_group_id == group.reply_group_id
                 and notice.recipient.session_id == caller.session.session_id
@@ -443,7 +450,9 @@ class SessionMessaging:
                             if key.startswith("ready_replies") or key == "untracked_before"
                         },
                     }
-                incoming = await self.ledger.tasks()
+                incoming = await self.ledger.tasks(
+                    active=True, receiver=caller.session.session_id
+                )
                 if any(
                     t.receiver.session_id == caller.session.session_id
                     and t.state == "blocked"
@@ -621,12 +630,13 @@ class SessionMessaging:
         if self._lock.locked():
             return
         async with self._lock:
-            tasks = await self.ledger.tasks()
+            tasks = await self.ledger.tasks(active=True)
             await self._observe(tasks)
             if self.guard is not None and not await self.guard.check():
                 await self._notices(allow_new=False)
                 return
-            tasks = await self.ledger.tasks()
+            # Observation may have resolved a barrier. Re-read before issuing a permit.
+            tasks = await self.ledger.tasks(active=True)
             transmitted: set[str] = set()
             for task in tasks:
                 if (
@@ -701,7 +711,7 @@ class SessionMessaging:
             await self._notices()
 
     async def _notices(self, *, allow_new: bool = True) -> None:
-        notices = await self.ledger.notices()
+        notices = await self.ledger.notices(active=True)
         if self.wake_hooks is not None:
             self.wake_hooks.prune(
                 {
@@ -810,10 +820,10 @@ class SessionMessaging:
             and task.permit_id is None
             and task.budget_reserved
             and task.state in ("queued", "blocked", "waking")
-            for task in await self.ledger.tasks()
+            for task in await self.ledger.tasks(active=True, receiver=receiver.session_id)
         ):
             return True
-        notices = await self.ledger.notices()
+        notices = await self.ledger.notices(active=True, recipient=receiver.session_id)
         if any(
             n.recipient.session_id == receiver.session_id
             and n.state == "issued"
@@ -884,7 +894,7 @@ class SessionMessaging:
             await self.current(receiver)
             if self.guard is not None and not await self.guard.check():
                 return None
-            tasks = await self.ledger.tasks()
+            tasks = await self.ledger.tasks(active=True, receiver=receiver.session_id)
             for task in tasks:
                 if (
                     task.receiver.session_id != receiver.session_id
@@ -923,7 +933,9 @@ class SessionMessaging:
                     if error.code == "receiver_claim_expired":
                         return None
                     raise
-            notices = await self.ledger.notices()
+            notices = await self.ledger.notices(
+                active=True, recipient=receiver.session_id
+            )
             if any(
                 n.recipient.session_id == receiver.session_id
                 and n.state == "issued"
@@ -1025,7 +1037,9 @@ class SessionMessaging:
                         ):
                             hooks.retire(waiter)
                             return {"state": "none"}
-                        notices = await self.ledger.notices()
+                        notices = await self.ledger.notices(
+                            active=True, recipient=fresh.session.session_id
+                        )
                         pending = tuple(
                             n
                             for n in notices
@@ -1039,7 +1053,7 @@ class SessionMessaging:
                             and t.sender.generation == fresh.session.generation
                             and t.state not in TERMINAL
                             and t.chain_id is not None
-                            for t in await self.ledger.tasks()
+                            for t in await self.ledger.tasks(active=True)
                         )
                         if not pending and not outstanding:
                             hooks.retire(waiter)
