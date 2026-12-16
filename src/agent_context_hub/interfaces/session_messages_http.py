@@ -284,7 +284,7 @@ def session_message_routes(
             )
             row["native_route"] = capability.public()
             registered = registry.find(session.endpoint)
-            if registered and registered.description.supports(Cap.WAKE):
+            if registered and registered.description.supports(Cap.WAKE) and capability.wake:
                 row["wake"] = {
                     **await engine.ledger.wake_view(session),
                     "capability": capability.qualification,
@@ -352,7 +352,8 @@ def session_message_routes(
                 "antigravity": getattr(engine.transport, "extension", None) is not None,
             },
             "pending_notifications": sum(
-                n.state in ("pending", "blocked") for n in await engine.ledger.notices(active=True)
+                n.state in ("pending", "blocked") and engine.supports_notice(n.recipient)
+                for n in await engine.ledger.notices(active=True)
             ),
             "warnings": [engine.last_error] if engine.last_error else [],
             "wake_may_switch_window": True,

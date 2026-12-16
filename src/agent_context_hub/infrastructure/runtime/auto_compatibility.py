@@ -11,6 +11,7 @@ from typing import Any, cast
 
 from agent_context_hub.adapters.qualification_ticket import signed_ticket
 from agent_context_hub.adapters.version_numbers import same_version
+from agent_context_hub.domain.endpoints import MESSAGE_ENDPOINTS
 from agent_context_hub.domain.errors import HubError
 from agent_context_hub.domain.message_routes import (
     PERMIT_CLAUDE_CLI,
@@ -532,9 +533,14 @@ class AutoQualificationGuard:
         """Show the latest observed capability. This view grants no wake, claim or write."""
         if self.extension and session.endpoint == self.extension.name:
             if self._reason:
-                return NativeRoute("antigravity_agentapi", reason=self._reason)
+                return NativeRoute(
+                    MESSAGE_ENDPOINTS[session.endpoint].route_id, reason=self._reason
+                )
             return self.extension.capability(session)
-        route = "codex_desktop_host_ipc" if session.endpoint == "codex" else "claude_own_receiver"
+        profile = MESSAGE_ENDPOINTS[session.endpoint]
+        route = profile.route_id
+        if profile.transport == "sidecar":
+            return NativeRoute(route, reason="endpoint_capability_missing")
         state = self.snapshot.get("endpoints", {}).get(session.endpoint, {})
         if session.endpoint == "codex" and self.relay is not None:
             route = ROUTE
@@ -567,9 +573,15 @@ class AutoQualificationGuard:
     async def capability(self, session: RouteSession) -> NativeRoute:
         if self.extension and session.endpoint == self.extension.name:
             if not self.enabled or not await self.check():
-                return NativeRoute("antigravity_agentapi", reason="compatibility_unavailable")
+                return NativeRoute(
+                    MESSAGE_ENDPOINTS[session.endpoint].route_id,
+                    reason="compatibility_unavailable",
+                )
             return self.directory_capability(session)
-        route = "codex_desktop_host_ipc" if session.endpoint == "codex" else "claude_own_receiver"
+        profile = MESSAGE_ENDPOINTS[session.endpoint]
+        route = profile.route_id
+        if profile.transport == "sidecar":
+            return NativeRoute(route, reason="endpoint_capability_missing")
         if session.endpoint == "codex" and self.relay is not None:
             route = ROUTE
             if session.actor_id == self.relay.executor:

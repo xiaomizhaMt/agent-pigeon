@@ -39,6 +39,7 @@ class TaskViewSnapshot:
     page: list[RouteTask]
     next_cursor: str | None
     notices: dict[tuple[str, str], tuple[str, str]]
+    reads: dict[tuple[str, str], str]
     replies: dict[str, ReplyGroup]
     chains: dict[str, dict[str, object]]
 

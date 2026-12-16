@@ -14,6 +14,7 @@ from agent_context_hub.adapters.projects import (
     windows_directory,
     workspace_key,
 )
+from agent_context_hub.domain.endpoints import MESSAGE_ENDPOINTS
 from agent_context_hub.domain.errors import HubError
 from agent_context_hub.domain.message_routes import (
     RouteError,
@@ -73,7 +74,7 @@ class InstalledRouteDirectory:
         endpoint, actor = split_session(key)
         if not self.projects:
             raise RouteError("messaging_not_enabled")
-        if endpoint not in ("codex", "claude"):
+        if MESSAGE_ENDPOINTS[endpoint].transport == "sidecar":
             if self.extension and self.extension.name == endpoint:
                 return await self.extension.identify(actor)
             raise RouteError("endpoint_capability_missing")
@@ -313,5 +314,3 @@ def codex_round_status(
                 pass  # Missing restart evidence never means idle.
         return "running_busy"
     return "running_idle" if latest is not None else "unknown"
-
-

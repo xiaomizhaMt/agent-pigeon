@@ -8,6 +8,7 @@ from contextlib import AbstractContextManager, asynccontextmanager, nullcontext,
 from dataclasses import replace
 from typing import cast
 
+from agent_context_hub.domain.endpoints import MESSAGE_ENDPOINTS
 from agent_context_hub.domain.message_routes import (
     RECEIVER_CLAIM_SECONDS,
     ROUND_CLOSURE_POLICY,
@@ -178,7 +179,10 @@ class SessionMessaging:
         receiver = await self.directory.identify(value.target_session_id)
         if receiver.session_id == caller.session.session_id:
             raise RouteError("self_target")
-        if caller.kind == "peer" and caller.session.endpoint == "antigravity":
+        if (
+            caller.kind == "peer"
+            and MESSAGE_ENDPOINTS[caller.session.endpoint].transport == "sidecar"
+        ):
             # The receiving model can forward before the next observation tick.
             # Catch up on these specific originals. The ledger still verifies each
             # permit, sender, item ID, execution and exact body digest.
@@ -285,6 +289,10 @@ class SessionMessaging:
             view.update(reply_state="pending" if task.permit_id else "none", shared_with=[])
             notification_id: str | None = None
             notice_state = "not_needed"
+            view["reply_read_state"] = "not_available"
+            view["reply_notice_mode"] = (
+                "notify" if self.supports_notice(task.sender) else "read_only"
+            )
             if task.reply_group_id is not None:
                 group = snapshot.replies[task.reply_group_id]
                 view.update(
@@ -292,7 +300,9 @@ class SessionMessaging:
                     shared_with=list(group.members), native_input_count=group.native_input_count,
                     other_native_input_count=max(0, group.native_input_count - len(group.members)),
                 )
-                notice = snapshot.notices.get((task.reply_group_id, task.sender.session_id))
+                owner = task.reply_group_id, task.sender.session_id
+                view["reply_read_state"] = snapshot.reads.get(owner, "untracked")
+                notice = snapshot.notices.get(owner)
                 if notice is not None:
                     notification_id, notice_state = notice
             view.update(notification_id=notification_id, reply_notice_state=notice_state)
@@ -489,6 +499,11 @@ class SessionMessaging:
         finally:
             self._waiters.discard(request_id)
 
+    def supports_notice(self, session: RouteSession) -> bool:
+        return MESSAGE_ENDPOINTS[session.endpoint].supports_notice(
+            relay=getattr(self.transport, "relay", None) is not None
+        )
+
     async def _publish(self, group: ReplyGroup) -> None:
         members = tuple([await self.ledger.get(rid) for rid in group.members])
         senders = {
@@ -496,6 +511,9 @@ class SessionMessaging:
         }
         notices = []
         for sid, recipient in senders.items():
+            # Still publish the reply atomically, without an undeliverable notification.
+            if not self.supports_notice(recipient):
+                continue
             owned = tuple(
                 task
                 for task in members
@@ -544,6 +562,13 @@ class SessionMessaging:
                 or not task.has_window(result.evidence)
             ):
                 continue
+            # Evidence of activity is diagnostic only. It cannot grant a permit, close
+            # a request or substitute for the immutable reply.
+            activity = (
+                result.assistant_activity
+                and result.native_input is not None and result.native_round is not None
+                and not task.has_activity(result.native_round, result.native_input)
+            )
             if result.final is not None:
                 groups[result.final.reply_group_id] = result.final
                 await self.ledger.update(
@@ -556,7 +581,7 @@ class SessionMessaging:
                         source_evidence=task.source_evidence + result.evidence,
                     )
                 )
-            elif (
+            elif activity or (
                 task.state,
                 task.reason,
                 task.native_round,
@@ -569,6 +594,13 @@ class SessionMessaging:
                 result.native_input,
                 result.actual_mode,
             ):
+                evidence = task.source_evidence + result.evidence
+                if activity:
+                    evidence += ({
+                        "kind": "assistant_activity",
+                        "native_round": result.native_round,
+                        "native_input": result.native_input,
+                    },)
                 await self.ledger.update(
                     replace(
                         task,
@@ -577,7 +609,7 @@ class SessionMessaging:
                         native_round=result.native_round,
                         native_input=result.native_input,
                         actual_mode=result.actual_mode,
-                        source_evidence=task.source_evidence + result.evidence,
+                        source_evidence=evidence,
                     )
                 )
 
@@ -648,7 +680,7 @@ class SessionMessaging:
                     continue
                 # Do not migrate, issue or rewrite queued work from an older route.
                 if (
-                    task.receiver.endpoint == "codex"
+                    MESSAGE_ENDPOINTS[task.receiver.endpoint].transport == "desktop"
                     and getattr(self.transport, "relay", None) is not None
                     and "desktop_relay_v1" not in task.anchor
                 ):
@@ -758,15 +790,8 @@ class SessionMessaging:
                 continue
             if any(rid in self._waiters for rid in notice.request_ids):
                 continue
-            if notice.recipient.endpoint not in ("codex", "claude") or (
-                notice.recipient.endpoint == "codex"
-                and getattr(self.transport, "relay", None) is not None
-            ):
-                # No silent desktop notice transport. A read suppresses the notice as usual.
-                if notice.state == "pending":
-                    await self.ledger.notice_update(
-                        replace(notice, state="blocked", reason="relay_read_reply_only")
-                    )
+            if not self.supports_notice(notice.recipient):
+                # Keep historical notices intact. A read can still suppress an old intent.
                 continue
             if (
                 self.wake_hooks is not None

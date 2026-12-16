@@ -1,4 +1,4 @@
-"""Identical public peer tools on both endpoints; sender identity never appears in the schema."""
+"""Public peer tools on registered hosts; sender identity never appears in the schema."""
 
 import asyncio
 from collections.abc import Mapping
@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from mcp.server.mcpserver import Context, MCPServer
 from pydantic import Field
 
+from agent_context_hub.domain.endpoints import MESSAGE_ENDPOINTS
 from agent_context_hub.domain.message_routes import RouteError
 from agent_context_hub.endpoints.registry import EndpointRegistry, builtins
 from agent_context_hub.infrastructure.runtime.client import call, connection
@@ -21,30 +22,25 @@ def register_message_tools(
     receiver: SessionClaudeReceiver | None,
     *, registry: EndpointRegistry | None = None,
 ) -> None:
-    endpoint_names = list((registry if registry is not None else builtins()).names())
+    registry = registry if registry is not None else builtins()
+    endpoint_names = list(registry.names())
+    host = registry.find(endpoint)
+    if host is None or endpoint not in registry.hosts():
+        raise RouteError("caller_identity_unverified")
+    profile = MESSAGE_ENDPOINTS[endpoint]
+    if host.description is not profile:
+        raise RouteError("caller_identity_unverified")
+    extract = host.caller_fields
 
     def identity(ctx: Context[None, Any]) -> dict[str, object]:
-        if endpoint == "claude":
+        if profile.transport == "receiver":
             if receiver is None:
                 raise RouteError("caller_identity_unverified")
-            return {"endpoint": "claude", "registration": receiver.registration()}
+            return {"endpoint": endpoint, "registration": receiver.registration()}
         meta = ctx.request_context.meta
-        if not isinstance(meta, Mapping):
+        if extract is None or not isinstance(meta, Mapping):
             raise RouteError("caller_identity_unverified")
-        if endpoint == "antigravity":
-            key = meta.get("antigravity.google/conversation_id")
-            parent = meta.get("antigravity.google/parent_conversation_id")
-            root = meta.get("antigravity.google/root_conversation_id")
-            if not isinstance(key, str) or parent or root not in (None, "", key):
-                raise RouteError("caller_identity_unverified")
-            return {"endpoint": endpoint, "conversation_id": key}
-        value = meta.get("x-codex-turn-metadata")
-        if not isinstance(value, Mapping):
-            raise RouteError("caller_identity_unverified")
-        thread, turn = value.get("thread_id"), value.get("turn_id")
-        if not isinstance(thread, str) or not isinstance(turn, str):
-            raise RouteError("caller_identity_unverified")
-        return {"endpoint": "codex", "thread_id": thread, "turn_id": turn}
+        return {**extract(meta), "endpoint": endpoint}
 
     async def ask(tool: str, arguments: dict[str, object], ctx: Context[None, Any]) -> object:
         try:

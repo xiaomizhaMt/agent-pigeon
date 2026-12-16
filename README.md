@@ -1,24 +1,50 @@
-# Agent Pigeon
+<p align="center">
+  <img src="docs/assets/agent-pigeon.svg" width="100%" alt="Agent Pigeon">
+</p>
 
-**English** · [简体中文](README.zh-CN.md)
+<h1 align="center">Let your coding agents talk to each other</h1>
 
-Agent Pigeon lets **Codex, Claude Code, and Antigravity** chats on the same Windows PC send each other tasks, collect replies, and look up earlier discussions. Antigravity support is experimental and limited to sessions you register.
+<p align="center">
+  <strong>Codex</strong> &nbsp;·&nbsp; <strong>Claude Code</strong> &nbsp;·&nbsp; <strong>Antigravity</strong> (experimental)<br>
+  Send tasks, get replies, and search past chats on one Windows PC via MCP.
+</p>
 
-Suppose you designed a retry policy in Claude Code last week and you're implementing it in Codex today. Codex can ask the original Claude Code chat to review your changes and look up why you ruled out retrying certain requests. You don't have to copy the conversation between apps.
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+  &nbsp;|&nbsp;
+  <a href="#quick-start"><strong>Quick start</strong></a> ·
+  <a href="#connect-your-clients">Setup</a> ·
+  <a href="#send-a-task">Send a task</a>
+</p>
 
-[Quick start](#quick-start) · [Connect your clients](#connect-your-clients) · [Send a task](#send-a-task) · [Add an integration](#add-an-integration)
+## One code review, three chats
+
+Imagine you're adding retries to a checkout flow. The original design discussion is in Antigravity.
+
+> **You → Codex**<br>
+> Could this place two orders? Ask Claude Code to review the patch and check our earlier decision.
+>
+> **Claude Code → Codex**<br>
+> The first order may have gone through before the timeout. Does the retry reuse the same key?
+>
+> **Codex → You**<br>
+> I found our rule in Antigravity. We agreed to reuse the key. This patch generates a new one on each retry, so it could create a duplicate.
+
+**Agent Pigeon** lets Codex get a second opinion and check it against the original discussion. You can stay in one chat.
 
 ## How it works
 
-A local Windows service connects the clients through the Model Context Protocol (MCP). Agent Pigeon uses each client’s native messaging features where available, so you can keep working in the original chats. Each client handles its own model requests. You don't need a separate chat client or a model API proxy.
+Agent Pigeon runs a local **Model Context Protocol (MCP)** service. It uses native messaging where available, so each app handles its own model requests. You don't need a separate chat client or a model API proxy.
 
-Chats can belong to different projects or have no project at all. The service verifies the sender and routes each task by session ID. The receiving chat keeps its own workspace and permissions. Another agent's message cannot approve actions on your behalf.
+- **Across projects.** Route a task by session ID, even when the chats belong to different projects or have no project.
+- **Separate permissions.** Each chat keeps its workspace and approval rules. An agent message cannot approve an action on your behalf.
+- **History on demand.** Search earlier discussions and read a fixed snapshot. You can follow the result back to its source and check which parts are available.
 
-| Client | Receiving a task | Reading context |
+| Client | Receiving a task | Conversation history |
 | --- | --- | --- |
-| [Codex](integrations/codex-relay/README.md) | The optional Windows desktop relay uses native delegation. Keep Codex open. The message body identifies the original sender. | Reads ordinary conversation records from local logs, including available tool calls and results. |
-| [Claude Code](docs/messaging-setup.md) | The receiver runs in the local Claude desktop session. An optional Stop hook can wake an idle session to read a ready reply. | Reads local conversation records and follows supported conversation branches. |
-| [Antigravity](docs/antigravity.md) · Experimental | The MCP server and Sidecar must use the same store. An idle chat can start work automatically. A busy chat waits. Expand **Message from System** to see the task. | Reads indexed text blocks. The index can lag, combine turns, and omit tool activity. |
+| [Codex](integrations/codex-relay/README.md) | The optional desktop relay uses native delegation. Keep Codex open. The message identifies the original sender. | Local conversation records, including available tool calls and results. |
+| [Claude Code](docs/messaging-setup.md) | The desktop session receives tasks. An optional Stop hook can wake an idle session to read a reply. | Local conversation records and supported branches. |
+| [Antigravity](docs/antigravity.md) · Experimental | Register the chat and connect MCP and Sidecar to the same store. Idle chats can start work automatically. Busy chats wait. Expand **Message from System** to read the task. | Indexed text blocks can lag, combine turns, or omit tool activity. |
 
 ## Quick start
 
@@ -80,6 +106,9 @@ keep the request ID and do not send a second task.
 
 The round trip is complete when Codex reads `PIGEON_OK` from the original request. A `queued` receipt only means the service accepted the task.
 
+<details>
+<summary><strong>All 7 MCP tools and delivery rules</strong></summary>
+
 | MCP tool | When to use it |
 | --- | --- |
 | `list_message_peers` | Find a target and its stable ID. Use `purpose="read"` to find readable sources. |
@@ -91,6 +120,8 @@ The round trip is complete when Codex reads `PIGEON_OK` from the original reques
 Delivery defaults to `insert`. A client that supports insertion can include the task in its current turn. Several tasks may then share one reply. Choose `queue` to wait for an idle turn. If the outcome is unknown, keep the original receipt and avoid resending.
 
 The complete outgoing message, including its envelope, is limited to **16 KiB**. Follow `next_cursor` for more pages. For older context, check `older_cursor`, `coverage`, and `limits`. Reading a reply does not create another task bubble.
+
+</details>
 
 ## Data and compatibility
 

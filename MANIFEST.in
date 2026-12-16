@@ -2,7 +2,8 @@ include .gitattributes LICENSE README.md README.zh-CN.md CHANGELOG.md environmen
 include CONTRIBUTING.md CONTRIBUTING.zh-CN.md
 include scripts/run_hub.py scripts/render_environment.py
 recursive-include docs *.md
-recursive-include integrations/codex-relay *.md *.py *.js *.patch
+include docs/assets/agent-pigeon.svg
+recursive-include integrations/codex-relay *.md *.py
 recursive-include locks *.yml *.lock
 recursive-include src *.py *.sql *.html *.css *.js
 exclude DESIGN.md PLAN.md VALIDATION.md

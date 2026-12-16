@@ -27,13 +27,11 @@ def main() -> int:
 def _main(arguments: list[str]) -> int:
     import argparse
     from pathlib import Path
-    from typing import get_args
     from urllib.parse import urlencode
 
     from agent_context_hub import __version__
-    from agent_context_hub.domain.endpoints import EndpointCapability as Cap
     from agent_context_hub.domain.errors import ErrorCode, HubError
-    from agent_context_hub.domain.message_routes import Endpoint, RouteError
+    from agent_context_hub.domain.message_routes import RouteError
     from agent_context_hub.endpoints.registry import builtins
     from agent_context_hub.infrastructure.runtime.config import load_settings
     from agent_context_hub.infrastructure.runtime.files import json_bytes
@@ -63,8 +61,7 @@ def _main(arguments: list[str]) -> int:
     doctor = commands.add_parser("doctor", help="只读检查运行中服务")
     doctor.add_argument("--json", action="store_true")
     mcp = commands.add_parser("mcp", help="各客户端使用的标准输入输出 MCP")
-    hosts = [n for n in registry.names(Cap.ORIGINATE_TASKS) if n in get_args(Endpoint)]
-    mcp.add_argument("--messaging-endpoint", choices=hosts)
+    mcp.add_argument("--messaging-endpoint", choices=registry.hosts())
     inventory = commands.add_parser("inventory", help="只读列出本机传话目录")
     inventory.add_argument("--endpoint", choices=registry.names())
     inventory.add_argument("--purpose", choices=("send", "read"))

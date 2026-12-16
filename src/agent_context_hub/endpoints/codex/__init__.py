@@ -1,11 +1,12 @@
 """Codex's local JSONL discovery and attachment boundaries."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from agent_context_hub.adapters.codex import CodexRecords, is_context_delegation
 from agent_context_hub.adapters.records import obj, strict_json, text
 from agent_context_hub.domain.errors import ErrorCode, HubError
+from agent_context_hub.domain.message_routes import RouteError
 from agent_context_hub.domain.models import SourceSession
 from agent_context_hub.endpoints.shared.jsonl import Header
 
@@ -50,3 +51,13 @@ class CodexFiles:
             if parent.name in ("sessions", "archived_sessions"):
                 return parent.parent, parent.parent / "attachments"
         raise HubError(ErrorCode.PATH_UNAVAILABLE)
+
+
+def caller_fields(meta: Mapping[str, object]) -> dict[str, object]:
+    value = meta.get("x-codex-turn-metadata")
+    if not isinstance(value, Mapping):
+        raise RouteError("caller_identity_unverified")
+    thread, turn = value.get("thread_id"), value.get("turn_id")
+    if not isinstance(thread, str) or not isinstance(turn, str):
+        raise RouteError("caller_identity_unverified")
+    return {"thread_id": thread, "turn_id": turn}

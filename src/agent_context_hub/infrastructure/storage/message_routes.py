@@ -190,6 +190,7 @@ class SqliteMessageRoutes:
                 group_ids = {t.reply_group_id for t in page if t.reply_group_id is not None}
                 chains = self._chains(db, chain_ids)
                 notices: dict[tuple[str, str], tuple[str, str]] = {}
+                reads: dict[tuple[str, str], str] = {}
                 replies: dict[str, ReplyGroup] = {}
                 if group_ids:
                     marks = ",".join("?" for _ in group_ids)
@@ -210,7 +211,23 @@ class SqliteMessageRoutes:
                             (notice.reply_group_id, notice.recipient.session_id),
                             (notice.notification_id, notice.state),
                         )
-                return TaskViewSnapshot(related, page, cursor, notices, replies, chains)
+                    # A group can be shared across senders. A notice or a panel read
+                    # must never stand in for this sender's own tool access.
+                    for gid, sid, progress in db.execute(
+                        "SELECT DISTINCT g.reply_group_id,t.sender_id,CASE "
+                        "WHEN r.completed_at IS NOT NULL THEN 'complete' "
+                        "WHEN r.partial_at IS NOT NULL THEN 'partial' "
+                        "WHEN g.rowid>b.group_rowid THEN 'unread' ELSE 'untracked' END "
+                        "FROM messaging_reply_groups g "
+                        "JOIN messaging_reply_members m ON g.reply_group_id=m.reply_group_id "
+                        "JOIN messaging_tasks_v2 t ON t.request_id=m.request_id "
+                        "LEFT JOIN messaging_reply_reads r ON r.reply_group_id=g.reply_group_id "
+                        "AND r.session_id=t.sender_id "
+                        "LEFT JOIN messaging_reply_read_baseline b ON b.id=1 "
+                        f"WHERE g.reply_group_id IN ({marks}) AND t.state<>'abandoned'", keys,
+                    ):
+                        reads[gid, sid] = progress
+                return TaskViewSnapshot(related, page, cursor, notices, reads, replies, chains)
 
         return await self.state._run(read)
 

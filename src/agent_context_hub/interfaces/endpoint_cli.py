@@ -59,6 +59,8 @@ def _check(
             return "failed", str(upgrade.get("reason") or "sending_paused")
         if endpoint.get(role) == "ready":
             return "passed", "qualified_" + role
+        if endpoint.get(role) in ("waiting", "unavailable"):
+            return "unverified", str(endpoint.get("reason") or endpoint[role])
         if endpoint.get(role) == "maintenance":
             return "failed", str(endpoint.get("reason") or "maintenance")
     if cap == Cap.COMPATIBILITY and endpoint:

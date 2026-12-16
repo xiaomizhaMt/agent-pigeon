@@ -13,6 +13,7 @@ from agent_context_hub.adapters.message_rounds import (
     codex_input,
     observe_rounds,
 )
+from agent_context_hub.domain.endpoints import MESSAGE_ENDPOINTS
 from agent_context_hub.domain.errors import HubError
 from agent_context_hub.domain.message_routes import (
     NativeRoute,
@@ -23,7 +24,6 @@ from agent_context_hub.domain.message_routes import (
     RouteSession,
     RouteTask,
 )
-from agent_context_hub.endpoints.antigravity import evidence as agent_evidence
 from agent_context_hub.infrastructure.storage.message_receivers import MessageReceivers
 from agent_context_hub.infrastructure.storage.objects import FileObjects
 
@@ -151,7 +151,7 @@ class NativeSessionTransport:
             raise RouteError("relay_binding_mismatch")
 
     def is_pull(self, session: RouteSession) -> bool:
-        return session.endpoint == "claude"
+        return MESSAGE_ENDPOINTS[session.endpoint].transport == "receiver"
 
     def _instance(self) -> dict[str, object]:
         return {
@@ -160,6 +160,11 @@ class NativeSessionTransport:
         }
 
     async def capability(self, session: RouteSession) -> NativeRoute:
+        profile = MESSAGE_ENDPOINTS[session.endpoint]
+        if profile.transport == "sidecar" and (
+            self.extension is None or session.endpoint != self.extension.name
+        ):
+            return NativeRoute(profile.route_id, reason="endpoint_capability_missing")
         if self.relay is not None and session.endpoint == "codex":
             if not self.qualification or not self.qualification.enabled:
                 return NativeRoute(ROUTE, reason="relay_qualification_missing")
@@ -167,7 +172,9 @@ class NativeSessionTransport:
                 return NativeRoute(ROUTE, reason="relay_binding_mismatch")
         if self.qualification and self.qualification.enabled:
             return await self.qualification.capability(session)
-        route = "codex_desktop_host_ipc" if session.endpoint == "codex" else "claude_own_receiver"
+        route = profile.route_id
+        if profile.transport == "sidecar":
+            return NativeRoute(route, reason="compatibility_unavailable")
         try:
             if session.endpoint == "codex":
                 if not self.profiles.codex_qualified or not self.profiles.codex_desktop_path:
@@ -201,7 +208,9 @@ class NativeSessionTransport:
         if self.extension and session.endpoint == self.extension.name:
             current = await self.extension.identify(session.actor_id)
             return current.runtime_status
-        if session.endpoint == "claude":
+        if MESSAGE_ENDPOINTS[session.endpoint].transport == "sidecar":
+            return "not_running"
+        if self.is_pull(session):
             lease = await self.receivers.get(session.session_id, time.time())
             return lease.runtime_status if lease else "not_running"
         if self.relay is not None:
@@ -237,18 +246,20 @@ class NativeSessionTransport:
         """Directory reads use cached observations, never one native call per listed chat."""
         if self.extension and session.endpoint == self.extension.name:
             return session.runtime_status if self.extension.ready() else "not_running"
-        if session.endpoint == "claude":
+        if self.is_pull(session):
             lease = await self.receivers.get(session.session_id, time.time())
             return lease.runtime_status if lease else "unknown"
         value = self._statuses.get(session.session_id)
         return value[0] if value and time.monotonic() - value[1] <= 20 else "unknown"
 
     def not_ready_reason(self, session: RouteSession) -> str | None:
-        if session.endpoint != "claude":
+        if not self.is_pull(session):
             return None
         return self.receivers.diagnostics.reason(session.actor_id)
 
     async def wake(self, session: RouteSession) -> str:
+        if MESSAGE_ENDPOINTS[session.endpoint].transport == "sidecar":
+            return "wake_unavailable"
         profile = self.profile_for(session)
         qualification: dict[str, object] = {}
         if self.qualification and self.qualification.enabled:
@@ -274,13 +285,10 @@ class NativeSessionTransport:
         return "waking" if result.get("state") == "waking" else "wake_failed"
 
     async def capture(self, session: RouteSession) -> dict[str, object]:
-        if self.extension and session.endpoint == self.extension.name:
-            try:
-                nonce = await self.extension.prepare(session)
-                anchor_data = await asyncio.to_thread(agent_evidence.capture, session)
-                return {**anchor_data, "ag_prepare_nonce": nonce}
-            except (OSError, HubError, ValueError) as exc:
-                raise RouteError("antigravity_observation_waiting") from exc
+        if MESSAGE_ENDPOINTS[session.endpoint].transport == "sidecar":
+            if self.extension is None or session.endpoint != self.extension.name:
+                raise RouteError("endpoint_capability_missing")
+            return await self.extension.capture(session)
         return await asyncio.to_thread(anchor, session)
 
     async def send(self, task: RouteTask) -> RouteAttempt:
@@ -429,7 +437,9 @@ class NativeSessionTransport:
             for task in tasks:
                 if task.receiver.endpoint == self.extension.name:
                     imported.append(await self.extension.observe(task))
-        tasks = tuple(t for t in tasks if t.receiver.endpoint in ("codex", "claude"))
+        tasks = tuple(
+            t for t in tasks if MESSAGE_ENDPOINTS[t.receiver.endpoint].transport != "sidecar"
+        )
         by_source: dict[SourceKey, list[RouteTask]] = {}
         for task in tasks:
             # A conversation can rotate logs without changing its ID. Byte offsets and

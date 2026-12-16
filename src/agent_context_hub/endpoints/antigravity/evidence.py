@@ -7,7 +7,7 @@ Unknown formats, rewrites and ambiguous rounds cannot manufacture a receipt.
 import hashlib
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from agent_context_hub.adapters.message_rounds import peer_reference
@@ -306,6 +306,8 @@ def observe(records: AntigravityRecords, task: RouteTask) -> RouteObservation:
             if meta.text(12) != root.execution:
                 raise RouteError("antigravity_execution_changed")
             result = Fields(data.blob(20))
+            if not pending.assistant_activity and not task.has_activity(root.execution, root.item):
+                pending = replace(pending, assistant_activity=True)
             final = ""
             if (
                 7 not in result.values

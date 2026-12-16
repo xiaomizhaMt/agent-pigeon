@@ -3,6 +3,7 @@
 import re
 import xml.etree.ElementTree as ET
 
+from agent_context_hub.domain.endpoints import MESSAGE_ENDPOINTS
 from agent_context_hub.domain.message_routes import MAX_MESSAGE_BYTES, RouteSession
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -48,9 +49,7 @@ def display_reply_text(text: str, source_session_id: str) -> str:
 def source_label(session: RouteSession) -> str:
     title = " ".join((session.title or "未命名对话").split())[:80]
     scope = {"projectless": "（无项目）", "unknown": "（项目未知）"}.get(session.project_kind, "")
-    endpoint = {
-        "codex": "Codex", "claude": "Claude", "antigravity": "Antigravity",
-    }[session.endpoint]
+    endpoint = MESSAGE_ENDPOINTS[session.endpoint].display_name
     return f"来自 {endpoint}「{title}」{scope}"
 
 

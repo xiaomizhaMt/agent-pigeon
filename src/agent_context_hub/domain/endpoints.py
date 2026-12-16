@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Literal
 
 from .errors import ErrorCode, HubError
 
@@ -138,3 +139,38 @@ class EndpointDescription:
             return SupportLevel.READ_ONLY
         # Partial combinations stay explicit capabilities, not a fourth complete-support claim.
         return None
+
+
+@dataclass(frozen=True)
+class MessageEndpoint(EndpointDescription):
+    """Static routing rules. A declaration never grants runtime permission."""
+
+    transport: Literal["desktop", "receiver", "sidecar"]
+    route_id: str
+    desktop_id: bool = False
+
+    def supports_notice(self, *, relay: bool) -> bool:
+        if self.transport == "desktop":
+            return not relay
+        return self.transport == "receiver"
+
+
+_ONLINE = frozenset({
+    EndpointCapability.CONTEXT_READ,
+    EndpointCapability.ORIGINATE_TASKS,
+    EndpointCapability.ACCEPT_TASKS,
+    EndpointCapability.OBSERVE_REPLIES,
+    EndpointCapability.COMPATIBILITY,
+})
+_MANAGED = _ONLINE | {
+    EndpointCapability.HUMAN_EVENTS, EndpointCapability.MANAGED_INSTALL, EndpointCapability.WAKE,
+}
+CODEX = MessageEndpoint("codex", "Codex", _MANAGED, "desktop", "codex_desktop_host_ipc")
+CLAUDE = MessageEndpoint(
+    "claude", "Claude", _MANAGED | {EndpointCapability.HIDDEN_REPLY_NOTICE},
+    "receiver", "claude_own_receiver", desktop_id=True,
+)
+ANTIGRAVITY = MessageEndpoint(
+    "antigravity", "Antigravity", _ONLINE, "sidecar", "antigravity_agentapi"
+)
+MESSAGE_ENDPOINTS = {spec.name: spec for spec in (CODEX, CLAUDE, ANTIGRAVITY)}

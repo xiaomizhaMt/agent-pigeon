@@ -138,7 +138,12 @@ async function api(path, { method = "GET", body, signal } = {}) {
 
 /* ---------- Wording ---------- */
 
-const ENDPOINTS = { codex: "Codex", claude: "Claude", antigravity: "Antigravity" };
+function endpointEntries() {
+  const list = state.messaging?.status?.endpoints || state.serviceDetails?.status?.endpoints;
+  return Array.isArray(list)
+    ? list.filter((e) => e.capabilities?.includes("accept_tasks")).map((e) => [e.name, e.display_name])
+    : [["codex", "Codex"], ["claude", "Claude"], ["antigravity", "Antigravity"]];
+}
 
 const CODE_TEXT = {
   network: "无法连接本机服务。服务可能已关闭；重新启动后请从本机程序重新打开面板。",
@@ -239,7 +244,7 @@ function codeText(code) {
 
 /* ---------- Formatting ---------- */
 
-const endpointName = (endpoint) => ENDPOINTS[endpoint] || endpoint || "未知端";
+const endpointName = (endpoint) => endpointEntries().find(([key]) => key === endpoint)?.[1] || endpoint || "未知端";
 const shortId = (id, length = 8) => (id ? String(id).slice(0, length) : "—");
 const number = (value) => (value === null || value === undefined ? "—" : Number(value).toLocaleString("zh-CN"));
 
@@ -1282,6 +1287,10 @@ const TASK_UNSENT = new Set(["queued", "budget_paused", "waking", "blocked"]);
 const TASK_SENT = new Set(["delivering", "delivered", "awaiting_reply"]);
 
 const TASK_REASON = {
+  antigravity_sidecar_offline: "未连接接收组件，请核对 MCP 与 Sidecar 的账本和配置路径",
+  antigravity_sidecar_scope_mismatch: "接收组件与服务登记的会话范围不一致",
+  relay_read_reply_only: "此通道通过原请求读取回复",
+  antigravity_observation_waiting: "正在等待客户端记录稳定",
   fifo_wait: "前面还有发给这个对话的任务，按顺序等待",
   ordering_barrier: "前面有一条结果不明的任务，后面的先不发",
   receiver_busy_queued: "对方正在处理消息，等它处理完再发",
@@ -1615,9 +1624,26 @@ function permissionText(observation) {
 }
 
 function modeChip(task) {
-  const name = (mode) => (mode === "insert" ? "插入" : "排队");
-  const changed = task.effective_mode && task.effective_mode !== task.delivery_mode;
-  return h("span", { class: "chip", text: changed ? `${name(task.delivery_mode)}，实际${name(task.effective_mode)}` : name(task.delivery_mode) });
+  const requested = task.delivery_mode === "insert" ? "插入" : "排队";
+  const observed = task.effective_mode === "insert" ? "已插入" : "空闲时接收";
+  return h("span", { class: "chip", text: task.effective_mode
+    ? `请求${requested} · ${observed}` : `请求${requested}` });
+}
+
+const READ_STATE = {
+  complete: ["发送方已取到末页", "ok"],
+  partial: ["发送方已取部分", "info"],
+  unread: ["发送方尚未读取", "plain"],
+  untracked: ["无读取记录", "plain"],
+};
+
+function replyProgress(task) {
+  const read = READ_STATE[task.reply_read_state];
+  const readOnly = task.reply_notice_mode === "read_only"
+    && ["not_needed", "pending", "blocked"].includes(task.reply_notice_state);
+  const notice = readOnly ? ["按原请求读取", "plain"]
+    : NOTICE_STATE[task.reply_notice_state] || [task.reply_notice_state, "plain"];
+  return [read ? [" · ", badge(...read)] : null, " · ", badge(...notice)];
 }
 
 /* Directory rows carry the current facts; task snapshots fill in sessions not listed. */
@@ -1633,12 +1659,12 @@ function messagingView(model) {
 }
 
 /*
- * Messaging itself happens inside the Codex and Claude conversations. This page is for
+ * Messaging itself happens in the connected clients. This page is for
  * troubleshooting: problems first, then the details needed to understand them.
  */
 function viewMessaging() {
   const page = h("div", { class: "page" },
-    pageHead("传话", "对话之间直接在 Codex 和 Claude 里互发任务，平时不用打开这一页。这里用来排查：哪条没发出、结果不明、唤醒失败或升级后暂停；取消和放弃也在这里。",
+    pageHead("传话", "查看投递、处理、回复和读取进度。遇到结果不明时请跟随原请求，避免重复发出。",
       // Quick clicks do not pile up, but after a moment a slow read can be replaced.
       refreshButton(() => Promise.race([loadMessaging(), new Promise((resolve) => setTimeout(resolve, 3000))]))));
   const banner = connectionBanner();
@@ -1703,17 +1729,17 @@ function upgradeBlock(upgrade) {
     if (!failures.length) return null;
     const block = callout("danger", "部分客户端能力需要适配",
       h("ul", { class: "lines" }, failures.map(([name, value]) => h("li", null,
-        `${name === "claude" ? "Claude" : "Codex"}：`,
+        `${endpointName(name)}：`,
         value.identity === "maintenance" ? "此端收发暂停" : "发往此端的消息或唤醒暂停",
         " · ", codeText(value.reason || "native_route_unverified")))),
-      h("p", { text: "另一端可用的能力照常工作。原回执和已有回复保留，已经发出的消息不会重发。" }),
+      h("p", { text: "其他可用的通道照常工作。原回执和已有回复保留，已经发出的消息不会重发。" }),
       upgrade.summary ? copyTextButton(upgrade.summary, "复制摘要") : null);
     block.id = "upgrade-pause";
     return block;
   }
   if (upgrade.state !== "paused") {
     return callout("info", "正式资格还没配置，不会发出任务",
-      "按启用步骤核对两端版本、写入资格之后才会开始投递。读取原文和已有回复不受影响。");
+      "按启用步骤核对客户端版本、写入资格之后才会开始投递。读取原文和已有回复不受影响。");
   }
   const reason = UPGRADE_REASON[upgrade.reason] || codeText(upgrade.reason || "unknown");
   const rows = (list) => h("ul", { class: "lines" }, (list || []).map((item) => h("li", null,
@@ -1759,12 +1785,18 @@ function messagingIssues(view) {
   const issues = [];
   const name = (session) => sessionName(view.peers.get(session.session_id) || session);
   const configured = view.status.qualification_configured || {};
-  if (!configured.codex && !configured.claude) {
-    issues.push({ label: "未打开", tone: "warn", title: "两个端的原生通道都没打开", text: "通道默认关闭，核对版本后才会打开。在此之前任务只会排队，不会真的发给任何对话。" });
+  if (!Object.values(configured).some(Boolean)) {
+    issues.push({ label: "未打开", tone: "warn", title: "尚无已配置的原生通道", text: "通道默认关闭，核对版本后才会打开。在此之前任务只会排队，不会真的发给任何对话。" });
   }
   for (const warning of view.status.warnings || []) issues.push({ label: "出错", tone: "danger", title: "后台处理出错", text: codeText(warning) });
   for (const [label, part] of [["会话目录", view.sessions], ["任务", view.tasks], ["任务链", view.chains]]) {
     if (part.error) issues.push({ label: "读不到", tone: "warn", title: `读不到${label}`, text: explain(part.error) });
+  }
+  for (const [name, fact] of Object.entries(view.status.upgrade?.endpoints || {})) {
+    if (configured[name] && fact.reason === "antigravity_sidecar_offline") {
+      issues.push({ label: "接收组件离线", tone: "warn", title: `${endpointName(name)} 等待连接`,
+        text: "请保持应用运行，并确认 MCP 和 Sidecar 的 --store、--config 都指向当前 Hub。不要重发待处理的消息。" });
+    }
   }
   const installation = view.status.installation;
   if (installation && installation.state === "partial") {
@@ -1859,13 +1891,13 @@ function statusSection(view) {
     h("article", { class: "card" },
       h("dl", { class: "facts compact" },
         fact("会话范围", status.routing_scope === "all_local"
-          ? "本机 Codex 与 Claude 对话，包括不同项目和无项目对话"
+          ? "已接入的本机对话，可跨项目或没有项目"
           : h("div", { class: "lines" }, status.installed_projects.map((dir) => h("span", { class: "path", text: dir })))),
         fact("安装", [stateFact(INSTALL_STATE, installation && installation.state), parts ? h("span", { class: "hint", text: ` ${parts}` }) : null]),
         fact("后台服务", status.service
           ? h("span", null, badge("运行中", "ok"), " ", idTag(status.service.instance_id))
           : h("span", { class: "muted", text: "服务没有提供" })),
-        fact("原生通道配置", Object.keys(ENDPOINTS).map((endpoint, index) => [index ? " · " : "",
+        fact("原生通道配置", endpointEntries().map(([endpoint], index) => [index ? " · " : "",
           `${endpointName(endpoint)}：${configured[endpoint] ? "已配置" : "未配置"}`])),
         fact("版本核对", upgrade
           ? (upgrade.state === "ready" ? badge("已核对", "ok")
@@ -1990,8 +2022,12 @@ function taskRow(view, task) {
       ? `等待前一条结果：${task.ordering_barrier}（结果不明；${reasonText(task.ordering_barrier_reason || "unknown")}）`
       : task.reason ? reasonText(task.reason) : null,
     task.queue_position ? `排第 ${task.queue_position} 位` : null,
+    task.delivery_status === "confirmed" ? "原生已收件"
+      : task.delivery_status === "unconfirmed" ? "送达未确认" : null,
+    task.execution_status === "observed" ? "已观察到处理活动"
+      : task.execution_status === "unconfirmed" && task.delivery_status === "confirmed" ? "尚未确认处理" : null,
     task.budget ? chainBudgetText(task.budget) : null,
-    task.submitted_at ? `发出于 ${ago(task.submitted_at)}` : `创建于 ${ago(task.created_at)}`,
+    task.submitted_at ? `签发许可于 ${ago(task.submitted_at)}` : `创建于 ${ago(task.created_at)}`,
   ].filter(Boolean).join(" · ");
   const main = h("div", { class: "row-main" },
     h("div", { class: "row-title" }, badge(label, tone), modeChip(task),
@@ -2006,9 +2042,8 @@ function taskRow(view, task) {
     main.append(ambiguityNote(view, task));
   }
   if (task.reply_group_id) {
-    const [notice, noticeTone] = NOTICE_STATE[task.reply_notice_state] || [task.reply_notice_state, "plain"];
     main.append(h("div", { class: "row-sub" }, jumpLink(`reply-${task.reply_group_id}`, task.reply_state === "available_shared" ? "查看共用回复" : "查看回复"),
-      " · 结果通知：", badge(notice, noticeTone)));
+      replyProgress(task)));
   }
   if (possiblyInterrupted(task)) {
     main.append(callout("warn", "对方这次处理可能被打断了",
@@ -2116,13 +2151,12 @@ function replyMember(view, task, id) {
       h("div", { class: "row-sub" }, "请求 ", idTag(id), " 不在这次读到的任务里")));
   }
   const sender = view.peers.get(task.sender.session_id) || task.sender;
-  const [notice, tone] = NOTICE_STATE[task.reply_notice_state] || [task.reply_notice_state, "plain"];
   return h("li", { class: "row" },
     h("div", { class: "row-main" },
       h("div", { class: "row-title" }, modeChip(task), h("span", { class: "muted small", text: "来自" }),
         endpointChip(sender.endpoint), h("strong", { text: sessionName(sender) }),
         h("code", { class: "field-name", text: task.request_key })),
-      h("div", { class: "row-sub" }, "请求 ", idTag(task.request_id), " · 结果通知：", badge(notice, tone),
+      h("div", { class: "row-sub" }, "请求 ", idTag(task.request_id), replyProgress(task),
         task.notification_id ? [" · 通知 ", idTag(task.notification_id)] : null)));
 }
 
@@ -2167,7 +2201,7 @@ function sessionSection(view) {
   const form = messagingFilters();
   if (!items.length) {
     section.append(emptyState(Object.values(form).some((value) => value.trim()) ? "没有符合条件的对话" : "目录里还没有对话",
-      "目录来自两端客户端的本机会话记录，不要求处在同一项目。"));
+      "目录来自已接入的本机会话，可以跨项目或没有项目。"));
     return section;
   }
   section.append(sessionTable(view, items));
@@ -2185,7 +2219,7 @@ function sessionSection(view) {
   }
   section.append(h("ul", { class: "hint-list" },
     h("li", { text: "运行状态：Claude 对话来自它的接收端定时报到；Codex 对话只在有任务要发给它时才检查，平时多显示“状态未知”。“状态未知”不等于已暂停，也不等于不支持。" }),
-    h("li", { text: "自动唤醒：给没在运行的对话发任务时，Hub 会自动打开它，可能切换你正在用的窗口。唤醒失败后不会反复尝试，请手动打开那个对话。" }),
+    h("li", { text: "只有具备启动能力的通道才会尝试打开客户端，可能切换窗口。桌面中继和 Sidecar 需要对应应用保持运行。" }),
     h("li", { text: "通道：“版本核对通过”只说明当前版本和能力对得上，不代表对方在线，也不代表已经实测。" }),
     h("li", { text: "权限是对方日志里最后一次记录的模式，只作展示：发不发消息不看权限，对方执行命令时按它自己的权限。" })));
   return section;
@@ -2218,7 +2252,7 @@ function sessionFilters() {
   });
   const projects = [...ui.messagingProjects];
   return h("div", { class: "filters" },
-    select("endpoint", "按端筛选", [["", "全部端"], ...Object.entries(ENDPOINTS)]),
+    select("endpoint", "按端筛选", [["", "全部端"], ...endpointEntries()]),
     select("runtime_status", "按运行状态筛选", [["", "全部状态"], ...Object.entries(RUNTIME_STATUS).map(([value, [text]]) => [value, text])]),
     projects.length > 1 ? select("project_key", "按项目筛选", [["", "全部项目"], ...projects]) : null,
     input,
@@ -2247,8 +2281,11 @@ function sessionTable(view, items) {
 
 function wakeCell(session) {
   const wake = session.wake || {};
-  if (wake.method === null && session.native_route?.route_id === "antigravity_agentapi") {
-    return session.native_route.queue ? "在线可收件，忙时等待" : "等待接收组件连接";
+  if (wake.method === null && session.native_route?.reason === "antigravity_sidecar_offline") {
+    return "等待接收组件连接";
+  }
+  if (wake.method === null && session.native_route?.qualification === "verified") {
+    return session.native_route.insert ? "请保持客户端运行" : "在线可收件，忙时等待";
   }
   if (wake.capability !== "verified") return h("span", { class: "muted", text: "不能自动唤醒" });
   if (wake.state === "waking") {

@@ -1,24 +1,50 @@
-# Agent Pigeon
+<p align="center">
+  <img src="docs/assets/agent-pigeon.svg" width="100%" alt="Agent Pigeon">
+</p>
 
-[English](README.md) · **简体中文**
+<h1 align="center">让编程助手直接对话</h1>
 
-Agent Pigeon 让同一台 Windows 电脑上的 **Codex、Claude Code 和 Antigravity** 对话互发任务、取回回复，按需查阅之前的讨论。Antigravity 目前为实验性支持，仅接入明确登记的会话。
+<p align="center">
+  <strong>Codex</strong> &nbsp;·&nbsp; <strong>Claude Code</strong> &nbsp;·&nbsp; <strong>Antigravity</strong>（实验性）<br>
+  在 Windows 本机互发任务、取回回复、回看原文。
+</p>
 
-假设你上周在 Claude Code 里定下了请求重试策略，今天用 Codex 实现。Codex 可以直接请原来的 Claude Code 对话复查改动，也可以回看当时的讨论，弄清楚为什么有些请求不能重试。你无需在两个应用之间复制聊天记录。
+<p align="center">
+  <a href="README.md">English</a> · <strong>简体中文</strong>
+  &nbsp;|&nbsp;
+  <a href="#快速体验"><strong>快速体验</strong></a> ·
+  <a href="#开始使用">安装配置</a> ·
+  <a href="#发送第一条任务">发送任务</a>
+</p>
 
-[快速体验](#快速体验) · [开始使用](#开始使用) · [发送第一条任务](#发送第一条任务) · [接入更多客户端](#接入更多客户端)
+## 一次代码复查，三个对话
+
+假设你正在给下单流程加上重试机制，最初的设计讨论留在 Antigravity 里。
+
+> **你 → Codex**<br>
+> 这样会不会重复下单？请 Claude Code 复查一下，再看看我们当时是怎么定的。
+>
+> **Claude Code → Codex**<br>
+> 第一次请求虽然超时了，订单可能已经创建成功。重试时还会用同一个幂等键吗？
+>
+> **Codex → 你**<br>
+> 我在 Antigravity 里找到了当时的约定。同一笔订单要复用原来的幂等键，但这段代码每次重试都生成新键，确实可能重复下单。
+
+有了 **Agent Pigeon**，Codex 可以直接请另一个助手复查，再回到原始讨论中核对细节。你只需留在一个对话里。
 
 ## 工作方式
 
-各客户端通过模型上下文协议（MCP）连接到本机的 Windows 服务。Agent Pigeon 优先使用客户端原生的消息传递方式。你继续使用原来的聊天窗口，各客户端自行处理模型请求、工作区和审批，无需换用独立聊天客户端或为模型请求配置反向代理。
+Agent Pigeon 在同一台 Windows 电脑上运行**模型上下文协议（MCP）**服务，优先使用各客户端原生的传话方式。各应用自行处理模型请求，无需另装聊天客户端或配置模型 API 反向代理。
 
-对话可以属于不同项目，也可以没有项目。Agent Pigeon 核验发送方身份，按稳定的会话 ID 定位接收方。其他 Agent 发来的消息不代表用户批准。
+- **跨项目传话。** 按会话 ID 投递，不同项目或没有项目的对话也能互相协作。
+- **保留各自权限。** 每个对话沿用自己的工作区和审批规则。其他智能体发来的消息不代表用户批准。
+- **按需回看。** 搜索之前的讨论，读取固定快照，查看记录来源和实际覆盖范围。
 
 | 客户端 | 接收任务 | 回看上下文 |
 | --- | --- | --- |
-| [Codex](integrations/codex-relay/README.md) | 可选用 Windows 桌面中继，在原生委派气泡里显示消息。正文标明真实来源。请保持 Codex 运行。 | 从本机日志读取普通对话记录，以及其中可用的工具调用和结果。 |
-| [Claude Code](docs/messaging-setup.md) | 由 Claude 桌面端本地会话中的接收组件收件。选装 Stop 钩子后，可以在回复就绪时唤醒空闲会话读取回复。 | 读取本机对话记录，并沿支持的会话分支回看。 |
-| [Antigravity](docs/antigravity.md) · 实验性 | MCP 和 Sidecar 必须连接同一数据目录。在线空闲时可以自动开始处理，忙时等待。展开 **Message from System** 可查看来信。 | 按块读取文字索引。索引可能延迟、合并多轮问答或缺失工具记录。 |
+| [Codex](integrations/codex-relay/README.md) | 可选桌面中继通过原生委派投递，正文标明真实来源。请保持 Codex 运行。 | 本机对话记录，包括可用的工具调用和结果。 |
+| [Claude Code](docs/messaging-setup.md) | 由桌面端会话收件。选装 Stop 钩子后，可以唤醒空闲会话读取回复。 | 本机对话记录和支持的会话分支。 |
+| [Antigravity](docs/antigravity.md) · 实验性 | 需登记会话，让 MCP 和 Sidecar 连接同一数据目录。在线空闲时可自动开始处理，忙时等待。展开 **Message from System** 查看来信。 | 文字索引可能延迟、合并多轮问答或缺失工具记录。 |
 
 ## 快速体验
 
@@ -79,6 +105,9 @@ $ProjectPython = Join-Path $env:CONDA_PREFIX 'python.exe'
 
 当 Codex 从原请求中读到 `PIGEON_OK`，这次往返才算完成。`queued` 只表示服务已经受理。
 
+<details>
+<summary><strong>7 个 MCP 工具与投递规则</strong></summary>
+
 | MCP 工具 | 用途 |
 | --- | --- |
 | `list_message_peers` | 查找目标和稳定 ID。使用 `purpose="read"` 查找可读取的来源。 |
@@ -90,6 +119,8 @@ $ProjectPython = Join-Path $env:CONDA_PREFIX 'python.exe'
 默认请求 `insert`。对方忙且支持插入时，任务可以并入当前处理，多条任务可能共用一份回复。想等对方空闲时再送达，可显式选择 `queue`。结果不明时保留原回执，不自动重发。
 
 单条消息连同外层包装上限为 **16 KiB**。存在 `next_cursor` 时应继续翻页。要查看更早的上下文，还需检查 `older_cursor`、`coverage` 和 `limits`。读取回复本身不会产生新的任务气泡。
+
+</details>
 
 ## 数据与兼容性
 

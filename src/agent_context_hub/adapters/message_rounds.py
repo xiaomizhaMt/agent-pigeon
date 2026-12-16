@@ -511,6 +511,53 @@ def _interruption_reason(
     return reason
 
 
+def _after_input(
+    task: RouteTask, rows: tuple[Record, ...], root: str, item: str
+) -> bool:
+    """Only report assistant output attributable to this input, never general busy state."""
+    if task.has_activity(root, item):
+        return False
+    if task.receiver.endpoint == "codex":
+        # codex_input already verified the mirror and task_started event. For a busy
+        # insert, an earlier assistant message in this same turn is not evidence.
+        seen = False
+        for row, _ in rows:
+            if row.get("type") != "response_item":
+                continue
+            payload = obj(row.get("payload"))
+            if payload.get("id") == item:
+                seen = True
+            elif (
+                seen and payload.get("type") == "message" and payload.get("role") == "assistant"
+                and obj(payload.get("internal_chat_message_metadata_passthrough")).get("turn_id")
+                == root
+            ):
+                return True
+        return False
+    if task.receiver.endpoint != "claude":
+        return False
+    # Only count replies descending from the matched item, including attached inputs.
+    descendants: set[str] = set()
+    for row, _ in rows:
+        if row.get("sessionId") != task.receiver.native_id or row.get("isSidechain") is True:
+            continue
+        uid = row.get("uuid")
+        if not isinstance(uid, str) or not uid:
+            continue
+        if uid == item:
+            descendants.add(item)
+            continue
+        parent = row.get("parentUuid")
+        if not isinstance(parent, str) or parent not in descendants or claude_prompt(row):
+            continue
+        if row.get("isApiErrorMessage") or row.get("isCompactSummary"):
+            continue
+        descendants.add(uid)
+        if row.get("type") == "assistant" and obj(row.get("message")).get("role") == "assistant":
+            return True
+    return False
+
+
 def observe_rounds(
     tasks: tuple[RouteTask, ...], rows: tuple[Record, ...], now: float
 ) -> tuple[RouteObservation, ...]:
@@ -614,6 +661,9 @@ def observe_rounds(
                     root,
                     native_input,
                     mode,
+                    assistant_activity=reason is None and _after_input(
+                        task, window, root, native_input
+                    ),
                 )
             )
             continue

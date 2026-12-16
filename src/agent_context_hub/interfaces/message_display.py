@@ -47,7 +47,7 @@ def task_view(
         "abandoned": "已放弃观察",
         "reply_received": "已回复",
         "delivering": "发送中",
-        "delivered": "已送达",
+        "delivered": "已送达" if delivered else "等待送达确认",
         "awaiting_reply": "已送达，等待回复" if delivered else "等待送达确认",
     }
     view: dict[str, object] = {
@@ -66,11 +66,21 @@ def task_view(
             "原任务已在许可前取消；只有用户明确重新提出请求时才用新键。"
             "原键保持取消，不自动补发。"
         )
+    for key in (
+        "delivery_status", "execution_status", "reply_read_state", "reply_notice_mode",
+        "reply_notice_state", "effective_mode",
+    ):
+        if key in task:
+            view[key] = task[key]
+    if "delivery_mode" in task:
+        view["requested_mode"] = task["delivery_mode"]
     mode = task.get("effective_mode")
     if mode is not None:
         view["delivery_mode"] = mode
-        if mode == "insert" and state in ("awaiting_reply", "delivered"):
+        if delivered and mode == "insert" and state in ("awaiting_reply", "delivered"):
             view["status"] = "已插入，等待共用回复"
+    if state in ("awaiting_reply", "delivered") and task.get("execution_status") == "observed":
+        view["status"] = "已观察到对方处理，等待回复"
     reason = task.get("reason")
     if state == "abandoned" and reason == "sender_abandoned":
         view["status"] = "发送方已放弃"

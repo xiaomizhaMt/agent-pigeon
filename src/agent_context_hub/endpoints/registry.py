@@ -1,12 +1,22 @@
 """Composition of trusted, explicitly registered source providers."""
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from agent_context_hub.application.core_ports import RecordProvider
-from agent_context_hub.domain.endpoints import ContextSourceIdentity, EndpointDescription
+from agent_context_hub.domain.endpoints import (
+    ANTIGRAVITY,
+    CLAUDE,
+    CODEX,
+    MESSAGE_ENDPOINTS,
+    ContextSourceIdentity,
+    EndpointDescription,
+)
 from agent_context_hub.domain.endpoints import EndpointCapability as Cap
 from agent_context_hub.domain.errors import ErrorCode, HubError
 
+from . import antigravity as ag
+from . import codex
 from .antigravity.reader import AntigravityRecords
 from .claude import ClaudeFiles
 from .codex import CodexFiles
@@ -18,6 +28,7 @@ class Registration:
     description: EndpointDescription
     file_format: JsonlFormat | None = None
     record_provider: RecordProvider | None = None
+    caller_fields: Callable[[Mapping[str, object]], dict[str, object]] | None = None
 
     def __post_init__(self) -> None:
         readers = int(self.file_format is not None) + int(self.record_provider is not None)
@@ -46,6 +57,11 @@ class EndpointRegistry:
             if capability is None or entry.description.supports(capability)
         )
 
+    def hosts(self) -> tuple[str, ...]:
+        return tuple(
+            name for name in self.names(Cap.ORIGINATE_TASKS) if name in MESSAGE_ENDPOINTS
+        )
+
     def catalog(self) -> list[dict[str, object]]:
         return [entry.description.document() for entry in self.entries]
 
@@ -65,30 +81,11 @@ class EndpointRegistry:
 
 
 def builtins(*, antigravity: AntigravityRecords | None = None) -> EndpointRegistry:
-    # New capability names require an explicit implementation decision for each client.
-    features = frozenset(
-        (
-            Cap.CONTEXT_READ,
-            Cap.ORIGINATE_TASKS,
-            Cap.ACCEPT_TASKS,
-            Cap.OBSERVE_REPLIES,
-            Cap.WAKE,
-            Cap.HUMAN_EVENTS,
-            Cap.MANAGED_INSTALL,
-            Cap.COMPATIBILITY,
-        )
-    )
     return EndpointRegistry(
-        Registration(EndpointDescription("codex", "Codex", features), file_format=CodexFiles()),
+        Registration(CODEX, file_format=CodexFiles(), caller_fields=codex.caller_fields),
+        Registration(CLAUDE, file_format=ClaudeFiles()),
         Registration(
-            EndpointDescription("claude", "Claude", features | {Cap.HIDDEN_REPLY_NOTICE}),
-            file_format=ClaudeFiles(),
-        ),
-        Registration(
-            EndpointDescription("antigravity", "Antigravity", frozenset({
-                Cap.CONTEXT_READ, Cap.ORIGINATE_TASKS, Cap.ACCEPT_TASKS,
-                Cap.OBSERVE_REPLIES, Cap.COMPATIBILITY,
-            })),
-            record_provider=antigravity or AntigravityRecords(()),
+            ANTIGRAVITY, record_provider=antigravity or AntigravityRecords(()),
+            caller_fields=ag.caller_fields,
         ),
     )

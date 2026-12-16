@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass, field
 from typing import Literal, cast
 
+from .endpoints import MESSAGE_ENDPOINTS
 from .errors import ErrorCode, HubError
 from .messaging import identifier, native_uuid
 
@@ -43,9 +44,8 @@ class RouteError(Exception):
 
 
 def session_key(endpoint: str, actor_id: str) -> str:
-    if endpoint not in ("codex", "claude", "antigravity") or not native_uuid(
-        actor_id, desktop=endpoint == "claude"
-    ):
+    profile = MESSAGE_ENDPOINTS.get(endpoint)
+    if profile is None or not native_uuid(actor_id, desktop=profile.desktop_id):
         raise HubError(ErrorCode.INVALID_INPUT)
     return endpoint + ":" + actor_id
 
@@ -232,13 +232,37 @@ class RouteTask:
             and self.has_window(self.source_evidence)
         )
 
+    def has_activity(self, root: str, item: str) -> bool:
+        return any(
+            e.get("kind") == "assistant_activity"
+            and e.get("native_round") == root
+            and e.get("native_input") == item
+            for e in self.source_evidence
+        )
+
     def public(self) -> dict[str, object]:
         hint = self.state == "awaiting_reply" and self.reason == POSSIBLE_INTERRUPTION
         reason = self.reason
         if hint:
             reason = "native_end_pending" if self.native_input else "native_input_pending"
+        delivery = "not_issued" if not self.permit_id else "unconfirmed"
+        if self.native_input or self.reply_group_id:
+            delivery = "confirmed"
+        elif self.state == "not_sent":
+            delivery = "not_sent"
+        execution = "unconfirmed"
+        if self.reply_group_id:
+            execution = "replied"
+        elif self.state == "abandoned" and self.reason in INTERRUPTED_REASONS:
+            execution = "interrupted"
+        elif self.native_input and self.native_round and self.has_activity(
+            self.native_round, self.native_input
+        ):
+            execution = "observed"
         return {
             "receipt_version": 2,
+            "delivery_status": delivery,
+            "execution_status": execution,
             "request_id": self.request_id,
             "request_key": self.request_key,
             "revision": self.revision,
@@ -303,6 +327,7 @@ class RouteObservation:
     actual_mode: str | None = None
     final: ReplyGroup | None = None
     evidence: tuple[dict[str, object], ...] = ()
+    assistant_activity: bool = False
 
     @property
     def closes_interrupted_round(self) -> bool:

@@ -17,7 +17,6 @@
 | --- | --- |
 | [desktop_relay.py](../../src/agent_context_hub/infrastructure/runtime/desktop_relay.py) | 核对已批准的运行时、聊天身份、执行来源、许可时限和原生日志位置 |
 | [desktop_relay.js](../../src/agent_context_hub/infrastructure/runtime/desktop_relay.js) | 调用固定版本的桌面中继客户端，限定为健康检查、目标状态和本次主动消息 |
-| `hub.patch` | 首版候选的历史补丁。本目录的旧版驱动一同保留供回溯，新版本直接使用 src 中的集成代码，请勿重复应用 |
 | `build.py` | 从当前主源码构建并核对 wheel 内容，保持当前运行目录不变 |
 | `prepare_client.py` | 验证固定发行包和依赖锁。--desktop 准备后台所需模块，不运行 npm 生命周期脚本 |
 

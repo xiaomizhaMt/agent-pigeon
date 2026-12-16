@@ -9,6 +9,7 @@ from typing import cast
 
 from agent_context_hub.adapters.human_messages import human_event
 from agent_context_hub.application.message_route_ports import RouteDirectory
+from agent_context_hub.domain.endpoints import MESSAGE_ENDPOINTS, EndpointCapability
 from agent_context_hub.domain.human_messages import HumanCursor, HumanEvent
 from agent_context_hub.domain.message_routes import RouteError, RouteSession
 from agent_context_hub.infrastructure.client_projects import metadata_scope
@@ -142,7 +143,7 @@ class HumanMessageObserver:
     async def _scan_snapshot(self) -> None:
         pending_issues: list[dict[str, object]] = []
         for session in await self.ledger.uninitialized_members():
-            if session.endpoint not in ("claude", "codex"):
+            if not MESSAGE_ENDPOINTS[session.endpoint].supports(EndpointCapability.HUMAN_EVENTS):
                 continue
             try:
                 await self._current(session)
@@ -153,7 +154,7 @@ class HumanMessageObserver:
                     {"session_id": session.session_id, "code": "human_source_unverified"}
                 )
         for session, before in await self.ledger.human_cursors():
-            if session.endpoint not in ("claude", "codex"):
+            if not MESSAGE_ENDPOINTS[session.endpoint].supports(EndpointCapability.HUMAN_EVENTS):
                 continue
             try:
                 current = await self._current(session)

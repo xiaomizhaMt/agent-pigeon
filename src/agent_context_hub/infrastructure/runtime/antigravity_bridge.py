@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from agent_context_hub.domain.endpoints import ANTIGRAVITY
 from agent_context_hub.domain.errors import ErrorCode, HubError
 from agent_context_hub.domain.message_routes import (
     CallerOrigin,
@@ -202,7 +203,7 @@ class AntigravityBridge:
     def capability(self, session: RouteSession) -> NativeRoute:
         ready = self.ready() and self.provider.accepts_id(session.actor_id)
         return NativeRoute(
-            "antigravity_agentapi",
+            ANTIGRAVITY.route_id,
             "verified" if ready else "candidate",
             None if ready else "antigravity_sidecar_offline",
             ready,
@@ -274,6 +275,14 @@ class AntigravityBridge:
         job.issued = True
         self._signal.clear()
         return job.request
+
+    async def capture(self, session: RouteSession) -> dict[str, object]:
+        try:
+            nonce = await self.prepare(session)
+            anchor = await asyncio.to_thread(evidence.capture, session)
+            return {**anchor, "ag_prepare_nonce": nonce}
+        except (OSError, HubError, ValueError) as exc:
+            raise RouteError("antigravity_observation_waiting") from exc
 
     async def prepare(self, session: RouteSession) -> str:
         # Metadata goes through the signed sidecar before a single-use write is reserved.
