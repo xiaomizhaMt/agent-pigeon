@@ -123,9 +123,11 @@ $ProjectPython = Join-Path $env:CONDA_PREFIX 'python.exe'
 
 ## 文档与开发
 
+贡献约定提供[简体中文](CONTRIBUTING.zh-CN.md)和 [English](CONTRIBUTING.md) 两个版本。
+
 - [环境与构建](docs/environment.md) · [安装与服务](docs/messaging-setup.md) · [客户端升级](docs/messaging-upgrades.md)
 - [传话与回执](docs/messaging.md) · [上下文快照](docs/archives.md) · [接口说明](docs/integration.md)
-- [维护工具](docs/maintenance.md) · [开发说明](docs/development.md) · [贡献约定](CONTRIBUTING.md)
+- [维护工具](docs/maintenance.md) · [开发说明](docs/development.md)
 
 在锁定的项目环境中运行公开检查。完整测试套件和真实会话验证资料保留在公开仓库之外。
 

@@ -124,11 +124,11 @@ The next priorities are **OpenCode** and **DeepSeek Harness (DSH)**. Neither int
 
 ## Documentation and development
 
-The detailed guides are currently in Chinese.
+Read the contribution guide in [English](CONTRIBUTING.md) or [简体中文](CONTRIBUTING.zh-CN.md). The technical guides below are in Chinese.
 
 - [Environment and build](docs/environment.md) · [Installation and service](docs/messaging-setup.md) · [Client updates](docs/messaging-upgrades.md)
 - [Messaging and receipts](docs/messaging.md) · [Context snapshots](docs/archives.md) · [Interfaces](docs/integration.md)
-- [Maintenance](docs/maintenance.md) · [Development](docs/development.md) · [Contributing](CONTRIBUTING.md)
+- [Maintenance](docs/maintenance.md) · [Development](docs/development.md)
 
 Run the public checks from the locked environment. The full test suite and real-session validation data stay outside the public repository.
 

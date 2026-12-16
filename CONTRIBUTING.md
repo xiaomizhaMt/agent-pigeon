@@ -1,11 +1,33 @@
-# 贡献约定
+# Contributing to Agent Pigeon
 
-- 先阅读 README、docs/environment.md 和 docs/development.md。
-- 依赖声明只改 pyproject.toml；审查锁文件差异，不混入其他渠道，不自动修改开发者环境。
-- 真实日志、凭据、私有文档、截图、测试／实验代码及其输出不进入源码仓库；本地夹具使用合成数据。
-- 核心规则保持纯 Python；客户端格式留在适配器。增加行为时补有意义的不变量或故障用例。
-- 修改自有格式需明确版本、迁移、备份和回退；不把原文或用户决定当作可丢缓存。
-- 按 README 运行公开源码的静态检查和构建，构建时关闭隔离。完整测试套件由维护者在本地保存和执行；提交说明写明行为、验证方法、证据和未验证范围。
-- 新增运行模块或资源须正常纳入 Git，并同步 package-data／源码包清单；不要依赖被忽略的测试或实验文件。
-- 不把接口字段、帮助输出、退出码或模型自报等同于已送达或已成功。
-- 第三方代码复用前确认许可证；一般设计参考与实际代码复制分开记录。
+**English** · [简体中文](CONTRIBUTING.zh-CN.md)
+
+Agent Pigeon connects existing agent chats on one Windows PC. Contributions that improve delivery, make conversation history easier to inspect, or add support for another client are welcome.
+
+Start with the [README](README.md), [environment guide](docs/environment.md), and [development guide](docs/development.md). The last two guides are in Chinese.
+
+## What to share
+
+For a bug report, include the client versions, steps to reproduce, expected behavior, and what you observed. Use invented chat names and synthetic messages. A short example is often enough.
+
+> With the receiving chat busy, I sent one task using `insert`. The sender saw `queued`. Once the chat became idle, the task appeared once, but the sender still couldn't retrieve the reply.
+
+Keep real conversation logs, credentials, private documents, screenshots, and machine-specific paths out of public reports and commits. Keep test and experiment code, fixtures, and output local. Use synthetic data for local fixtures and follow the [public sample format](examples/endpoint-sample/README.md) for examples.
+
+## Making a change
+
+- **Client support.** Keep core rules in pure Python and client-specific formats in adapters. For a new client, start with the [read-only adapter example](examples/endpoint-template/README.md). Describe which capabilities you verified, such as reading context, delivering tasks, or waking an idle chat.
+- **Dependencies.** Declare changes in [`pyproject.toml`](pyproject.toml). Review the generated lockfile diff, keep the Conda packages on conda-forge, and leave the developer's environment untouched unless they request a change.
+- **Stored data.** When changing a format owned by Agent Pigeon, document its version, migration, backup, and rollback steps. Preserve original records and user decisions throughout the migration.
+- **Packaging.** Track new runtime modules and assets in Git. Update the package data in `pyproject.toml` and the source distribution in [`MANIFEST.in`](MANIFEST.in) as needed. Check that a clean checkout works without ignored files.
+- **Third-party code.** Check the license before reuse. Credit design references separately from copied or adapted code.
+
+## Checking your work
+
+Run the [static checks and build commands](README.md#documentation-and-development) in the locked environment. Use `--no-isolation` for the build. Add a local test for a behavior that must hold or a failure the change should handle. Maintainers run the full test suite locally.
+
+For messaging changes, distinguish the steps you observed. A `queued` receipt confirms acceptance. Check the receiving chat for delivery and use the original request ID to verify reply retrieval. A successful exit code, a field in an API response, help text, or an agent's own report alone cannot establish the whole round trip.
+
+## Opening a pull request
+
+Summarize the behavior change and why it matters. Include the checks you ran, the evidence you collected, and what remains unverified. If the change affects stored data or installed clients, explain how to roll it back safely.
