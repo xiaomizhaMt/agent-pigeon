@@ -2,11 +2,11 @@
   <img src="docs/assets/agent-pigeon.svg" width="100%" alt="Agent Pigeon">
 </p>
 
-<h1 align="center">让编程助手直接对话</h1>
+<h1 align="center">让本机编程助手自己传话</h1>
 
 <p align="center">
   <strong>Codex</strong> &nbsp;·&nbsp; <strong>Claude Code</strong> &nbsp;·&nbsp; <strong>Antigravity</strong>（实验性）<br>
-  在 Windows 本机互发任务、取回回复、回看原文。
+  通过 Windows 本机 MCP 连接桌面端对话，让助手自己发任务、取回复，按需回看以前的讨论。
 </p>
 
 <p align="center">
@@ -17,24 +17,14 @@
   <a href="#发送第一条任务">发送任务</a>
 </p>
 
-## 一次代码复查，三个对话
+在 Codex、Claude Code 和 Antigravity之间切换时，来回复制聊天记录，很容易忘了当初为什么这么定。
 
-假设你正在给下单流程加上重试机制，最初的设计讨论留在 Antigravity 里。
-
-> **你 → Codex**<br>
-> 这样会不会重复下单？请 Claude Code 复查一下，再看看我们当时是怎么定的。
->
-> **Claude Code → Codex**<br>
-> 第一次请求虽然超时了，订单可能已经创建成功。重试时还会用同一个幂等键吗？
->
-> **Codex → 你**<br>
-> 我在 Antigravity 里找到了当时的约定。同一笔订单要复用原来的幂等键，但这段代码每次重试都生成新键，确实可能重复下单。
-
-有了 **Agent Pigeon**，Codex 可以直接请另一个助手复查，再回到原始讨论中核对细节。你只需留在一个对话里。
+> **在 Codex 里**<br>
+> 让 Claude Code 的「API review」看看鉴权改动，再查下当初为什么保留旧 token 格式。
 
 ## 工作方式
 
-Agent Pigeon 在同一台 Windows 电脑上运行**模型上下文协议（MCP）**服务，优先使用各客户端原生的传话方式。各应用自行处理模型请求，无需另装聊天客户端或配置模型 API 反向代理。
+Agent Pigeon 在 Windows 本机运行模型上下文协议（MCP）服务，传话时优先走各客户端的原生通道。模型请求仍由各自应用直接发出，不需要更换聊天客户端，也不用搭模型反代。
 
 - **跨项目传话。** 按会话 ID 投递，不同项目或没有项目的对话也能互相协作。
 - **保留各自权限。** 每个对话沿用自己的工作区和审批规则。其他智能体发来的消息不代表用户批准。

@@ -2,11 +2,11 @@
   <img src="docs/assets/agent-pigeon.svg" width="100%" alt="Agent Pigeon">
 </p>
 
-<h1 align="center">Let your coding agents talk to each other</h1>
+<h1 align="center">Let your coding agents talk directly</h1>
 
 <p align="center">
   <strong>Codex</strong> &nbsp;·&nbsp; <strong>Claude Code</strong> &nbsp;·&nbsp; <strong>Antigravity</strong> (experimental)<br>
-  Send tasks, get replies, and search past chats on one Windows PC via MCP.
+  Exchange tasks and replies on one Windows PC and check earlier discussions on demand.
 </p>
 
 <p align="center">
@@ -17,24 +17,14 @@
   <a href="#send-a-task">Send a task</a>
 </p>
 
-## One code review, three chats
+Switching between Codex, Claude Code, and Antigravity splits your context across windows. You copy chat snippets by hand and still lose track of why an earlier decision was made.
 
-Imagine you're adding retries to a checkout flow. The original design discussion is in Antigravity.
-
-> **You → Codex**<br>
-> Could this place two orders? Ask Claude Code to review the patch and check our earlier decision.
->
-> **Claude Code → Codex**<br>
-> The first order may have gone through before the timeout. Does the retry reuse the same key?
->
-> **Codex → You**<br>
-> I found our rule in Antigravity. We agreed to reuse the key. This patch generates a new one on each retry, so it could create a duplicate.
-
-**Agent Pigeon** lets Codex get a second opinion and check it against the original discussion. You can stay in one chat.
+> **In Codex**<br>
+> Ask the “API review” chat in Claude Code to check my auth middleware patch and dig up our earlier thread on why we kept the legacy token format.
 
 ## How it works
 
-Agent Pigeon runs a local **Model Context Protocol (MCP)** service. It uses native messaging where available, so each app handles its own model requests. You don't need a separate chat client or a model API proxy.
+Agent Pigeon runs a local Model Context Protocol (MCP) service on Windows and prefers each client's native messaging route when available. Each app handles its own model requests directly, so you do not need to switch clients or set up a model proxy.
 
 - **Across projects.** Route a task by session ID, even when the chats belong to different projects or have no project.
 - **Separate permissions.** Each chat keeps its workspace and approval rules. An agent message cannot approve an action on your behalf.
